@@ -440,3 +440,25 @@ standard (ticket 164).
 
 One machine cannot show that a guest on another network gets the same result (E1), and it cannot show the sixth
 member's refusal against five real people. Both are recorded as unproven in `spec.md` §7, not skipped quietly.
+
+## 10. The add-on by hand
+
+Five minutes, one person, no store: build the add-on, serve the probe page, start a real browser with the add-on
+loaded, and join a room from the panel.
+
+1. `npm run addon` writes `extension/dist/chrome/` and `extension/dist/firefox/`, each with `content.js`,
+   `background.js` and `manifest.json`. It is installed by hand — unzipped, `chrome://extensions`, Developer mode,
+   **Load unpacked** — never from the Web Store (ADR-057).
+2. `node tests/fixtures/serve.ts` prints `probe page on http://127.0.0.1:8123/probe.html` (§7).
+3. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/browser-open.ps1 -Url http://127.0.0.1:8123/probe.html -Port 9224 -Extension extension/dist/chrome`
+   prints `extension=<abs path>` and `route=loadUnpacked`. Route 1 is the one that works: Chrome 158 accepts
+   `--load-extension` and silently ignores it (the marker reads back `null`, no warning on stderr). A freshly loaded
+   add-on only injects into pages that load afterwards, so the tool reopens the address in a new tab. `-Profile <dir>`
+   reuses a person's profile and `-Close` never deletes it.
+4. Start the room's host with `npm run dev:debug` and join it from the panel, which sits bottom-right of the page. The
+   socket dials `ws://<host>:<port>/` with no query string and the room code rides in `hello` only (ADR-044).
+5. Read the top document: `document.documentElement.dataset.wpAddon` is the add-on's version, `wpAddonFilm` the film it
+   elected, `wpAddonSent` its sent counter, `wpAddonFullscreen` `off`/`in`/`unpainted`. Typing "ar" in the panel moves
+   the film by nothing (ticket 211b).
+6. If Join does nothing, reload the page: the MV3 worker goes idle after roughly 30 s to 3 minutes (§10.2), and the
+   room's address is not stored yet.

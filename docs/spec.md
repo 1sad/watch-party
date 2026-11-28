@@ -669,11 +669,11 @@ player, carry chat. No local files, no relaying, no media library. ADR-022 expla
 cannot do that the app can.
 
 ```
-manifest.json   MV3; host_permissions ["<all_urls>"]; content_scripts all_frames:true, match_about_blank:true
-content.js      find the playing <video> (incl. shadow DOM, same-origin subframes)
+manifest.json   MV3; host_permissions ["<all_urls>"]; content_scripts all_frames:true, run_at "document_start"
+content.js      find the playing <video> (incl. shadow DOM and a cross-origin player frame, §10.1), in every frame
                 report play/pause/seeked/ratechange + currentTime; apply commands; suppress echoes
-background.js   one WebSocket per room peer; reconnect with backoff; persist room+name in chrome.storage
-popup           name (or anonymous), room link, join/leave, "sync this tab"
+background.js   owns the room's one WebSocket, so the page holds only the panel; keeps the seat in chrome.storage
+panel           on the page, not a toolbar popup: join/leave, the room's chat, the member count, "sync this tab"
 ```
 
 ### 10.1 Frame election
@@ -682,12 +682,21 @@ Score candidate `video` elements by: visible area, `readyState`, not muted-and-0
 Stick to the winner; re-elect only when it disappears. Hidden preloads, ads, and parked mirrors are the norm. The
 app needs this logic too — owning the browser removes the *cross-frame* problem, not the *which video* problem.
 
+The frame is not always same-origin. On the owner's named site the film sits in a **cross-origin** player frame on
+`plyr.animex.one` (a `blob:` source, `duration` 1371.21 s), not in the top document — the phase's own measurement,
+standing on phase 7's ticket 201. So the bridge and this election run in **every** frame, the top frame merges the
+lists it gets back, and the scoring is `scoreCandidate` from `src/shared/player.ts`, imported rather than copied.
+
 ### 10.2 MV3 service worker lifetime
 
 The background worker is killed after ~30 s without events (Chrome 110+ lets events reset the timer, removing the
 old hard 5-min cap). **Design for termination:** never hold state only in memory, reconnect on wake, and treat the
 connection as re-establishable. Do not depend on being alive between messages. This is the first of the four
 problems ADR-022 buys us out of by shipping an app instead.
+
+Measured in M5's first session: the worker does go idle after roughly 30 s to 3 minutes, and a Join pressed then
+silently does nothing until the page is reloaded (a reload wakes it). The seat survives a worker restart, but the
+room's address is not stored yet. Both are open, not solved.
 
 ### 10.3 Page following
 
@@ -717,10 +726,19 @@ Both are Manifest V3, but the background differs and one manifest cannot be ship
   `browser.*` works in both.
 - Firefox displays requested host permissions in the install prompt from version 127; Chrome shows them too. Either
   way the user sees "read and change your data on all sites", which is normal for this category but worth a plain
-  explanation on the store listing.
-- Distribution reality for a five-person tool: Chrome needs either developer-mode unpacked (re-enabled after
-  restarts) or an unlisted store listing; Firefox allows free unlisted signing through AMO. Both are one-time
-  setup, not per-update.
+  explanation in the one-page install guide the M5 plan owes (ADR-057).
+- **Distribution: the release, never a store** (ADR-057; the owner's call of 2026-11-28). **Chrome is installed by
+  hand from the release's zip** — unzipped, `chrome://extensions`, Developer mode on, **Load unpacked** — and it does
+  not go to the Chrome Web Store; a `.crx` from outside the store is refused by consumer Chrome. **Firefox takes the
+  signed `.xpi`** attached to the same release: each version is submitted to Mozilla as an unlisted
+  (self-distributed) add-on, nothing in a public list, and ordinary Firefox installs the saved file for good. Chrome's
+  Developer-mode banner and its install warning are accepted, and both routes are one-time setup.
+
+`npm run addon` writes what ships, `extension/dist/chrome/` and `extension/dist/firefox/`, each with `content.js`,
+`background.js` and `manifest.json`. Permissions are exactly `storage` and host `<all_urls>`, and content scripts run
+at `document_start` (§10.6). The version comes from `package.json` and is stamped into both manifests and both
+bundles, so the page's marker and the installed add-on cannot drift (installed and measured as 0.5.0). Firefox is
+checked by unit tests only so far; nothing has been run in a real Firefox.
 
 ### 10.6 Chat overlay (the add-on's front door)
 
@@ -728,6 +746,9 @@ The add-on has no room window, so it carries its own minimal UI: one panel with 
 and the sync controls that aren't available through the site's own player (align offset, ±1/±5 s, ready state).
 Same messages, same code path as the app's chat panel — that is what makes R18 true rather than aspirational, and
 it is why chat lives on the room rather than in either client.
+
+The panel is the add-on's only front door and it lives on the page: no toolbar popup, no second window — joining the
+room, the member count and the chat all happen in it.
 
 Keep it genuinely simple: message list, input, member count, offset controls. No threads, no reactions, no
 attachments, no typing indicators.
@@ -743,9 +764,13 @@ following applies to it. Every item below is a cost the add-on pays for living i
 - **Fullscreen.** When a page goes fullscreen, only the fullscreen element and its descendants render. On
   `fullscreenchange`, re-parent the host into `document.fullscreenElement` and put it back on exit. Skip the
   picture-in-picture case — nothing overlays PiP; show a "chat available in the tab" note instead.
-- **Keyboard isolation.** Sites bind space, arrows, and letters on `document`. The input must swallow
-  `keydown`/`keyup`/`keypress` in the capture phase with `stopImmediatePropagation()`, or typing "ar" pauses and
-  seeks the film.
+- **Keyboard isolation.** Typing in the panel must trigger no site hotkey (on a site where "a" seeks, typing "ar" must
+  not seek). The guard is one capture-phase listener per key type on `window`, installed at `document_start`; the
+  panel's own Enter and Escape are handled before the stop. Measured: at `document_idle` a page's own window-capture
+  listener saw every key, at `document_start` it sees none (ticket 211b, the owner's request of 2026-11-28) — which is
+  why the content script runs there (§10.5). Proved on a fixture bound on window-capture, document-capture and
+  document-bubble, on the real site's episode page (position and paused identical to 0.01 s after typing), and on the
+  app's own chat box (no seek, no pause).
 - **Click isolation.** Overlay clicks must not reach the player (`stopPropagation`), or reading chat pauses the
   video.
 - **Never steal focus on load.** Focus the input only when the user clicks it.
