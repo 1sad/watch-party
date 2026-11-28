@@ -191,6 +191,14 @@
       film.loop = true
       film.setAttribute('playsinline', '')
       film.style.cssText = 'display:block;width:100vw;height:100vh;background:#000'
+      // T224b: the owner's site's shape - the element the player fullscreens is an
+      // **inner container** of the frame's document (`MEDIA-CONTAINER`), not its
+      // `documentElement`. A panel appended to `<html>` is then outside the
+      // fullscreen element, and the fullscreen picture paints none of it.
+      const container = document.createElement('div')
+      container.id = 'media-container'
+      container.style.cssText = 'display:block;width:100vw;height:100vh;background:#000'
+      container.append(film)
       const readout = document.createElement('p')
       readout.id = 'frame-fs'
       readout.style.cssText = 'position:fixed;left:8px;top:8px;margin:0;color:#8fd;'
@@ -214,7 +222,36 @@
           readout.textContent = 'frame fullscreen refused ' + error.name
         })
       })
-      document.body.replaceChildren(film, readout, own)
+      // T224b: the inner-container case. The frame is the panel's home (223) and
+      // this press is what puts the panel's host outside the picture on the old
+      // build: the container is the fullscreen element, `<html>` is not.
+      const inner = document.createElement('button')
+      inner.id = 'frame-fullscreen-inner'
+      inner.type = 'button'
+      inner.textContent = 'Fullscreen the media container'
+      inner.style.cssText = 'position:fixed;left:8px;top:56px;z-index:6;'
+        + 'font:14px ui-monospace,monospace;padding:4px 8px'
+      inner.addEventListener('click', () => {
+        // Reached by a real press only: the same call from eval is refused.
+        container.requestFullscreen().catch((error) => {
+          readout.textContent = 'frame fullscreen refused ' + error.name
+        })
+      })
+      document.body.replaceChildren(container, readout, own, inner)
+      // T224b: the player rebuilds its fullscreen view, which is what the owner's
+      // site's player does when it goes fullscreen - the fullscreen element's own
+      // children are replaced, the film re-attached rather than reloaded. The
+      // add-on's host goes with the children it was inside; where the half-second
+      // repair puts it back is the fault this ticket fixes (the old build put it
+      // on `<html>`, outside the fullscreen element, and the picture painted none
+      // of it). 600 ms after the change: past the panel's own move, before a
+      // person would call the panel missing.
+      document.addEventListener('fullscreenchange', () => {
+        if (document.fullscreenElement !== container) return
+        setTimeout(() => {
+          if (document.fullscreenElement === container) container.replaceChildren(film)
+        }, 600)
+      })
       showFrameFullscreen()
       film.play().catch(() => {})
     }

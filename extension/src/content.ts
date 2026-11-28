@@ -94,6 +94,7 @@ import {
   drawsPanel,
   ensureHostHome,
   FALLBACK_SIZE,
+  hostHomeOf,
   minimalMessages,
   MINIMAL_MAX,
   newMessagesSince,
@@ -1055,6 +1056,11 @@ export class Panel {
     // this), and the panel is the top document's, not the page's.
     document.documentElement.append(this.host)
     this.home = document.documentElement
+    // T224b: a panel built while this document already holds the fullscreen
+    // element - the player's own `MEDIA-CONTAINER`, fullscreened before the panel
+    // existed - is born inside it, not beside it. `syncFullscreen` is that one
+    // rule, so the frame's panel and the top document's are placed the same way.
+    this.syncFullscreen()
     // T211: a page that goes fullscreen renders only that element and its
     // descendants, so the panel follows the fullscreen element in and comes
     // back out; `dataset.wpAddonFullscreen` is the read (a page's own element
@@ -1571,7 +1577,12 @@ export class Panel {
    * is not focused: focus is the person's, not the repair's.
    */
   private repairHost(): void {
-    if (ensureHostHome(this.host, document.documentElement) !== 'reattached') return
+    // T224b: the host's home is the fullscreen element while this document has
+    // one that paints children, and `documentElement` otherwise - the same answer
+    // `syncFullscreen` gives, taken fresh on every tick, so a panel put inside
+    // the fullscreen element is not carried back out half a second later.
+    const home = hostHomeOf(overlayParent(document.fullscreenElement), document.documentElement)
+    if (ensureHostHome(this.host, home) !== 'reattached') return
     // A page that swapped its document element *and* is fullscreen gets the
     // panel inside the fullscreen element, exactly where T211 would put it.
     this.syncFullscreen()

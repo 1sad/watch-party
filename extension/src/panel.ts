@@ -172,6 +172,26 @@ export function ensureHostHome(host: Node, home: HostHome): HostPlacement {
 }
 
 /**
+ * Which element the host belongs in (T224b): the element this document has
+ * fullscreened, when it paints children, and `documentElement` otherwise.
+ *
+ * ADR-059 names the document that owns the fullscreen element; the ticket adds
+ * the element itself to that sentence. On the owner's site the owning document's
+ * fullscreen element is the player's own `MEDIA-CONTAINER`, not `<html>`: a host
+ * that is the document element's child is outside the fullscreen element, so the
+ * fullscreen picture paints it not at all. T219's repair therefore asks this on
+ * every tick instead of assuming `documentElement` - otherwise the half-second
+ * check would carry the host back out of the element T211 had just put it in.
+ *
+ * `fullscreen` arrives already narrowed by `content.ts`'s `overlayParent` (a
+ * replaced element - `<video>`, `<iframe>` - paints no child, so it is not a
+ * home either), which leaves this one comparison.
+ */
+export function hostHomeOf<F extends HostHome, D extends HostHome>(fullscreen: F | null, documentElement: D): F | D {
+  return fullscreen ?? documentElement
+}
+
+/**
  * One frame's word on the fullscreen element (T223, ADR-059): whether the element
  * this document owns paints children, which document instance is asking, and the
  * address of the frame the fullscreen element is when it is one.

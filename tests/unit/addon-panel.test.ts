@@ -21,6 +21,7 @@ import {
   drawsPanel,
   ensureHostHome,
   FALLBACK_SIZE,
+  hostHomeOf,
   newMessagesSince,
   panelHomeOf,
   parseStoredPosition,
@@ -163,6 +164,35 @@ test('a second swap in the same page still leaves exactly one host', () => {
   assert.equal(home.appends, 2)
   assert.equal(home.children.size, 1)
   assert.ok(home.children.has(HOST))
+})
+
+/**
+ * T224b: the host put inside the fullscreen element stays there.
+ *
+ * On the owner's site the owning document's fullscreen element is the player's
+ * own `MEDIA-CONTAINER`, not `<html>`. `hostHomeOf` is which element the host
+ * belongs in, and the 219 repair asks it on every tick - so a document element
+ * that was the home a moment ago must not take the host back out of the picture.
+ * `overlayParent` has already refused a replaced element before this question is
+ * asked, which is the one case the two states below do not cover.
+ */
+test('the fullscreen element is the home while there is one, documentElement otherwise', () => {
+  const documentElement = stubHome()
+  const fullscreen = stubHome()
+
+  assert.equal(hostHomeOf(null, documentElement), documentElement)
+  assert.equal(hostHomeOf(fullscreen, documentElement), fullscreen)
+
+  // Inside the fullscreen container: the repair finds it attached and moves nothing.
+  fullscreen.append(HOST)
+  assert.equal(ensureHostHome(HOST, hostHomeOf(fullscreen, documentElement)), 'attached')
+  assert.equal(documentElement.appends, 0)
+
+  // The fullscreen element goes: the next tick takes the panel back to the
+  // document element, one move, still one host.
+  assert.equal(ensureHostHome(HOST, hostHomeOf(null, documentElement)), 'reattached')
+  assert.equal(documentElement.appends, 1)
+  assert.ok(documentElement.children.has(HOST))
 })
 
 /**
