@@ -94,11 +94,16 @@ import {
   drawsPanel,
   ensureHostHome,
   FALLBACK_SIZE,
+  minimalMessages,
+  MINIMAL_MAX,
   newMessagesSince,
   resolvePosition,
+  shouldStepBack,
+  STEP_BACK_MS,
   storageKey,
   storedPosition,
   type FullscreenClaim,
+  type PanelMode,
   type PanelPosition,
   type PanelSize,
   type Viewport,
@@ -552,25 +557,33 @@ const PANEL_CSS = `
 /* T223: a panel another document draws paints nothing here. The all: initial
    above defeats the browser's own [hidden] rule, so this one is not optional. */
 :host([hidden]) { display: none !important; }
+/* T224: the panel is translucent so the film reads through it, and the blur
+   behind it keeps 13px text legible over both a bright and a dark frame. The
+   text carries its own shadow for the bright case, where a blur alone is not
+   enough contrast for white on a white sky. */
 .wp-panel {
   box-sizing: border-box;
   width: 300px;
   height: 380px;
   display: flex;
   flex-direction: column;
-  background: #1c1e23;
-  border: 1px solid #3b3f48;
+  background: rgba(18, 20, 24, 0.72);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 10px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
   overflow: hidden;
+  transition: width 160ms ease, max-height 160ms ease, opacity 160ms ease;
 }
 .wp-head {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 10px;
-  background: #262931;
-  border-bottom: 1px solid #3b3f48;
+  background: rgba(34, 37, 44, 0.78);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
   cursor: grab;
   user-select: none;
   touch-action: none;
@@ -601,6 +614,26 @@ const PANEL_CSS = `
   border-radius: 4px;
 }
 .wp-collapse:hover { background: #333843; color: #f2f3f5; }
+/* T224: the pin, the panel's fourth control. Off by default, so the panel steps
+   back; on, it stays whole for the session. */
+.wp-pin {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9aa1ad;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 5px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.wp-pin:hover { background: #333843; color: #f2f3f5; }
+:host([pinned]) .wp-pin {
+  background: rgba(90, 141, 238, 0.35);
+  border-color: #5a8dee;
+  color: #ffffff;
+}
 .wp-body {
   display: flex;
   flex: 1;
@@ -625,15 +658,15 @@ const PANEL_CSS = `
   display: flex;
   gap: 6px;
   padding: 8px;
-  border-top: 1px solid #3b3f48;
-  background: #22252c;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(30, 33, 39, 0.78);
 }
 .wp-input {
   flex: 1;
   min-width: 0;
   box-sizing: border-box;
-  background: #14161a;
-  border: 1px solid #3b3f48;
+  background: rgba(12, 14, 18, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 6px;
   color: #f2f3f5;
   font: inherit;
@@ -700,6 +733,26 @@ const PANEL_CSS = `
 }
 :host([collapsed]) .wp-panel { display: none; }
 :host([collapsed]) .wp-bubble { display: block; }
+/* T224: the minimal overlay. Stepped back, the panel keeps its place and its
+   newest messages and loses everything that makes it a layout: no header (so no
+   name, no roster, no collapse), no entry field, no join box. */
+:host([stepped]) .wp-panel {
+  width: auto;
+  max-width: 260px;
+  height: auto;
+  max-height: 96px;
+  background: rgba(18, 20, 24, 0.55);
+  opacity: 0.94;
+}
+:host([stepped]) .wp-head,
+:host([stepped]) .wp-send,
+:host([stepped]) .wp-join,
+:host([stepped]) .wp-error { display: none; }
+:host([stepped]) .wp-log { padding: 7px 9px; gap: 4px; font-size: 12px; }
+/* Nothing new to show: a small pill where the panel is, so there is something
+   to point at. No words, because a word here would be a header again. */
+.wp-ghost { display: none; width: 64px; height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.18); margin: 0; }
+:host([stepped]) .wp-ghost:not([hidden]) { display: block; }
 `
 
 /** The storage the panel's position lives in. Two calls, so a test can stand in. */
@@ -755,6 +808,12 @@ export interface PanelOptions {
   viewport?: () => Viewport
   /** Where the position is kept; null means this session only. */
   store?: PositionStore | null
+  /**
+   * How long without interaction before the panel steps back (T224). The live
+   * check passes a shorter one: the rule is the same arithmetic, and two seconds
+   * of nothing is two seconds the check spends waiting (the ticket's instrument).
+   */
+  idleMs?: number
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
@@ -834,6 +893,8 @@ export class Panel {
   private readonly joinName: HTMLInputElement
   private readonly error: HTMLParagraphElement
   private readonly head: HTMLElement
+  private readonly pin: HTMLButtonElement
+  private readonly ghost: HTMLElement
   private readonly origin: string
   private readonly viewportOf: () => Viewport
   private readonly store: PositionStore | null
@@ -844,6 +905,18 @@ export class Panel {
   private painted: PanelMessage[] = []
   /** True while another document draws the panel and this one's host is out of the page (T223). */
   private suppressed = false
+  /** Whole, or stepped back to the minimal overlay (T224). */
+  private mode: PanelMode = 'full'
+  /** The pin: on means the panel stays whole for this session (T224). */
+  private pinned = false
+  /** The messages that arrived while stepped back, as the minimal overlay shows them (T224). */
+  private fresh: PanelMessage[] = []
+  /** How long the panel stays whole without interaction (T224). */
+  private readonly idleMs: number
+  /** Whether the pointer is over the panel: the panel does not step back under it (T224). */
+  private pointer = false
+  private stepTimer: ReturnType<typeof setTimeout> | null = null
+  private freshTimer: ReturnType<typeof setTimeout> | null = null
   private joined = false
   private memberCount = 1
   private drag: { pointerId: number; dx: number; dy: number } | null = null
@@ -875,6 +948,7 @@ export class Panel {
     this.origin = options.origin ?? location.origin
     this.viewportOf = options.viewport ?? ((): Viewport => ({ width: window.innerWidth, height: window.innerHeight }))
     this.store = options.store === undefined ? chromePositionStore() : options.store
+    this.idleMs = options.idleMs ?? STEP_BACK_MS
     this.position = defaultPosition(this.viewportOf(), FALLBACK_SIZE)
 
     this.host = document.createElement(PANEL_HOST_TAG)
@@ -885,15 +959,23 @@ export class Panel {
     sheet.replaceSync(PANEL_CSS)
     this.shadow.adoptedStyleSheets = [sheet]
 
-    // The header: the room's name, how many are in it, and the collapse control.
+    // The header: the room's name, how many are in it, the pin (T224) and the
+    // collapse control. The pin is the fourth control ADR-059 adds: it keeps the
+    // panel whole for the session, so a person who wants chat over the film is
+    // not fighting the fade. Off until pressed, and never stored - a reload may
+    // put it back to "steps back", which is what "for the session" means.
     this.head = element('div', 'wp-head')
     this.name = element('span', 'wp-name', options.roomName ?? 'Watch Party')
     this.members = element('span', 'wp-members', this.memberText(options.members ?? 1))
+    this.pin = element('button', 'wp-pin', 'Pin')
+    this.pin.type = 'button'
+    this.pin.title = 'Keep the chat on screen'
+    this.pin.addEventListener('click', () => this.setPinned(!this.pinned))
     const collapse = element('button', 'wp-collapse', '-')
     collapse.type = 'button'
     collapse.setAttribute('aria-label', 'Hide the chat')
     collapse.addEventListener('click', () => this.collapse())
-    this.head.append(this.name, this.members, collapse)
+    this.head.append(this.name, this.members, this.pin, collapse)
 
     // The list: one item per message, oldest first.
     this.log = document.createElement('ol')
@@ -953,11 +1035,17 @@ export class Panel {
     bubble.addEventListener('click', () => this.expand())
 
     const panel = element('div', 'wp-panel')
-    panel.append(this.head, body)
+    // The stepped-back panel's only content when nothing new arrived: a pill
+    // small enough to be pointed at and too small to cover the film (T224).
+    this.ghost = element('div', 'wp-ghost')
+    this.ghost.setAttribute('aria-hidden', 'true')
+    this.ghost.hidden = true
+    panel.append(this.head, body, this.ghost)
     this.shadow.append(panel, bubble)
 
     this.swallowPointer()
     this.makeDraggable()
+    this.watchActivity()
 
     // Nothing is joined until the background says so: the join box is the face
     // of a panel that has no room (D5: the panel is the way in).
@@ -983,6 +1071,10 @@ export class Panel {
     this.size = this.measure()
     this.place(defaultPosition(this.viewportOf(), this.size))
     void this.restore()
+    // T224: the first idle period starts now, so a panel that just appeared
+    // steps back like one that was left alone.
+    this.scheduleStepBack()
+    this.writeState()
   }
 
   /** The panel's box as the browser laid it out; the fallback until it is visible. */
@@ -1024,9 +1116,15 @@ export class Panel {
       const fresh = newMessagesSince(this.painted, next)
       if (fresh > 0) this.setUnread(this.unread + fresh)
     }
-    this.log.replaceChildren()
-    for (const message of next) this.addMessage(message)
+    // T224: stepped back, what arrived is shown in the minimal overlay for one
+    // idle period rather than counted - a step back keeps the conversation
+    // readable, and the panel never grows a layout to do it.
+    if (this.mode === 'minimal') {
+      const fresh = minimalMessages(this.painted, next)
+      if (fresh.length > 0) this.showFresh(fresh)
+    }
     this.painted = next
+    this.paint()
   }
 
   /** Show a refusal in the app's own sentence, or clear the line with null. */
@@ -1092,6 +1190,10 @@ export class Panel {
   collapse(): void {
     this.input.blur()
     this.host.setAttribute('collapsed', '')
+    // Collapsed is smaller than stepped back and has its own bubble: no idle
+    // clock runs while the bubble is what a person sees (T224).
+    this.setMode('full')
+    this.stopStepBack()
     this.setUnread(this.unread)
   }
 
@@ -1099,6 +1201,180 @@ export class Panel {
   expand(): void {
     this.host.removeAttribute('collapsed')
     this.setUnread(0)
+    this.wake()
+  }
+
+  /**
+   * The pin (T224): on means the panel stays whole for the rest of the session,
+   * off means it steps back again after the idle period it was pinned through.
+   * Nothing is written to storage, so a reload is a fresh session (ADR-059: "for
+   * the session").
+   */
+  setPinned(pinned: boolean): void {
+    this.pinned = pinned
+    if (pinned) this.host.setAttribute('pinned', '')
+    else this.host.removeAttribute('pinned')
+    this.pin.textContent = pinned ? 'Pinned' : 'Pin'
+    this.pin.title = pinned ? 'Let the chat step back' : 'Keep the chat on screen'
+    this.pin.setAttribute('aria-pressed', pinned ? 'true' : 'false')
+    if (pinned) this.wake()
+    else this.scheduleStepBack()
+    this.writeState()
+  }
+
+  /** Whether the pin is on, as the panel holds it (T224). */
+  get isPinned(): boolean {
+    return this.pinned
+  }
+
+  /** Whether the panel is whole or stepped back (T224). */
+  get modeNow(): PanelMode {
+    return this.mode
+  }
+
+  /**
+   * Anything the person does is interaction (T224): the idle clock starts again,
+   * and a stepped-back panel comes whole first. A pointer over the panel keeps it
+   * whole - that is what "pointing at it brings the entry field back" means - and
+   * the pointer leaving starts the clock again.
+   */
+  private watchActivity(): void {
+    const engage = (): void => {
+      this.pointer = true
+      this.wake()
+    }
+    const release = (): void => {
+      this.pointer = false
+      this.scheduleStepBack()
+    }
+    // Pointer events, not mouse ones: a pen or a finger over the panel is the
+    // same act. `pointermove` as well as `pointerenter`, because a pointer that
+    // never left the panel is still pointing at it.
+    for (const type of ['pointerenter', 'pointermove', 'pointerdown'] as const) {
+      this.host.addEventListener(type, engage, { passive: true })
+    }
+    // `pointerleave` only: `pointerout` bubbles, so moving from one control of
+    // the panel to another would read as the pointer leaving the panel.
+    this.host.addEventListener('pointerleave', release, { passive: true })
+    // Typing, in the entry field or in the join box: both are the person's hands.
+    for (const type of ['focusin', 'input'] as const) {
+      this.host.addEventListener(type, (): void => this.wake())
+    }
+  }
+
+  /** Note interaction: reset the idle clock, and come back whole if stepped back (T224). */
+  private wake(): void {
+    if (this.mode === 'minimal') this.setMode('full')
+    this.scheduleStepBack()
+  }
+
+  /** Start (or restart) the idle clock. A pinned or hidden panel has none. */
+  private scheduleStepBack(): void {
+    this.stopStepBack()
+    if (this.pinned || this.suppressed || this.host.hasAttribute('collapsed')) return
+    this.stepTimer = setTimeout(() => this.stepBackNow(), this.idleMs)
+  }
+
+  private stopStepBack(): void {
+    if (this.stepTimer !== null) clearTimeout(this.stepTimer)
+    this.stepTimer = null
+  }
+
+  /**
+   * The idle period ran out (T224). Whether that is a step back is
+   * `shouldStepBack`'s answer - the pin, a pointer over the panel, the entry
+   * field's focus and text in a field all keep the panel whole, and the field's
+   * own value is read here rather than at the last keystroke, because text stays
+   * in a field after it loses focus.
+   */
+  private stepBackNow(): void {
+    this.stepTimer = null
+    const active = this.shadow.activeElement
+    const focused = active !== null && active !== undefined
+    // The ticket's rule is the entry field: focus blocks a step back, and so does
+    // text in it (a person who typed half a message has not finished). The join
+    // box is covered by focus while it is being filled; its values are not read
+    // here, because a prefilled address or one left behind by a join is text
+    // nobody is typing and must not hold the panel open for the session (found
+    // live, ticket 224).
+    const typed = this.input.value.trim() !== ''
+    if (!shouldStepBack({ pinned: this.pinned, pointer: this.pointer, focused, typed, idleMs: this.idleMs }, this.idleMs)) {
+      // Still busy: ask again in one idle period rather than on every event.
+      this.scheduleStepBack()
+      return
+    }
+    this.setMode('minimal')
+  }
+
+  /**
+   * Whole or stepped back (T224). Stepping back paints the minimal overlay: the
+   * header, the roster, the join box and the entry field are gone by CSS, the
+   * list shows only what arrived since (nothing at first), and the pill is what
+   * a person points at to bring the whole panel back. The panel keeps its place,
+   * its typed text and its list, so coming back is one attribute removed.
+   */
+  private setMode(mode: PanelMode): void {
+    if (this.mode === mode) return
+    this.mode = mode
+    if (mode === 'minimal') {
+      this.host.setAttribute('stepped', '')
+      this.stopStepBack()
+      this.clearFresh()
+    } else {
+      this.host.removeAttribute('stepped')
+      this.clearFresh()
+    }
+    this.paint()
+    this.writeState()
+  }
+
+  /**
+   * Show messages that arrived while stepped back (T224): the minimal overlay
+   * shows them with their sender, and after the idle period it returns to the
+   * pill on its own - no press, no hover, nothing to dismiss. They stay in the
+   * panel's list either way, so bringing the panel back whole shows the same
+   * messages among the rest.
+   */
+  private showFresh(fresh: PanelMessage[]): void {
+    this.fresh = fresh.slice(-MINIMAL_MAX)
+    this.paint()
+    this.writeState()
+    if (this.freshTimer !== null) clearTimeout(this.freshTimer)
+    this.freshTimer = setTimeout(() => {
+      this.freshTimer = null
+      this.clearFresh()
+      this.paint()
+      this.writeState()
+    }, this.idleMs)
+  }
+
+  private clearFresh(): void {
+    if (this.freshTimer !== null) clearTimeout(this.freshTimer)
+    this.freshTimer = null
+    this.fresh = []
+  }
+
+  /**
+   * The panel's state as the page can read it (T224, D4's rule: a check has to
+   * be able to say what it is looking at). Written on the document the panel is
+   * in - the top document unless the fullscreen frame holds it, where the frame
+   * carries the same three, in its own document.
+   */
+  private writeState(): void {
+    const root = document.documentElement
+    root.dataset.wpAddonPanelMode = this.mode
+    root.dataset.wpAddonPanelPinned = this.pinned ? 'yes' : 'no'
+    root.dataset.wpAddonPanelFresh = String(this.fresh.length)
+  }
+
+  /** Paint the list from whichever of the two lists the mode shows. */
+  private paint(): void {
+    this.log.replaceChildren()
+    const shown = this.mode === 'minimal' ? this.fresh : this.painted
+    for (const message of shown) this.addMessage(message)
+    this.log.scrollTop = this.log.scrollHeight
+    // The pill is the minimal panel with nothing new to say (T224).
+    this.ghost.hidden = !(this.mode === 'minimal' && this.fresh.length === 0)
   }
 
   /** Whether the host is out of the page because another document holds the panel (T223). */
@@ -1124,6 +1400,7 @@ export class Panel {
     this.suppressed = true
     this.input.blur()
     this.host.setAttribute('hidden', '')
+    this.stopStepBack()
   }
 
   /** Draw the panel again, exactly as it was, and read the fullscreen state afresh (T223). */
@@ -1132,6 +1409,11 @@ export class Panel {
     this.suppressed = false
     this.host.removeAttribute('hidden')
     this.syncFullscreen()
+    // Coming back from the frame is a moment of arrival, not an idle one: the
+    // panel is whole, with its position and its unread count, and its clock
+    // starts from here (T224).
+    this.setMode('full')
+    this.wake()
   }
 
   /** Room name and member count come from the room; one call paints both. */
@@ -1158,6 +1440,8 @@ export class Panel {
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
     this.log.removeEventListener('scroll', this.onLogScroll)
     this.stopHostCheck()
+    this.stopStepBack()
+    this.clearFresh()
     if (guardPanel === this) guardPanel = null
     this.host.remove()
   }

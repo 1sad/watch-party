@@ -262,3 +262,66 @@ export function newMessagesSince(
 function sameRun(a: readonly { who: string; text: string }[], b: readonly { who: string; text: string }[]): boolean {
   return a.every((message, index) => message.who === b[index].who && message.text === b[index].text)
 }
+
+/**
+ * How long the panel stays whole without interaction before it steps back
+ * (T224, ADR-059: "after about two seconds"). It is a number rather than a
+ * constant buried in `content.ts` because the live check takes it as an option:
+ * a two-second wait is two seconds of nothing to see, and the same arithmetic
+ * proved with half a second proves the same rule (the ticket's instrument).
+ */
+export const STEP_BACK_MS = 2000
+
+/** How many of the messages that arrived while stepped back the overlay shows. */
+export const MINIMAL_MAX = 3
+
+/** The panel's two shapes: whole, and the minimal overlay it steps back to. */
+export type PanelMode = 'full' | 'minimal'
+
+/** What keeps the panel from stepping back, and how long it has been still (T224). */
+export interface StepBackFacts {
+  /** The pin is on: the panel stays on screen for the session. */
+  pinned: boolean
+  /** The pointer is over the panel. */
+  pointer: boolean
+  /** The entry field has focus. */
+  focused: boolean
+  /** The entry field has text in it: stepping back would eat what was typed. */
+  typed: boolean
+  /** Milliseconds since the last interaction. */
+  idleMs: number
+}
+
+/**
+ * Whether the panel steps back now (T224).
+ *
+ * The pin wins, and so does anything the person is doing with the panel: a
+ * pointer over it, the entry field focused, or text in the field. The last one
+ * is the ticket's own rule - a step-back mid-message would eat what was typed -
+ * and it is checked on every tick rather than once, because a field keeps its
+ * text after it loses focus.
+ */
+export function shouldStepBack(facts: StepBackFacts, delayMs: number = STEP_BACK_MS): boolean {
+  if (facts.pinned || facts.pointer || facts.focused || facts.typed) return false
+  return facts.idleMs >= delayMs
+}
+
+/**
+ * What the minimal overlay shows when a whole list arrives (T224): only the
+ * messages that are new since the panel last painted, capped at `MINIMAL_MAX`.
+ *
+ * The count is `newMessagesSince`'s (a whole view arrives on every change, so the
+ * tail after the last painted message is what arrived), and the cap keeps the
+ * overlay minimal: a burst of ten messages shows the newest three rather than
+ * growing a full layout. Nothing new means nothing shown, and the panel is its
+ * empty pill.
+ */
+export function minimalMessages(
+  painted: readonly { who: string; text: string }[],
+  next: readonly { who: string; text: string }[],
+  max: number = MINIMAL_MAX,
+): { who: string; text: string }[] {
+  const fresh = newMessagesSince(painted, next)
+  if (fresh === 0) return []
+  return next.slice(Math.max(0, next.length - Math.min(fresh, max)))
+}
