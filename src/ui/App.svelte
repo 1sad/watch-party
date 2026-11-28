@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
 
   import {
     ERROR_SENTENCES,
@@ -59,6 +59,7 @@
   } from './popup-notice.ts'
   import { readClockSkew } from './dev-clock.ts'
   import { readDevPlay } from './dev-drift.ts'
+  import { createReconnect, type RetryTimers } from './reconnect.ts'
   import { dismissNotice, raiseNotice, reapNotices, type Notice } from './notices.ts'
   import { CHAT_MUTE_MS, parseChatCommand } from '../shared/chat.ts'
   import Player from './Player.svelte'
@@ -331,8 +332,10 @@
 
   /**
    * T98 / `spec.md` §6's "connection drops": a close with no `roomOver` leaves
-   * the watching screen and one line saying so; nothing is cleared, and there is
-   * deliberately no retry (rejoining is M3's, section 13).
+   * the watching screen and one line saying so; nothing is cleared.
+   * T228 / §14 row 1: that line is now the re-dial's own state - it says the
+   * window is reconnecting, and the `welcome` of the connection that lands
+   * clears it (`ui/reconnect.ts` holds the ladder).
    */
   let connectionLost = $state(false)
 
@@ -386,6 +389,14 @@
   }
 
   let socket: WebSocket | null = null
+  /**
+   * T228 / §14 row 1: where this window's room is, exactly as `connect` was
+   * given it. The re-dial reads this and nothing off the screen, so a socket a
+   * person never asked for still arrives at the same room, port and code.
+   */
+  let dialTarget: { host: string; port: number; code: string } | null = null
+  /** T228: `hello` frames this page has sent, counted in a dev build only (the live read's own line). */
+  let hellosSent = 0
   /** True once this page has decided which room it dials; the poll never overrides it. */
   let enteredRoom = false
   /**
@@ -533,12 +544,27 @@
     estimate = emptyEstimate()
     clockSeen = null
 
+    // T228 / §14 row 1: where this window's room is, kept for the re-dial, which
+    // must need nothing from the person and nothing off the screen.
+    dialTarget = { host, port, code }
+    // A deliberate connection is a fresh ladder: a stop from the room this one
+    // replaced (a refused code, an ended room) does not apply to this room.
+    reconnect.reset()
+    if (openSocket(dialTarget) === null) sentence = UNREACHABLE_ROOM
+  }
+
+  /**
+   * T228: one socket, opened and wired, with nothing else touched. `connect` uses
+   * it for the connection the person asked for and `redial` for the one the page
+   * makes by itself; the two differ in what they reset, not in how they speak.
+   * `null` means the address could not even be dialled (`new WebSocket` threw).
+   */
+  function openSocket(target: { host: string; port: number; code: string }): WebSocket | null {
     let opened: WebSocket
     try {
-      opened = new WebSocket(`ws://${host}:${port}/`)
+      opened = new WebSocket(`ws://${target.host}:${target.port}/`)
     } catch {
-      sentence = UNREACHABLE_ROOM
-      return
+      return null
     }
 
     socket = opened
@@ -546,7 +572,10 @@
       if (opened !== socket) return
       // T9b: this line is how a check counts joins in a window's own log — one
       // `hello` per connection, so "zero after the room ended" is countable.
-      if (dev) console.info('[ws] hello')
+      if (dev) {
+        hellosSent += 1
+        console.info('[ws] hello')
+      }
       // R26: no name, so the member appears as `anonymous`; the roster renames.
       // T148 / ADR-033 rule 1: the stored id is this person's seat, so a
       // reconnect or a second load of the same profile reuses the row instead
@@ -554,11 +583,15 @@
       // T165 / ADR-053: the id is only a quote without the proof the room issued
       // this seat, kept in the same cookie - so a guest who read the owner's id
       // out of `members` cannot present it as their own.
+      // T228 / §14 row 1: this is also the re-dial's `hello`, and it is why a
+      // dropped connection comes back to the **same** row with the same name,
+      // join time, offset and grant - `memberIdentity()` is the page's own copy,
+      // so it answers even when cookies are refused.
       const identity = memberIdentity()
       opened.send(
         JSON.stringify({
           type: 'hello',
-          code,
+          code: target.code,
           id: identity.id,
           ...(identity.proof === undefined ? {} : { proof: identity.proof }),
         }),
@@ -579,19 +612,77 @@
       socket = null
       stopPing()
       if (selfId === null) {
+        // No `welcome` ever landed on this connection, so this window is not a
+        // member of the room yet: there is no seat to rejoin, and the join box
+        // already says why (T110, `UNREACHABLE_ROOM`).
         sentence = UNREACHABLE_ROOM
         return
       }
       // T98 / ADR-047 and `spec.md` §6: the close is read, never assumed. Only
       // the room's own `roomOver` word ends a room (§14, and the sidecar sends
       // it before closing every socket); a close with no word is a dropped
-      // connection, which leaves the room alone until M3 can rejoin it (section
-      // 13). The rule is `closeOutcome`, held by a unit test.
+      // connection. The rule is `closeOutcome`, held by a unit test.
       const outcome = closeOutcome({ sawRoomOver: roomOverSeen, closed: true })
       if (outcome === 'lost') loseConnection()
       else if (outcome === 'ended') endRoom()
     }
+    return opened
   }
+
+  /**
+   * T228 / `spec.md` §14 row 1: the page re-dials when its socket closes. The
+   * ladder itself is `ui/reconnect.ts` (a unit test holds it); this is the page's
+   * half, which is one dial: open the same room again and let `openSocket`'s
+   * `onopen` send `hello` with the seat id and proof this page already holds.
+   * Nothing is cleared and nothing is remounted - the snapshot the `welcome`
+   * carries realigns the player in place (§4.3 invariant 9).
+   */
+  const reconnect = createReconnect(
+    () => {
+      if (dialTarget === null) return
+      if (dev) console.info('[room] re-dial')
+      // A dial that cannot even open the socket arms the next wait itself, so a
+      // sidecar that is still starting does not end the ladder on the first try.
+      if (openSocket(dialTarget) === null) reconnect.afterClose()
+    },
+    {
+      // The page's own timer pair. `window`'s `setTimeout` is `number` and node's
+      // is not, which is why the ladder holds its handle opaquely.
+      set: (callback, ms) => window.setTimeout(callback, ms),
+      clear: (handle) => window.clearTimeout(handle as number),
+    } satisfies RetryTimers,
+  )
+
+  /**
+   * T228's dev-only handle, the arrangement `dev-drift.ts` keeps: one object on
+   * the page's own `window` so a check can close this page's socket the way a
+   * lost connection does (`drop`) and read the room the re-dial landed on
+   * (`facts`). A shipped page folds `dev` to `false`, so neither survives
+   * `vite build` and no released window can be asked to drop its own socket.
+   */
+  interface DevRoomHandle {
+    /** Close this page's socket - a dropped connection, with no `roomOver`. */
+    drop(): void
+    /** What the page holds now: the hellos it sent, and the room it last applied. */
+    facts(): { hellos: number; revision: number; connectionLost: boolean; selfId: string | null }
+  }
+
+  if (dev) {
+    ;(window as unknown as { __wpRoom?: DevRoomHandle }).__wpRoom = {
+      drop: () => socket?.close(),
+      facts: () => ({ hellos: hellosSent, revision, connectionLost, selfId }),
+    }
+  }
+
+  /**
+   * T228 / §14 row 1: a page that is going deliberately - the window closing,
+   * the document replaced - has nothing left to rejoin, so the ladder stops
+   * here rather than leaving a timer armed in a document that is about to be
+   * dropped. `endRoom` says the same for a room that ended while the page stays.
+   */
+  onDestroy(() => {
+    reconnect.stop('leave')
+  })
 
   /**
    * T98 / ADR-047 and §14: the room's own `roomOver` word ends the room. The
@@ -604,6 +695,10 @@
   function endRoom(): void {
     if (roomEnded) return
     roomEnded = true
+    // T228 / §4.4: a room that is over has nothing to rejoin, so the re-dials
+    // stop here and no timer is left running (the page stays where the room
+    // ended, on its own first screen).
+    reconnect.stop('room-over')
     // The one line the first screen keeps: it says what happened, and it stays
     // until the person enters a room again (`enterRoom`, `submitJoin`).
     endedNotice = true
@@ -652,12 +747,14 @@
   /**
    * T98 / `spec.md` §6's "connection drops": a close with no `roomOver` frame is
    * not the end of the room. The watching screen, the room's code, chat, roster
-   * and playback all stay, and one line says the connection was lost. No retry
-   * is built and the line promises nothing: rejoining is M3's (section 13), and
-   * a second connect would join as a new member rather than the same one.
+   * and playback all stay, and one line says the window is reconnecting.
+   * T228 / §14 row 1: that line is not the end of the story either - the page
+   * arms its next re-dial here (`ui/reconnect.ts`), and the `welcome` of the
+   * connection that lands clears both the line and the ladder.
    */
   function loseConnection(): void {
     connectionLost = true
+    reconnect.afterClose()
     if (dev) console.info('[room] connection lost')
   }
 
@@ -794,6 +891,10 @@
       sentence = null
       // T98: a welcomed connection is a live one again, so no stale lost line.
       connectionLost = false
+      // T228 / §14 row 1: the re-dial landed - the room answered this page's
+      // second `hello` with this snapshot - so the ladder is back on its first
+      // rung and no wait stays armed.
+      reconnect.reset()
       followNewest(true)
       // T110 / ADR-047: a window that joined someone else's room has entered it
       // on this frame - the one carrying this page's own id - because the room
@@ -992,6 +1093,13 @@
           when: () => chatAccepted === acceptedAt,
         })
       } else sentence = ERROR_SENTENCES[frame.code]
+      // T228 / §14 row 1: a refused seat is not a dropped connection. `bad_room`
+      // is the room's answer to a `hello` it will refuse again - the code is not
+      // this room's, the room is closed, or this address is barred (§5) - so the
+      // re-dials stop here instead of meeting the same refusal every five
+      // seconds. That leaves the page where the refusal left it, with its one
+      // sentence, exactly as before this ticket.
+      if (frame.code === 'bad_room') reconnect.stop('refused-seat')
       // ADR-030/§14: a room action this window was not allowed to make is
       // undone locally too. Explaining it is not enough — the gesture already
       // moved this element, and the room did not move with it.
@@ -2673,10 +2781,13 @@
         {/if}
 
         {#if connectionLost}
-          <!-- T98 / §6's "connection drops": one line. The room's code, chat,
-               roster and playback all stay; there is no retry and the line
-               promises none (rejoining is M3's, section 13). -->
-          <p class="connection-lost" role="status">The connection to the room was lost.</p>
+          <!-- T98 / §6's "connection drops", T228 / §14 row 1: one plain line,
+               not a fault and not a dead player. The room's code, chat, roster
+               and playback all stay while the page re-dials, and the `welcome`
+               of the connection that lands takes this line away. -->
+          <p class="connection-lost" role="status">
+            The connection to the room dropped. Reconnecting…
+          </p>
         {/if}
       </section>
 

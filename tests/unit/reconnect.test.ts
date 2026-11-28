@@ -1,0 +1,233 @@
+/**
+ * T228 / `spec.md` §14 row 1: the page re-dials when its socket closes.
+ *
+ * Two rules are proved here and nothing else: the backoff schedule (§14's "a
+ * member's connection drops" happens again and again, so the second wait is
+ * longer than the first and the ladder stops growing at its cap), and the three
+ * endings that leave nothing to rejoin. The dialler that opens the socket and
+ * sends `hello` lives in `src/ui/App.svelte`, which has no DOM test; the ladder
+ * was put in a module so that this file can hold it.
+ */
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  FIRST_RETRY_MS,
+  MAX_RETRY_MS,
+  createReconnect,
+  retryDelayMs,
+} from '../../src/ui/reconnect.ts'
+import type { RetryTimers } from '../../src/ui/reconnect.ts'
+
+/**
+ * The page's two timer calls, held rather than fired: `waits` is every delay the
+ * ladder asked for, in order, and `pending` is what is still armed. A real clock
+ * would make this file take fifteen seconds and prove no more.
+ */
+interface FakeClock extends RetryTimers {
+  /** Every delay asked for, in the order it was asked for. */
+  waits: number[]
+  /** How many waits are armed right now. */
+  pending(): number
+  /** Fire the one armed wait, as a timer would. */
+  run(): void
+}
+
+function fakeClock(): FakeClock {
+  let next = 0
+  const armed = new Map<number, () => void>()
+  const waits: number[] = []
+  return {
+    waits,
+    set(callback: () => void, ms: number): unknown {
+      next += 1
+      armed.set(next, callback)
+      waits.push(ms)
+      return next
+    },
+    clear(handle: unknown): void {
+      armed.delete(handle as number)
+    },
+    pending(): number {
+      return armed.size
+    },
+    run(): void {
+      const first = [...armed.entries()][0]
+      assert.ok(first !== undefined, 'no wait is armed to run')
+      const [handle, callback] = first
+      armed.delete(handle)
+      callback()
+    },
+  }
+}
+
+test('the ladder waits 0.5 s, then doubles, and stops growing at 5 s', () => {
+  // §14's row happens again and again: a socket that comes back and drops again
+  // must not be dialled every half second for ever.
+  assert.deepEqual(
+    [0, 1, 2, 3, 4, 5, 6, 10].map((attempt) => retryDelayMs(attempt)),
+    [500, 1000, 2000, 4000, 5000, 5000, 5000, 5000],
+  )
+  assert.equal(retryDelayMs(0), FIRST_RETRY_MS)
+  // A clock that jumped, or a caller counting nonsense, is read as the first
+  // rung rather than as a NaN delay that would fire at once.
+  assert.equal(retryDelayMs(-3), FIRST_RETRY_MS)
+  assert.equal(retryDelayMs(Number.NaN), FIRST_RETRY_MS)
+  assert.equal(retryDelayMs(1.7), 1000)
+  assert.equal(retryDelayMs(900), MAX_RETRY_MS)
+})
+
+test('one close arms the first wait, and only the wait firing dials', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  reconnect.afterClose()
+  assert.deepEqual(clock.waits, [FIRST_RETRY_MS])
+  // Nothing is dialled before the wait is up: that is the backoff, not a spin.
+  assert.equal(dialled, 0)
+  assert.equal(clock.pending(), 1)
+
+  clock.run()
+  assert.equal(dialled, 1)
+  assert.equal(clock.pending(), 0)
+})
+
+test('a second close while a wait is armed never doubles it up', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  // Two closes for one drop - an `onclose` and the `error` that preceded it, a
+  // stalled socket, a repeated teardown - are still one attempt.
+  reconnect.afterClose()
+  reconnect.afterClose()
+  reconnect.afterClose()
+  assert.deepEqual(clock.waits, [FIRST_RETRY_MS])
+  assert.equal(clock.pending(), 1)
+
+  clock.run()
+  assert.equal(dialled, 1)
+  assert.equal(clock.pending(), 0)
+})
+
+test('each re-dial that fails again is the next rung of the ladder', () => {
+  const clock = fakeClock()
+  const reconnect = createReconnect(() => {
+    // The dial that fails at once: `new WebSocket` threw, or the socket closed
+    // before a `welcome` arrived. The next wait is armed from inside this one.
+    reconnect.afterClose()
+  }, clock)
+
+  reconnect.afterClose()
+  clock.run()
+  clock.run()
+  clock.run()
+  clock.run()
+  clock.run()
+  assert.deepEqual(clock.waits, [500, 1000, 2000, 4000, 5000, 5000])
+  assert.equal(clock.pending(), 1)
+})
+
+test('a welcome puts the ladder back on its first rung and leaves no wait behind', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  reconnect.afterClose()
+  clock.run()
+  reconnect.afterClose()
+  assert.equal(reconnect.attempts(), 2)
+
+  reconnect.reset()
+  assert.equal(clock.pending(), 0)
+  assert.equal(reconnect.attempts(), 0)
+  assert.equal(reconnect.stoppedBy(), null)
+
+  // The next drop starts from 0.5 s again: the ladder counts a run of failures,
+  // not the room's whole life.
+  reconnect.afterClose()
+  assert.deepEqual(clock.waits, [500, 1000, 500])
+  assert.equal(dialled, 1)
+})
+
+test('a room that is over stops the re-dials and leaves no timer running', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  reconnect.afterClose()
+  // §14 / §4.4: the room's own `roomOver` word is the end, not a dropped
+  // connection, so the page goes back to its first screen and nothing dials.
+  reconnect.stop('room-over')
+  assert.equal(clock.pending(), 0)
+  assert.equal(reconnect.stoppedBy(), 'room-over')
+
+  reconnect.afterClose()
+  assert.equal(clock.pending(), 0)
+  assert.equal(dialled, 0)
+})
+
+test('a refused seat stops the re-dials and leaves no timer running', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  reconnect.afterClose()
+  // §5: the room answered `bad_room` to this window's `hello`. Every later hello
+  // meets the same refusal, so retrying is only a louder way to be refused.
+  reconnect.stop('refused-seat')
+  assert.equal(clock.pending(), 0)
+  assert.equal(reconnect.stoppedBy(), 'refused-seat')
+
+  reconnect.afterClose()
+  assert.equal(clock.pending(), 0)
+  assert.equal(dialled, 0)
+})
+
+test('a deliberate leave stops the re-dials and leaves no timer running', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  reconnect.afterClose()
+  reconnect.stop('leave')
+  assert.equal(clock.pending(), 0)
+  assert.equal(reconnect.stoppedBy(), 'leave')
+
+  reconnect.afterClose()
+  assert.equal(clock.pending(), 0)
+  assert.equal(dialled, 0)
+})
+
+test('a stop is undone by the next deliberate connection, not by a stray close', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  reconnect.afterClose()
+  reconnect.stop('refused-seat')
+  // The person enters a room again: a new connection is a new ladder, so the
+  // next drop in that room re-dials as the first rung.
+  reconnect.reset()
+  assert.equal(reconnect.stoppedBy(), null)
+  reconnect.afterClose()
+  assert.deepEqual(clock.waits, [500, 500])
+  clock.run()
+  assert.equal(dialled, 1)
+})
