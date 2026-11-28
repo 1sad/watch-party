@@ -1362,10 +1362,56 @@ export function attachRoomSocket(
       if (dropPendingPage(room, member.id)) stopPageTimer()
 
       // §14's "owner leaves in file mode: room ends, everyone told plainly, no
-      // pretend recovery" (ADR-024). File mode is the only mode this phase has,
-      // so the end fires whether or not a file was picked. Website mode's
-      // transfer of authority (T22) is a later mode, not a counter-case.
+      // pretend recovery" (ADR-024) - and T07: that is now the *file* case only.
+      // R22 names the killed process **or its window closed cleanly**, so the
+      // owner's own window going in a website room is a link close, not a
+      // goodbye: another node holds the replica, and §12's Stop line says such a
+      // room does not end with the app that held it. The end below still fires in
+      // file mode (§14: the bytes are in this app) and in a website room that has
+      // no other node to move to.
       if (room.owner === member.id) {
+        // A node's window is a seat here, and `room.nodes` lists the seats whose
+        // app can hold the room (a browser guest is a seat with no node, so it
+        // cannot - ADR-061). One heir is enough for the room to move.
+        const heirs = [...sockets.values()].filter(
+          (seat) => seat.id !== member.id && room.nodes.has(seat.id),
+        )
+        // `room.media === null` is §4.2's website mode.
+        if (room.media === null && heirs.length > 0) {
+          // No window outlives the room it belonged to, and the room is leaving.
+          stopPageTimer()
+          stopGateTimer()
+          log(`[room] moved reason=owner_left epoch=${room.authority.epoch} heirs=${heirs.length}`)
+          // A dying process leaves a closed link and no frame, which is exactly
+          // what §4.4 rule 1 reads: every node's relay link ends now, its node
+          // settles 300 ms and reads successorOf() off its replica, and the
+          // successor takes the room (ADR-061). Nothing is said about the room
+          // being over, no replica is discarded and the listener stays up - the
+          // sidecar is alive, only its window is not (the host stops it after).
+          const seated = [...sockets.entries()]
+          // Cleared first: a seat's socket closing is the link close, not a
+          // member leaving, so no "sam left" line may be spoken while it happens.
+          sockets.clear()
+          budgets.clear()
+          lastCorrectionAt.clear()
+          for (const [remaining, seat] of seated) {
+            if (!room.nodes.has(seat.id)) {
+              // A browser guest or the add-on has no node to carry its page
+              // (§14, ADR-061): it ends with this app and is told so, once.
+              send(remaining, { type: 'roomOver', reason: 'owner_left' })
+            }
+            // `close()`, not `terminate()`: the frame above must leave before the
+            // socket does, and a link close is what the survivors read.
+            remaining.close()
+          }
+          for (const remaining of wss.clients) {
+            // Nobody left a `hello`, so there is no room to tell anything: a
+            // process death is the closest true answer.
+            if (seated.some(([socket]) => socket === remaining)) continue
+            remaining.terminate()
+          }
+          return
+        }
         // No window outlives the room it belonged to.
         stopPageTimer()
         // §6.5's gate is a fact about this room, so it ends with the room.

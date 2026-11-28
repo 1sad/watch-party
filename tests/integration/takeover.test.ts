@@ -27,7 +27,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { WebSocket, type WebSocketServer } from 'ws'
 
-import { createRoom, type RoomState } from '../../src/server/room.ts'
+import { createRoom, type RoomMedia, type RoomState } from '../../src/server/room.ts'
 import { createReplica, type RoomReplica } from '../../src/server/replica.ts'
 import { attachRoomSocket } from '../../src/server/socket.ts'
 import type { ClientFrame, ServerFrame } from '../../src/shared/protocol.ts'
@@ -254,5 +254,144 @@ test('T03: three nodes in one room; the authority is destroyed and the room move
     // The authority's listener is already gone when the case reaches here; a
     // second close of a closed server is a no-op, so this is safe either way.
     await authority.kill()
+  }
+})
+
+/**
+ * T07 / R22, `spec.md` §12's Stop line and §14, ADR-024, ADR-061: the
+ * milestone's own line names both halves - "killed **or its window closed
+ * cleanly**" - and only the kill had ever been run. A clean close is the
+ * ordinary path (`host/WatchParty.Host/MainForm.cs` unloads the page while the
+ * sidecar still runs), so it is the one that has to move the room.
+ */
+const FILE: RoomMedia = {
+  kind: 'file',
+  id: 'film-t07',
+  title: 'film.mp4',
+  duration: 60,
+  contentType: 'video/mp4',
+  path: 'C:\\films\\film.mp4',
+}
+
+test('T07: the owner\'s window closing cleanly moves a website room, with no goodbye', async () => {
+  const authority = await startApp(CODE)
+  const nodeB = await startApp('NODE0B7')
+  try {
+    // The owner's own window, and one other node whose window reaches the room
+    // one hop away and whose replica holds it.
+    const sam = await openPage(authority.port, 'sam')
+    assert.equal((await hello(sam, CODE, 'sam')).type, 'welcome')
+    const bob = await openPage(nodeB.port, 'bob', `?node=127.0.0.1:${authority.port}`)
+    const welcomedBob = await hello(bob, CODE, 'bob')
+    assert.equal(welcomedBob.type, 'welcome')
+    if (welcomedBob.type !== 'welcome') return
+
+    // The room's own node list, which is what the close handler reads to know
+    // another node can hold the room; and the replica that will hold it.
+    await waitFor(() => authority.room.nodes.size === 2, 3000, 'the room to learn its two nodes')
+    await waitFor(() => nodeB.replica.latest() !== null, 3000, 'the replica to hold the room')
+
+    // A room worth surviving: its page, and a playhead.
+    sam.send({ type: 'setPage', page: PAGE, epoch: 0 })
+    await waitFor(() => authority.room.page === PAGE, 15_000, 'the page commit')
+    sam.send({ type: 'play', position: 12 })
+    await waitFor(() => nodeB.replica.latest()?.room.playback.playing === true, 3000, 'the play')
+
+    // The clean close: the window's socket closes normally (a WM_CLOSE unloads
+    // the page; nothing is terminated), so the owner's close handler is the one
+    // that runs - the path this ticket is about.
+    const closedAt = Date.now()
+    await sam.close()
+
+    // The room moved and the survivor's own node serves it, inside 2 s.
+    await waitFor(
+      () => nodeB.log.some((line) => line.startsWith('[node] promoted ')),
+      2000,
+      'the successor to take the room after a clean close',
+    )
+    const movedAfterMs = Date.now() - closedAt
+    assert.ok(movedAfterMs < 2000, `the room moved in ${movedAfterMs} ms`)
+    assert.equal(nodeB.room.authority.memberId, welcomedBob.selfId)
+    assert.equal(nodeB.room.authority.epoch, 1, 'the epoch went up by one')
+    assert.equal(nodeB.room.page, PAGE, 'the room\'s page survived the clean close')
+    assert.equal(nodeB.room.playback.playing, true, 'and so did its playhead')
+
+    // No goodbye reached the survivor: not one `roomOver`, and its socket (its
+    // player) never closed, so its picture was never remounted (§4.4, ADR-061).
+    assert.equal(
+      bob.frames.some((frame) => frame.type === 'roomOver'),
+      false,
+      'the survivor was not told the room was over',
+    )
+    assert.equal(bob.closed, false, 'the survivor kept its socket')
+    // And the app that left said the room moved, not that it ended.
+    assert.equal(
+      authority.log.some((line) => line.startsWith('[room] over ')),
+      false,
+      'the owner\'s app did not end the room',
+    )
+    assert.equal(
+      authority.log.some((line) => line.startsWith('[room] moved ')),
+      true,
+      'the owner\'s app left the room to move',
+    )
+
+    // One line in the survivor's window names the new host.
+    const line = await bob.next((frame) => frame.type === 'authorityChanged')
+    assert.equal(line.type === 'authorityChanged' ? line.memberId : null, welcomedBob.selfId)
+
+    // The room is a room: a chat still crosses it.
+    bob.send({ type: 'chat', text: 'after the clean close' })
+    const heard = await bob.next(
+      (frame) => frame.type === 'chat' && frame.kind === 'user' && frame.text === 'after the clean close',
+    )
+    assert.equal(heard.type, 'chat')
+    await bob.close()
+  } finally {
+    await nodeB.kill()
+    await authority.kill()
+  }
+})
+
+test('T07: a file room still ends, in one sentence, when the owner\'s window closes cleanly', async () => {
+  const owner = await startApp(CODE)
+  const guest = await startApp('T07G01')
+  try {
+    const sam = await openPage(owner.port, 'sam')
+    assert.equal((await hello(sam, CODE, 'sam')).type, 'welcome')
+    // File mode (§4.2: `media` set, `page` clear): the owner's app holds the only
+    // copy of the bytes, so no survivor can serve this room (§14, ADR-024).
+    owner.room.media = FILE
+    const bob = await openPage(guest.port, 'bob', `?node=127.0.0.1:${owner.port}`)
+    assert.equal((await hello(bob, CODE, 'bob')).type, 'welcome')
+    await waitFor(
+      () => guest.replica.latest()?.room.media?.id === FILE.id,
+      3000,
+      'the replica to hold the room\'s file',
+    )
+
+    // The same clean close as the website case: the owner's window goes while
+    // the sidecar still runs.
+    await sam.close()
+
+    // §14: one plain sentence, the socket closes behind it, and nothing claims
+    // the room moved.
+    const over = await bob.next((frame) => frame.type === 'roomOver')
+    assert.equal(over.type === 'roomOver' ? over.reason : null, 'owner_left')
+    await waitFor(() => bob.closed, 3000, 'the page socket to close behind the line')
+    await settle(600)
+    assert.equal(
+      guest.log.some((line) => line.startsWith('[node] promoted ')),
+      false,
+      'the survivor did not take a file room',
+    )
+    assert.equal(
+      owner.log.some((line) => line.startsWith('[room] over reason=owner_left')),
+      true,
+      'the owner\'s app ended the file room, as it always has',
+    )
+  } finally {
+    await guest.kill()
+    await owner.kill()
   }
 })
