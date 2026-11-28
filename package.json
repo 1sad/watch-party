@@ -12,6 +12,7 @@
     "test:integration": "node --test --test-timeout=45000 --test-force-exit \"tests/integration/*.test.ts\"",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "addon": "node scripts/build-addon.mjs",
+    "addon:package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-addon.ps1",
     "portable": "node scripts/build-portable.mjs",
     "portable:full": "node scripts/build-portable.mjs --full",
     "portable:debug": "node scripts/build-portable.mjs --debug"
