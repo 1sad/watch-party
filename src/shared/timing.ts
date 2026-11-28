@@ -183,6 +183,44 @@ export function reportFrom(position: number, member: Pick<Member, 'timelineOffse
 }
 
 /**
+ * §6.7's first extra rule, in the one place the number lives (ticket 230): a
+ * changed `timelineOffset` moves this member's own target by up to 5 s, so for
+ * this long the ladder says nothing about them — no nudge, no seek, no snap and
+ * no strike. Without it, a member who has just pressed "Align here" is read as
+ * five seconds of drift and hard-sought back to where the press found them.
+ */
+export const OFFSET_SUPPRESS_MS = 2000
+
+/**
+ * §4.5's floor, on its own: a member's own target is never before the start of
+ * the film. `roomPosition + offset < 0` is a negative offset early in a film,
+ * and the client holds at 0 and shows "waiting for the room" rather than
+ * writing a negative `currentTime` (which some players refuse and others round
+ * to the first frame, silently losing the hold).
+ */
+export function clampToStart(position: number): number {
+  return Number.isFinite(position) ? Math.max(0, position) : 0
+}
+
+/**
+ * §4.5's target **for a seek**: the member's own position (`targetFor`), floored
+ * at 0 and, when the room knows the media's length, kept a quarter second short
+ * of its end by `clampToMedia`. The gate and the page both move a playhead with
+ * this rather than with the raw sum, so a member holding −5 at the start of a
+ * film is put on 0 instead of being asked to seek past it.
+ */
+export function seekTargetFor(
+  playback: Playback,
+  member: Pick<Member, 'timelineOffset'>,
+  nowMs: number,
+  duration?: number,
+): number {
+  const target = clampToStart(targetFor(playback, member, nowMs))
+  if (duration === undefined || !Number.isFinite(duration) || duration <= 0) return target
+  return clampToMedia(target, duration)
+}
+
+/**
  * §6.4, corrected 2026-11-20: `now + max(2 × maxRtt, 1.5 s)`. The 1.5 s floor
  * dominates any group whose worst round trip is under 750 ms — which, on a
  * home LAN, is all of them. `maxRtt` is the largest `rtt` from §5's reports.

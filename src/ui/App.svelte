@@ -15,6 +15,7 @@
     type ReportFrame,
     type ServerFrame,
     type SetMediaFrame,
+    type SetOffsetFrame,
     type WireMember,
   } from '../shared/protocol.ts'
   import { parseJoinLink, readJoinLink, UNREADABLE_LINK, UNREACHABLE_ROOM } from './join.ts'
@@ -45,6 +46,11 @@
     pageFollowStep,
     screenFor,
     siteAfterPreview,
+    alignOffset,
+    nudgedOffset,
+    offsetControlsShown,
+    offsetLabel,
+    OFFSET_NUDGES,
     HIDE_SITE_MESSAGE,
     NO_PUT_BACKS,
     type PutBackRecord,
@@ -101,8 +107,9 @@
     authorityNow,
     emptyEstimate,
     estimateOffset,
+    expected,
     sampleFrom,
-    targetFor,
+    seekTargetFor,
     type OffsetEstimate,
   } from '../shared/timing.ts'
 
@@ -332,6 +339,22 @@
   let ownerOrigin = $state<string | null>(null)
   /** Where the player loads the room's file from, or `null` while the room has none. */
   const playerSrc = $derived(ownerOrigin === null ? null : mediaUrl(ownerOrigin, media, roomCode))
+
+  /**
+   * T230 / §4.5: this member's own `timelineOffset`, read off the room's
+   * `members` frame. The **authority** stores it and broadcasts it, so what the
+   * panel shows is the number the room computes this member's targets from —
+   * never a second copy kept here (§6.7's "an offset the room does not know is a
+   * member being seeked back every few seconds").
+   */
+  const myOffset = $derived(members.find((member) => member.id === selfId)?.timelineOffset ?? 0)
+  /**
+   * §4.5's scope and §7.2's: the offset controls belong to **website mode**.
+   * File mode hands every window the same bytes, so the panel is not drawn there
+   * and `timelineOffset` stays 0; the room's own fields decide, exactly as
+   * `pageSide` reads them.
+   */
+  const offsetPanel = $derived(offsetControlsShown({ page: roomPage, media }))
 
   /**
    * T07 item 2's one line. A page that has not been put on the room's position
@@ -961,14 +984,21 @@
       driveSite(frame)
     } else if (frame.type === 'ready') {
       // §6.5 steps 2-3: the room is paused at the seek's target and this window
-      // owes it an answer. Where its own copy belongs is `targetFor` — the room's
-      // position plus this member's `timelineOffset` (§6.7) — and the file player
-      // and the site view each take it from here rather than deriving it again.
+      // owes it an answer. Where its own copy belongs is `seekTargetFor` — the
+      // room's position plus this member's `timelineOffset` (§6.7), floored at
+      // the start of the film so a member holding −5 early on is put on 0 rather
+      // than asked to seek past it (§4.5's clamping) — and the file player and
+      // the site view each take it from here rather than deriving it again.
       const me = members.find((member) => member.id === selfId)
       gateTarget =
         playback === null
           ? null
-          : targetFor(playback, { timelineOffset: me?.timelineOffset ?? 0 }, authorityClock())
+          : seekTargetFor(
+              playback,
+              { timelineOffset: me?.timelineOffset ?? 0 },
+              authorityClock(),
+              playback.timelineDuration,
+            )
       gateSeq += 1
       // T227: the line's count is the room's own, read off this frame - the
       // half it still owes an answer from, against the members it named online.
@@ -1167,6 +1197,48 @@
     // belongs to the preview's page, not the room's film, so it stays here.
     if (previewHolds(pendingPreview, frame.type)) return
     socket.send(JSON.stringify(frame))
+  }
+
+  // ---- T230: §4.5's offset, from the room's own panel ---------------------------
+
+  /**
+   * One press of the panel — "Align here" or a nudge. §5's `setOffset` is the
+   * frame, and the value is the room's: the authority stores it on this member's
+   * row, re-broadcasts `members`, and computes this member's targets from it.
+   * Nothing here writes `timelineOffset` locally, so the panel cannot show a
+   * number the room has not accepted.
+   *
+   * §6.7: the press is **silent**. The element is put on its new target locally
+   * (the same plan the gate's own seek uses, so the skip window and the echoes
+   * are one rule), no `seek` goes to the room, no chat line is posted (R34), and
+   * the authority issues no correction for this member for `OFFSET_SUPPRESS_MS`
+   * — so the 5 s a press adds is never read as 5 s of drift and sought away.
+   * "Align here" wants no movement at all: its target is where this member's
+   * playhead already is, and `gateSeekPlan` returns `null` inside
+   * `SEEK_SKIP_SECONDS` of it.
+   */
+  function applyOffset(next: number): void {
+    if (socket === null || selfId === null) return
+    const frame: SetOffsetFrame = { type: 'setOffset', timelineOffset: next }
+    socket.send(JSON.stringify(frame))
+    if (playback === null || roomPage === null || pendingPreview !== null) return
+    const member = { timelineOffset: next }
+    const target = seekTargetFor(playback, member, authorityClock(), playback.timelineDuration)
+    postToSite(gateSeekPlan(elected, target, revision, 'seek'))
+  }
+
+  /**
+   * §4.5's primary control: while the room is paused, one press sets the offset
+   * to `room.position − my.position` (the sign falls out of the arithmetic, so
+   * nobody reasons about whose copy is ahead). One member with a dub's 5 s front
+   * logo reads `+5.0 s` and their picture stays exactly where it is, because
+   * their copy really is that far into the film.
+   */
+  function alignHere(): void {
+    if (playback === null || elected === null) return
+    // `room.position` is §6.2's one function: a paused room has not moved, so it
+    // is the position itself, and a playing one would be where the room is now.
+    applyOffset(alignOffset(expected(playback, authorityClock()), elected.t))
   }
 
   // ---- T9a2: the owner's picker --------------------------------------------------
@@ -1693,7 +1765,9 @@
         return
       }
       if (decision.kind === 'correct' && playback !== null) {
-        postToSite(planFromState(playback, revision, playbackReason, elected, authorityClock()))
+        postToSite(
+          planFromState(playback, revision, playbackReason, elected, authorityClock(), myOffset),
+        )
       }
     }
   }
@@ -1778,6 +1852,10 @@
       stateReason: playbackReason,
       elected,
       nowMs: authorityClock(),
+      // T230 / §6.7: a newly elected or newly navigated player is put on **this
+      // member's** position, not the room's, so an offset survives a mirror
+      // switch instead of being undone by the first realign.
+      memberOffset: myOffset,
     })
     if (step.unaligned && !unaligned) startAlignWatch()
     if (!step.unaligned) stopAlignWatch()
@@ -1916,7 +1994,12 @@
    */
   function driveSite(frame: { playback: Playback; revision: number; reason: PlaybackReason }): void {
     if (roomPage === null || pendingPreview !== null) return
-    postToSite(planFromState(frame.playback, frame.revision, frame.reason, elected, authorityClock()))
+    // T230 / §4.5: the `state` carries the **room's** position; this member's
+    // copy belongs this member's offset along it, so the same frame lands two
+    // differently-edited copies in the same place in the film.
+    postToSite(
+      planFromState(frame.playback, frame.revision, frame.reason, elected, authorityClock(), myOffset),
+    )
   }
 
   /**
@@ -2885,6 +2968,36 @@
               </ul>
             {/if}
 
+            {#if offsetPanel && selfId !== null && !roomEnded}
+              <!-- T230 / §4.5: the offset controls are the room's own panel's, and
+                   they are here whether or not this member is flagged (T229's badge
+                   points at them, it does not reveal them). Hidden entirely in file
+                   mode, where every window has the same bytes (§4.5's scope, §7.2);
+                   nothing of this is chat (R34). -->
+              <div class="offset-panel" data-offset-panel>
+                <div class="offset-row">
+                  <button
+                    type="button"
+                    class="align"
+                    data-align-here
+                    disabled={playback === null || playback.playing}
+                    title="With the room paused, put this member's copy back in line with it"
+                    onclick={alignHere}>Align here</button
+                  >
+                  {#each OFFSET_NUDGES as step (step)}
+                    <button
+                      type="button"
+                      class="nudge"
+                      data-offset-nudge={step}
+                      title="Move this member's own offset by {step} s"
+                      onclick={() => applyOffset(nudgedOffset(myOffset, step))}
+                    >{step > 0 ? `+${step}` : `−${-step}`}</button>
+                  {/each}
+                </div>
+                <p class="offset-value" data-offset-value>{offsetLabel(myOffset)}</p>
+              </div>
+            {/if}
+
             <div class="messages" bind:this={chatList} onscroll={pinFromScroll}>
               {#each chat as message (message.id)}
                 {#if message.kind === 'system'}
@@ -3740,6 +3853,50 @@
     line-height: 1.5;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+
+  /* T230 / §4.5: the offset controls, in the room's own panel above the log.
+     One row that wraps inside the chat column's 380 px (R40) and one line for
+     the value this member holds; the buttons are quiet, so the log stays the
+     column's loudest thing. */
+  .offset-panel {
+    flex: 0 0 auto;
+    margin: 0 0 0.5rem;
+    padding: 0 0.25rem 0.4rem;
+    border-bottom: 1px solid #2c2d36;
+  }
+
+  .offset-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .offset-row button {
+    padding: 0.15rem 0.45rem;
+    border: 1px solid #3a3b46;
+    border-radius: 0.4rem;
+    background: #20212a;
+    color: #e9e9ef;
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+  }
+
+  .offset-row button:hover:enabled {
+    border-color: #5a5b68;
+  }
+
+  .offset-row button:disabled {
+    color: #6a6b78;
+    cursor: default;
+  }
+
+  .offset-panel .offset-value {
+    margin: 0.35rem 0 0;
+    color: #9a9aab;
+    font-size: 0.78rem;
   }
 
   /* ADR-049: the messages are the column's only scroller. The bar is thin and

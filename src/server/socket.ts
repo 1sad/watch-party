@@ -24,7 +24,7 @@ import {
   CORRECTION_DEADBAND_SECONDS,
   decideCorrection,
   driftTarget,
-  reportFrom,
+  OFFSET_SUPPRESS_MS,
   targetFor,
 } from '../shared/timing.ts'
 import {
@@ -239,6 +239,12 @@ export function attachRoomSocket(
    * session, not about the room.
    */
   const lastCorrectionAt = new Map<string, number>()
+  /**
+   * §6.7's silence after a `setOffset` (ticket 230): the authority instant this
+   * member last changed its own offset. Beside `lastCorrectionAt` for the same
+   * reason — it is a fact about this member's session, not about the room.
+   */
+  const offsetSetAt = new Map<string, number>()
   const wss = new WebSocketServer({ server, path: '/' })
 
   const send = (socket: PeerSocket, frame: ServerFrame): void => {
@@ -653,6 +659,27 @@ export function attachRoomSocket(
           if (ack.complete) releaseGate(member.id)
           return
         }
+        case 'setOffset': {
+          // §4.5 / §5's `setOffset {timelineOffset}` (ticket 230). A member's own
+          // copy against the room's timeline, and only in a room watching a
+          // website: file mode receives the same bytes in every window, so the
+          // control is hidden there and the value stays 0 (§4.5's scope, §7.2).
+          // In a file room the frame is dropped like one this file cannot read
+          // (§5's last rule) — nothing stored, no `members` moved.
+          if (room.page === null) return
+          if (typeof frame.timelineOffset !== 'number' || !Number.isFinite(frame.timelineOffset)) return
+          const offset = frame.timelineOffset
+          if (member.timelineOffset === offset) return
+          member.timelineOffset = offset
+          offsetSetAt.set(member.id, now())
+          // The value is the room's, not the member's alone: the authority
+          // computes this member's targets from it, so §5's `members` is what
+          // tells every window — and this member's own row is how the page reads
+          // back what it just set. Nothing of it is chat (R34).
+          broadcastMembers()
+          debug(`offset member=${member.id} timelineOffset=${offset}`)
+          return
+        }
         case 'report': {
           // §5: a measurement, never a command. It may produce a correction to
           // **this member only**; it can never move `playback` or `revision`
@@ -702,16 +729,37 @@ export function attachRoomSocket(
             return
           }
 
+          // §6.7's first extra rule (ticket 230): an offset the member has just
+          // taken moves its own target by up to 5 s, and a correction aimed at
+          // the target it had a moment ago is exactly the jump the press was
+          // trying to avoid. For OFFSET_SUPPRESS_MS the ladder says nothing about
+          // this member — no nudge, no seek, no snap — and takes no strike
+          // meanwhile, so the window that follows starts clean.
+          const offsetAt = offsetSetAt.get(member.id)
+          if (offsetAt !== undefined && at - offsetAt < OFFSET_SUPPRESS_MS) {
+            member.driftStrikes = 0
+            debug(`offset-silent member=${member.id} since=${offsetAt} at=${at}`)
+            return
+          }
+
           // §4.5's sign, once: the member's playhead in room time versus where
           // the room says this member's copy should be. T221b2: the upper bound
           // is the media's own end, not a seek's bound - §4.5's quarter second
           // is where a *seek* stops, and using it here read a film sitting at its
           // end as exactly the deadband of drift and snapped that member for ever.
+          // §6.2's one function, plus §4.5's sign: `target` is where **this
+          // member's** copy belongs (`targetFor`, offset included; T221b2 bounds
+          // it by the media's own end). T230: the drift is that target against
+          // the member's own reported position — §6.7's own snippet,
+          // `drift = target − video.currentTime`. Subtracting the offset from
+          // the report *and* adding it to the target applies it twice, which is
+          // a member standing exactly on its own target reading 2 × offset of
+          // drift and being snapped away from it every few seconds.
           const target =
             duration === undefined
               ? targetFor(room.playback, member, at)
               : driftTarget(room.playback, member, at, duration)
-          const drift = reportFrom(frame.position, member) - target
+          const drift = frame.position - target
           const bad = Math.abs(drift) >= CORRECTION_DEADBAND_SECONDS
           // §6.3's first guard: consecutive bad reports, cleared by a good one.
           // A buffering report still counts — the drift is real even though the
@@ -757,9 +805,15 @@ export function attachRoomSocket(
           // `state`: the frame shape the page already applies, sent to this
           // socket alone. `room.playback` is untouched, so no revision moves
           // and no other member is disturbed (R8).
+          //
+          // T230 / §5: the frame carries the **room's** timeline, as `state`
+          // always has, and each page maps that into its own copy by adding its
+          // offset (§6.7). This frame's target is already the member's own, so
+          // the value on the wire is that target less the offset — otherwise the
+          // page adds it a second time and lands a dub two logos past the room.
           const correction: Playback = {
             ...room.playback,
-            position: decision.target ?? target,
+            position: (decision.target ?? target) - member.timelineOffset,
             updatedAt: at,
           }
           send(socket, stateFrame(correction, room.revision, room.authority.memberId, 'seek'))

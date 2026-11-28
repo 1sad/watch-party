@@ -19,6 +19,7 @@ import type { PlayerCandidate, PlayerReason } from './player.ts'
 import {
   SEEK_AHEAD_SECONDS,
   SEEK_SKIP_SECONDS,
+  clampToStart,
   expected,
   nudgeRateAt,
   nudgeSettled,
@@ -208,13 +209,20 @@ export function planFromState(
   reason: PlaybackReason,
   elected: PlayerCandidate | null,
   nowMs: number,
+  /**
+   * §4.5/§6.7: this member's own `timelineOffset`, applied on this side of the
+   * comparison exactly as the authority applies it on its own — the `state`
+   * frame carries the **room's** position, and this member's copy belongs that
+   * many seconds along. Absent means 0 (a file room, where §4.5 keeps it 0).
+   */
+  memberOffset = 0,
 ): PagePlan | null {
   if (elected === null) return null
 
   const startAt = playback.startAt
   const scheduled =
     playback.playing && typeof startAt === 'number' && Number.isFinite(startAt) && startAt > nowMs
-  const target = expected(playback, scheduled ? startAt : nowMs)
+  const target = clampToStart(expected(playback, scheduled ? startAt : nowMs) + memberOffset)
   const leadMs = scheduled ? startAt - nowMs : undefined
   const offTarget =
     elected.readyState >= 1 && Math.abs(elected.t - target) > SEEK_SKIP_SECONDS
@@ -288,13 +296,21 @@ export function realignPlan(
   reason: PlaybackReason,
   elected: PlayerCandidate | null,
   nowMs: number,
+  /**
+   * §4.5/§6.7: this member's own `timelineOffset`. A player that has just been
+   * elected, or whose document has just navigated, is put on **this member's**
+   * position and not the room's — otherwise the first navigation after "Align
+   * here" drags a five-second dub straight back onto the sub's timeline, and the
+   * ladder spends the evening undoing it.
+   */
+  memberOffset = 0,
 ): PagePlan | null {
   if (elected === null) return null
 
   const startAt = playback.startAt
   const scheduled =
     playback.playing && typeof startAt === 'number' && Number.isFinite(startAt) && startAt > nowMs
-  const target = expected(playback, scheduled ? startAt : nowMs)
+  const target = clampToStart(expected(playback, scheduled ? startAt : nowMs) + memberOffset)
   const leadMs = scheduled ? startAt - nowMs : undefined
   const offTarget = elected.readyState < 1 || Math.abs(elected.t - target) > SEEK_SKIP_SECONDS
   const first = { source: elected.source, href: elected.href, id: elected.id, reason, revision }
@@ -542,6 +558,12 @@ export interface FollowerInput {
   stateReason: PlaybackReason
   elected: PlayerCandidate | null
   nowMs: number
+  /**
+   * §4.5/§6.7: this member's own `timelineOffset`, which `realignPlan` puts on
+   * **this** side of the comparison. Absent means 0 — a file room, where §4.5
+   * keeps the value at 0, and every caller that predates ticket 230.
+   */
+  memberOffset?: number
 }
 
 export interface FollowerStep {
@@ -578,7 +600,14 @@ export function followerStep(input: FollowerInput): FollowerStep {
   }
 
   return {
-    realign: realignPlan(input.playback, input.revision, input.stateReason, input.elected, input.nowMs),
+    realign: realignPlan(
+      input.playback,
+      input.revision,
+      input.stateReason,
+      input.elected,
+      input.nowMs,
+      input.memberOffset ?? 0,
+    ),
     report: false,
     unaligned: false,
   }

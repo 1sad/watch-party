@@ -338,6 +338,19 @@ export interface NudgeFrame {
 }
 
 /**
+ * m→a: §5's `setOffset {timelineOffset}` — this member's own copy against the
+ * room's timeline (§4.5, ticket 230). It is per member and the sender is the
+ * member: the authority stores it on that row and re-broadcasts `members`, so
+ * every window computes this member's target from the same number
+ * (`targetFor`/`reportFrom`). §4.5's scope keeps the value at 0 in a file room.
+ */
+export interface SetOffsetFrame {
+  type: 'setOffset'
+  /** §4.5: `expectedFor(member) = expected(room) + timelineOffset`. Seconds. */
+  timelineOffset: number
+}
+
+/**
  * a→m: §6.5's gate progress, in the shape §5 declares — `ready[]`, `waiting[]`
  * and the deadline (ticket 226). Both lists are member ids: `ready` are the
  * windows whose player has said it can play the seek's target, `waiting` the
@@ -404,6 +417,7 @@ export type ClientFrame =
   | PingFrame
   | ReportFrame
   | ReadyAckFrame
+  | SetOffsetFrame
 
 export interface WelcomeFrame {
   type: 'welcome'

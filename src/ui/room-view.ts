@@ -320,3 +320,69 @@ export function pageFollowStep(fields: PageFollowFields, record: PutBackRecord):
   if (count >= PUT_BACK_LIMIT) return { kind: 'stop', record: { ...kept, stopped: true }, announce: true }
   return { kind: 'putBack', record: { key, count: count + 1, stopped: false } }
 }
+
+// ---- T230: §4.5's offset, in the room's own panel ---------------------------------
+
+/**
+ * §4.5's deliberate pair of directions: −5 / −1 / +1 / +5 seconds. Which way is
+ * "wrong" depends on whose copy the room is using, so the panel offers both
+ * (that is the spec's own line about the sign table), in this order — the big
+ * steps outside, the fine ones inside, as a person reads them.
+ */
+export const OFFSET_NUDGES = [-5, -1, 1, 5] as const
+
+/**
+ * §4.5's "Align here": `timelineOffset = my.position − room.position`. The sign
+ * falls out of the arithmetic rather than out of a person's reasoning about
+ * whose copy is ahead, which is the whole point of the primary control.
+ *
+ * The subtraction runs this way round because §4.5 states the offset three
+ * times and only one of the three can be right: `expectedFor(member) =
+ * expected(room) + timelineOffset`, the sign table ("my content runs 5 s ahead →
+ * **+5**"), and §6.7's `target = expected + offset` all say a copy five seconds
+ * further into the film holds `+5`. So the value is the difference the room must
+ * **add** to its own position to know where this member's playhead belongs —
+ * which is also what makes the press silent: the new target is exactly where the
+ * member's picture already is, so nothing jumps (§4.5's whole purpose). The
+ * reverse subtraction turns one press into a jump of twice the gap.
+ *
+ * Bytes are noise: every offset this app stores is a tenth of a second (the
+ * badge reads tenths too), so the value is rounded there and two identical
+ * presses cannot differ in the label.
+ */
+export function alignOffset(roomPosition: number, myPosition: number): number {
+  return roundOffset(myPosition - roomPosition)
+}
+
+/** One nudge, from the value this member holds now (§4.5's nudge set). */
+export function nudgedOffset(current: number, step: number): number {
+  return roundOffset(current + step)
+}
+
+/**
+ * What the member reads beside the controls. `+5.0 s` is a dub whose front logo
+ * is 5 s long (§4.5's worked example): this member's copy runs that far ahead of
+ * the room, so their picture is that far into the film.
+ */
+export function offsetLabel(timelineOffset: number): string {
+  if (!Number.isFinite(timelineOffset) || Math.abs(timelineOffset) < 0.05) return 'in line with the room'
+  const sign = timelineOffset > 0 ? '+' : '−'
+  return `your copy runs ${sign}${Math.abs(timelineOffset).toFixed(1)} s`
+}
+
+/**
+ * §4.5's scope, and §7.2's: offsets exist in **website mode only**. File mode
+ * gives every viewer the same bytes, so the control is not drawn at all and
+ * `timelineOffset` stays 0 there. The test is the room's own fields, exactly as
+ * `pageSide` reads them, so the panel cannot offer a control the room would
+ * refuse.
+ */
+export function offsetControlsShown(room: RoomPageFields): boolean {
+  return pageSide(room).kind === 'site'
+}
+
+function roundOffset(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.round(value * 10) / 10
+}
+
