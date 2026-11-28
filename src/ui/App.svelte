@@ -35,7 +35,7 @@
   import { PAGE_STAGE_MS, canonicalPage, playbackAfterPageCommit, setPageFrame } from '../shared/page.ts'
   import { siteViewAddress, youtubeVideoId, isYouTubeEmbedAddress } from '../shared/youtube.ts'
   import { previewHolds, type PendingPreview } from './preview.ts'
-  import { PRESS_PLAY_BUTTON, pictureFor, pressPlaySentence } from './picture-area.ts'
+  import { PRESS_PLAY_BUTTON, gateWaitingLine, pictureFor, pressPlaySentence } from './picture-area.ts'
   import { EMBED_POLL_MS, createEmbedSite, embedFrameOf, type EmbedSite } from '../shared/embed-site.ts'
   import {
     closeOutcome,
@@ -265,6 +265,14 @@
   let gateTarget = $state<number | null>(null)
   let gateSeq = 0
   let gateAckedSeq = 0
+  /**
+   * T227 / R8: §5's `ready` frame's two halves as the last one stated them, so the
+   * picture area can say who the room is waiting for ("waiting for 2 of 5"). The
+   * frame is the room's own count — `waiting[]` against the members it called
+   * online — so this window reads it rather than guessing from anything local, and
+   * a `state` (the release, §6.5 step 4) takes the line away with it.
+   */
+  let gateWaiting = $state<{ ready: string[]; waiting: string[] } | null>(null)
   /**
    * The authority epoch this window's room view is stamped with (§4.3 invariant
    * 6): `welcome` says which era the replica belongs to, and every
@@ -759,6 +767,7 @@
       // T226: a fresh snapshot is a fresh room view; a gate from the connection
       // this one replaced is not something this window can still answer.
       gateTarget = null
+      gateWaiting = null
       // §4.1's controllers, as the snapshot stated them: T06 uses this to tell a
       // controller's click on the site's player from a guest's.
       controllers = frame.room.controllers
@@ -812,8 +821,10 @@
       playbackReason = frame.reason
       // §6.5: a `state` is the room moving the playhead, and the gate's own
       // release is one of them — either way the seek this window was waiting to
-      // answer is over, so no further `readyAck` belongs to it.
+      // answer is over, so no further `readyAck` belongs to it, and T227's line
+      // goes with the gate it was drawn for.
       gateTarget = null
+      gateWaiting = null
       // T06 item 1: the site view's player is a follower too (ADR-029), and a
       // `state` is the one frame that moves it.
       driveSite(frame)
@@ -828,6 +839,9 @@
           ? null
           : targetFor(playback, { timelineOffset: me?.timelineOffset ?? 0 }, authorityClock())
       gateSeq += 1
+      // T227: the line's count is the room's own, read off this frame - the
+      // half it still owes an answer from, against the members it named online.
+      gateWaiting = { ready: frame.ready, waiting: frame.waiting }
       // The site view's half of "seek to your own target first": the gated
       // `state` moved the elected element to the room's position, and the offset
       // is this window's alone, so the seek that carries it is made here.
@@ -1069,6 +1083,20 @@
    * ordinary website is the only one left as words (R54).
    */
   const pictureWords = $derived(pictureArea.kind === 'words' ? pictureArea.text : null)
+
+  /**
+   * T227 / R8, §6.5 step 3: the one plain line the picture area carries while the
+   * gate is open, or `null` when the room is not waiting for anybody. The rule is
+   * `ui/picture-area.ts`'s and it reads only the authority's frame, so two windows
+   * of one room cannot say different counts. It is not a chat line: the chat is
+   * the room's log about the film and the page (R42).
+   *
+   * The line is drawn where the picture area is - the app view's own picture, or
+   * the top of the column when the window host has docked this page as the chat
+   * beside its site view (ADR-047), because in that layout the app view draws no
+   * picture of its own and the line would otherwise be nowhere.
+   */
+  const gateLine = $derived(gateWaitingLine(gateWaiting))
 
   /**
    * T179 / R54, ADR-054 and ADR-006 as amended: the address of the app-owned
@@ -2521,12 +2549,26 @@
          number is written in this file - the fallbacks in the CSS are for a
          browser or a test. -->
     <div class="watch">
+      <!-- T227 / R8: while §6.5's gate is open the room says who it is waiting
+           for, and the count is the authority's `ready` frame. In this layout the
+           app view is the chat column beside the host's site view (ADR-047), so
+           the line sits at the top of the column: the picture area it belongs to
+           is the site view's here, and this page draws no picture of its own. -->
+      {#if panel === 'chat' && gateLine !== null}
+        <p class="gate-waiting" role="status" data-gate-waiting>{gateLine}</p>
+      {/if}
       <!-- T99 / ADR-047 ("the host's dock wins"): while the host docks the app
            view as a column the page is the chat column alone, so there is no
            picture element at all - not an empty one - whatever `data-layout`
            says. In file mode the picture is ours and stays. -->
       {#if panel !== 'chat'}
         <div class="picture">
+          <!-- T227 / R8: the gate's one plain line above the picture, naming how
+               many members the room is waiting for. It is drawn for this window
+               too when its own picture is the one not ready yet. -->
+          {#if gateLine !== null}
+            <p class="gate-waiting" role="status" data-gate-waiting>{gateLine}</p>
+          {/if}
           {#if selfId !== null && playback !== null && !roomEnded}
             {#if embedAddress !== null}
               <!-- T179 / R54, ADR-054: a YouTube room with no window host carries
@@ -3173,6 +3215,21 @@
     font-size: 1rem;
     line-height: 1.5;
     color: #c8c8d2;
+  }
+
+  /* T227 / R8, §6.5 step 3: the gate's one plain line. It sits above the picture
+     (or at the top of the chat column when the host has made this page the chat
+     beside its site view, ADR-047), quiet enough not to be mistaken for news and
+     never a chat line (R42). */
+  .gate-waiting {
+    flex: 0 0 auto;
+    margin: 0 0 0.5rem;
+    padding: 0.3rem 0.6rem;
+    border: 1px solid #2c2d36;
+    border-radius: 8px;
+    background: #1a1b22;
+    color: #c8c8d2;
+    font-size: 0.85rem;
   }
 
   /* T150: the empty picture is a sentence in the area, not a dead rectangle. */

@@ -129,6 +129,40 @@ export function hiddenPicture(fields: HiddenPictureFields): HiddenPicture {
 }
 
 /**
+ * T227 / R8 and §6.5 step 3: the two halves of §5's `ready` frame, as the picture
+ * area's waiting line reads them. Both are the member ids the authority named —
+ * `ready` are the windows that have answered for the seek's target, `waiting` the
+ * ones it still owes — so the line's count is the room's, not a window's guess,
+ * and two windows cannot disagree about it (the same reason `targetFor` carries
+ * the offset sign, §4.5).
+ */
+export interface GateWaiting {
+  ready: readonly string[]
+  waiting: readonly string[]
+}
+
+/**
+ * T227: one plain line while the gate is open — "waiting for 2 of 5" — or `null`
+ * when there is nothing to say. The line is drawn for every window, the ones in
+ * `waiting[]` included: a member whose own picture is not ready yet is waiting
+ * for themselves too, and the room's own count is what it reads.
+ *
+ * The count out of which the missing ones are counted is the frame's own length,
+ * `ready[] + waiting[]`, because that is the set the authority called online when
+ * it opened the gate; §5 says a member who joins while the gate is open is in
+ * neither list, so the total never invents a member the room is not waiting for.
+ *
+ * An empty `waiting[]` is not drawn at all: §6.5 step 4 releases the gate at that
+ * point, so no window ever shows a state that says "waiting for 0 of 5". A
+ * closed gate (`null`) says nothing for the same reason — a `state` is how the
+ * room starts, and it takes the line away with it.
+ */
+export function gateWaitingLine(gate: GateWaiting | null): string | null {
+  if (gate === null || gate.waiting.length === 0) return null
+  return `waiting for ${gate.waiting.length} of ${gate.ready.length + gate.waiting.length}`
+}
+
+/**
  * The rule, in one place. A file wins: `setMedia` clears the page when it takes a
  * file (§4.2), and a room that somehow carried both is read as the file, which is
  * what the picture really is (`pageSide`'s rule in `ui/room-view.ts`).
