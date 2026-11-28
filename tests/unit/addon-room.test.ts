@@ -16,14 +16,18 @@ import assert from 'node:assert/strict'
 
 import {
   CLOCK_KEY,
+  parseSeat,
   RECONNECT_DELAY_MS,
   RoomClient,
   SEAT_KEY,
+  seatTarget,
+  storedSeat,
   type AddonStore,
   type RoomEvent,
   type SocketLike,
   type Timers,
 } from '../../extension/src/room.ts'
+import { storedRoom } from '../../extension/src/background.ts'
 import { emptyView, isJoinTarget, isViewMessage, viewMessage } from '../../extension/src/bridge.ts'
 import { ERROR_SENTENCES } from '../../src/shared/protocol.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
@@ -195,9 +199,74 @@ test('a welcome fills the seat', async () => {
   socket.deliver(welcome())
   await settle()
 
-  assert.deepEqual(harness.data.get(SEAT_KEY), { id: 'm1', proof: 'p1', code: CODE, name: 'Ana' })
+  assert.deepEqual(harness.data.get(SEAT_KEY), {
+    id: 'm1',
+    proof: 'p1',
+    code: CODE,
+    name: 'Ana',
+    address: 'http://10.0.0.9:8123/join?c=ABC234',
+  })
   assert.equal(harness.client.seated, true)
   assert.equal(harness.last()?.type, 'seated')
+})
+
+test('a seat written with the room\'s address round-trips through the storage shim', async () => {
+  const harness = new Harness()
+  await harness.start()
+  harness.open().deliver(welcome())
+  await settle()
+
+  // T215: the address rides in the same value as the rest of the seat, so the
+  // welcome's one storage write keeps the way back to the room with the seat.
+  const stored = harness.data.get(SEAT_KEY)
+  const address = 'http://10.0.0.9:8123/join?c=ABC234'
+  assert.equal((stored as { address?: unknown }).address, address)
+
+  // Read back the way a worker that woke with nothing but storage reads it, and
+  // through the app's own parser - the add-on never builds a target itself.
+  const seat = storedSeat(stored)
+  assert.equal(seat?.id, 'm1')
+  assert.equal(seat?.address, address)
+  assert.deepEqual(seat === null ? null : seatTarget(seat), {
+    host: '10.0.0.9',
+    port: 8123,
+    code: CODE,
+    socketUrl: 'ws://10.0.0.9:8123/',
+  })
+  // The same value, for the room it is for; no seat for any other room.
+  assert.deepEqual(parseSeat(stored, CODE), seat)
+  assert.equal(parseSeat(stored, 'ZZZ999'), null)
+})
+
+test('a worker holding only storage builds its dial instruction from the stored seat', async () => {
+  // No page, no port, no client: exactly what a stopped worker leaves behind - a
+  // map with the seat in it, and nothing else (T215, D11).
+  const data = new Map<string, unknown>()
+  const store: AddonStore = {
+    get: async (key: string): Promise<unknown> => data.get(key),
+    set: async (key: string, value: unknown): Promise<void> => {
+      data.set(key, value)
+    },
+    remove: async (key: string): Promise<void> => {
+      data.delete(key)
+    },
+  }
+
+  assert.equal(await storedRoom(store), null, 'no seat, nowhere to dial')
+
+  data.set(SEAT_KEY, { id: 'm1', proof: 'p1', code: CODE, name: 'Ana' })
+  assert.equal(await storedRoom(store), null, 'a seat from a build with no address cannot dial')
+
+  data.set(SEAT_KEY, { id: 'm1', proof: 'p1', code: CODE, name: 'Ana', address: 'http://10.0.0.9:8123/join?c=ABC234' })
+  assert.deepEqual(await storedRoom(store), {
+    target: { host: '10.0.0.9', port: 8123, code: CODE, socketUrl: 'ws://10.0.0.9:8123/' },
+    name: 'Ana',
+    code: CODE,
+  })
+
+  // An address naming another room is not this seat's way home.
+  data.set(SEAT_KEY, { id: 'm1', proof: 'p1', code: CODE, name: 'Ana', address: 'http://10.0.0.9:8123/join?c=ZZZ999' })
+  assert.equal(await storedRoom(store), null)
 })
 
 test('a second connect presents the same id and proof', async () => {

@@ -16,9 +16,18 @@
  *
  * D6: identity is the add-on's own seat. The app's `wp_member` cookie is
  * per-origin, so the add-on cannot read it from a site's origin; instead a
- * `welcome` fills `{ id, proof, code, name }` in the add-on's own storage and
- * every later `hello` presents that id and proof, which is what makes a reload
- * the same person rather than a second one. A refused `hello` fills nothing.
+ * `welcome` fills `{ id, proof, code, name, address }` in the add-on's own
+ * storage and every later `hello` presents that id and proof, which is what
+ * makes a reload the same person rather than a second one. A refused `hello`
+ * fills nothing.
+ *
+ * T215 / D11: the seat is also the way back from a stopped worker. §10.2's rule
+ * is "never hold state only in memory", so the seat carries the room's address -
+ * the `http://<host>:<port>/join?c=<code>` invitation the app prints, not the
+ * page being watched (that is 218's `room.page`) - written in the same storage
+ * write as the rest. A worker that wakes with nothing but storage rebuilds its
+ * dial instruction from it (`storedSeat` + `seatTarget`), through the app's own
+ * parser, so there is never a second reading of an address in the add-on.
  *
  * The clock (nothing else in the phase owns it, and 209's `rtt` and 210's
  * `nudge` both need it): a `ping` every `PING_INTERVAL_MS`, the offset from the
@@ -50,7 +59,8 @@ import {
   sampleFrom,
   type OffsetEstimate,
 } from '../../src/shared/timing.ts'
-import { UNREACHABLE_ROOM, type JoinTarget } from '../../src/ui/join.ts'
+import { invitationAddress } from '../../src/ui/invite-address.ts'
+import { readJoinLink, UNREACHABLE_ROOM, type JoinTarget } from '../../src/ui/join.ts'
 
 /** The two keys this add-on keeps in its own storage. One seat, one clock. */
 export const SEAT_KEY = 'wpAddonSeat'
@@ -60,15 +70,19 @@ export const CLOCK_KEY = 'wpAddonClock'
 export const RECONNECT_DELAY_MS = 1000
 
 /**
- * The seat, exactly the four values the ticket names. `proof` is `''` when the
- * room issued none (an older room); a hello then presents only the id, which is
- * also what the app's page does when it has no cookie yet.
+ * The seat: the four values the room issued, plus the address it was reached by
+ * (T215). `proof` is `''` when the room issued none (an older room); a hello
+ * then presents only the id, which is also what the app's page does when it has
+ * no cookie yet. `address` is `''` only for a seat written by a build that did
+ * not keep one - it is still a seat to present, but not one that can dial.
  */
 export interface Seat {
   id: string
   proof: string
   code: string
   name: string | null
+  /** The room's own invitation: `http://<host>:<port>/join?c=<code>` (D11). */
+  address: string
 }
 
 /**
@@ -134,33 +148,81 @@ export function chromeStore(): AddonStore | null {
 }
 
 /**
+ * The stored seat, whichever room it is for, or null. T215: this is what a
+ * worker holding only storage reads, so it cannot be given a code to check
+ * against - the seat is the only thing that remembers the room.
+ */
+export function storedSeat(stored: unknown): Seat | null {
+  if (typeof stored !== 'object' || stored === null) return null
+  const record = stored as Partial<Seat>
+  if (typeof record.id !== 'string' || record.id.trim() === '') return null
+  if (typeof record.code !== 'string' || record.code.trim() === '') return null
+  return {
+    id: record.id,
+    proof: typeof record.proof === 'string' ? record.proof : '',
+    code: record.code,
+    name: typeof record.name === 'string' ? record.name : null,
+    address: typeof record.address === 'string' ? record.address : '',
+  }
+}
+
+/**
  * The stored seat for **this** room, or null. Storage is data from another day
  * - a hand-edited value, an older build's shape, a seat for another room - and
  * each of those reads as "no seat", so a stale proof is never presented to a
  * room that never issued it.
  */
 export function parseSeat(stored: unknown, code: string): Seat | null {
-  if (typeof stored !== 'object' || stored === null) return null
-  const record = stored as Partial<Seat>
-  if (record.code !== code) return null
-  if (typeof record.id !== 'string' || record.id.trim() === '') return null
-  return {
-    id: record.id,
-    proof: typeof record.proof === 'string' ? record.proof : '',
-    code,
-    name: typeof record.name === 'string' ? record.name : null,
-  }
+  const seat = storedSeat(stored)
+  if (seat === null || seat.code !== code) return null
+  return seat
+}
+
+/**
+ * The room's own plain invitation for this address - the app's one builder, not
+ * a second template (`invitationAddress`, ADR-056) - so the window, the app's
+ * page and the add-on's stored seat all name the room the same way.
+ */
+export function roomAddress(target: JoinTarget): string {
+  return (
+    invitationAddress({
+      surface: 'app-guest',
+      code: target.code,
+      ownAddress: null,
+      roomOrigin: `http://${target.host}:${target.port}`,
+      pageOrigin: null,
+    }) ?? ''
+  )
+}
+
+/**
+ * The dial instruction a stored seat implies, or null. T215: a woken worker has
+ * no page and no live port to tell it where the room is, so the address in the
+ * seat is read back through the app's own parser (`readJoinLink`) - and a seat
+ * whose address names another room is not this seat's way home.
+ */
+export function seatTarget(seat: Seat): JoinTarget | null {
+  if (seat.address.trim() === '') return null
+  const reading = readJoinLink(seat.address)
+  if (reading.kind !== 'target' || reading.target.code !== seat.code) return null
+  return reading.target
 }
 
 /**
  * The seat a `welcome` fills. `selfId` is the room's answer for this
  * connection; `proof` is this connection's alone (ADR-053) and goes to nobody
- * else's screen or storage.
+ * else's screen or storage. `address` is the room this connection was reached
+ * by (T215), kept in the same value so it is written by the same storage write.
  */
-export function seatFromWelcome(welcome: WelcomeFrame, code: string, name: string | null): Seat | null {
+export function seatFromWelcome(
+  welcome: WelcomeFrame,
+  code: string,
+  name: string | null,
+  address: string,
+): Seat | null {
   const id = typeof welcome.selfId === 'string' ? welcome.selfId.trim() : ''
   if (id === '') return null
-  return { id, proof: typeof welcome.proof === 'string' ? welcome.proof : '', code, name }
+  return { id, proof: typeof welcome.proof === 'string' ? welcome.proof : '', code, name, address }
 }
 
 /** The clock record, kept beside the seat: the last answer, and which room's. */
@@ -258,6 +320,8 @@ export interface RoomClientOptions {
  */
 export class RoomClient {
   private readonly target: JoinTarget
+  /** The room's own invitation, written with the seat (T215). */
+  private readonly address: string
   private readonly name: string | null
   private readonly store: AddonStore
   private readonly emit: (event: RoomEvent) => void
@@ -278,6 +342,7 @@ export class RoomClient {
 
   constructor(options: RoomClientOptions) {
     this.target = options.target
+    this.address = roomAddress(options.target)
     this.name = options.name ?? null
     this.store = options.store
     this.emit = options.onEvent ?? (() => {})
@@ -426,8 +491,10 @@ export class RoomClient {
 
     switch (frame.type) {
       case 'welcome': {
-        // D6: the room's answer is the seat; nothing else fills it.
-        const seat = seatFromWelcome(frame, this.target.code, this.name)
+        // D6: the room's answer is the seat; nothing else fills it. T215: the
+        // address it was reached by rides in the same value, so one write keeps
+        // the seat and the way back to the room together.
+        const seat = seatFromWelcome(frame, this.target.code, this.name, this.address)
         if (seat === null) return
         this.seat = seat
         this.reconnects = 1
@@ -499,14 +566,17 @@ export class RoomClient {
   /**
    * One sentence per code, from the app's own table - never a new sentence
    * written here. A refused `hello` is not a seat: nothing stays stored for this
-   * room, and the client stops rather than knocking again.
+   * room, and the client stops rather than knocking again. The seat goes before
+   * the sentence is published (T215), so the page's `dataset.wpAddonRoom` - read
+   * back from what is held - is already empty when the refusal is painted.
    */
   private refused(code: ErrorCode): void {
+    if (code === 'bad_room') {
+      this.stopped = true
+      this.forgetSeat()
+    }
     this.emit({ type: 'refused', code, sentence: ERROR_SENTENCES[code] })
-    if (code !== 'bad_room') return
-    this.stopped = true
-    this.forgetSeat()
-    this.stop()
+    if (code === 'bad_room') this.stop()
   }
 
   private async rememberSeat(seat: Seat): Promise<void> {

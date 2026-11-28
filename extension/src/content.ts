@@ -79,8 +79,16 @@ import {
   type Viewport,
 } from './panel.ts'
 import { PLAYER_REPORT_TTL_MS, reportIsNewer, type FrameReport } from '../../src/shared/player.ts'
-import { readJoinLink } from '../../src/ui/join.ts'
-import { isReportsMessage, isRoomFrameMessage, isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
+import { readJoinLink, UNREACHABLE_ROOM } from '../../src/ui/join.ts'
+import {
+  isReportsMessage,
+  isRoomFrameMessage,
+  isViewMessage,
+  ROOM_PORT,
+  type RoomRequest,
+  type RoomView,
+} from './bridge.ts'
+import { chromeStore, SEAT_KEY, storedSeat } from './room.ts'
 import { ReportSender } from './report.ts'
 import { ObeyPlayer } from './obey.ts'
 import { installKeyGuard, innerTarget, pathHasHost } from './keys.ts'
@@ -931,6 +939,31 @@ export class Panel {
     this.onJoin(address, this.joinName.value.trim())
   }
 
+  /**
+   * Put the room's address in the join box (T215). The add-on already knows the
+   * room it was in - the seat carries its address - so a rejoin must not ask a
+   * person to paste what the add-on has stored. An address already typed is
+   * never overwritten.
+   */
+  setJoinAddress(address: string): void {
+    if (address === '' || this.joinInput.value !== '') return
+    this.joinInput.value = address
+  }
+
+  /**
+   * The background went away (T215): the panel keeps the room it was showing -
+   * the name, the count and the log - and offers Join again in its own words,
+   * because a press is the only thing that can bring the room back and a silent
+   * freeze is the fault this repairs (D11).
+   */
+  setReconnect(sentence: string): void {
+    this.joined = false
+    this.joinBox.hidden = false
+    this.form.hidden = true
+    this.members.textContent = this.memberText(this.memberCount)
+    this.setSentence(sentence)
+  }
+
   /** Hide the panel, leaving the bubble. The input is left, so the page gets its keys back. */
   collapse(): void {
     this.input.blur()
@@ -1120,6 +1153,25 @@ export class Panel {
   return root.querySelector(PANEL_HOST_TAG)
 }
 
+/**
+ * Put the room's address in the join box from the seat the add-on holds (T215).
+ * A worker that went to sleep leaves the panel with a Join to press and nothing
+ * typed; the address is already in the add-on's own storage, so asking a person
+ * to paste it again would be asking them to remember what the add-on knows. A
+ * session with no storage simply has an empty box, which still takes a link.
+ */
+async function prefillJoinBox(): Promise<void> {
+  const panel = currentPanel
+  const store = chromeStore()
+  if (panel === null || store === null) return
+  try {
+    const seat = storedSeat(await store.get(SEAT_KEY))
+    if (seat !== null) panel.setJoinAddress(seat.address)
+  } catch {
+    // No storage, no prefill: the box still takes a pasted link.
+  }
+}
+
 /** The bits of a `chrome.runtime.Port` this file uses. */
 type ChromePort = {
   postMessage(message: unknown): void
@@ -1130,6 +1182,8 @@ type ChromePort = {
 /** The bits of `chrome.runtime` this file uses. */
 export type ChromeRuntime = {
   connect(info: { name: string }): ChromePort
+  /** T215: the Join path that starts a stopped worker and is answered. */
+  sendMessage?: (message: unknown) => Promise<unknown>
 }
 
 /** The add-on's `chrome.runtime`, or null outside an extension (a test, a plain page). */
@@ -1139,24 +1193,47 @@ export function chromeRuntime(): ChromeRuntime | null {
 }
 
 /**
+ * What the panel says when the background went away (T215): the room stays
+ * painted, and Join is the press that brings it back. It is the panel's own
+ * sentence, not the room's - the room never said anything, the worker died
+ * (§10.2).
+ */
+export const REJOIN_SENTENCE = 'The room went quiet: press Join to come back.'
+
+/**
  * Paint the panel from the room's one view: whether there is a room, its name
  * and size, its messages, and the last refusal. Idempotent - the background
  * sends the whole thing on every change, so the same call serves a page that
  * has just loaded into a room and one that has been in it for an hour.
+ *
+ * T215: the same call writes `dataset.wpAddonRoom`, the top document's read of
+ * the room's code while a seat is held and empty when it is not - `wpAddon`
+ * beside it is the version, which reads the same whether the room was reached or
+ * not, so a check built on that could not fail.
  */
-export function applyView(panel: Panel, view: RoomView): void {
+export function applyView(panel: Panel, view: RoomView, root: Document = document): void {
   panel.setJoined(view.joined)
   panel.setRoom(view.code === null ? 'Watch Party' : `Room ${view.code}`, view.memberCount)
   panel.setMessages(view.messages)
   panel.setSentence(view.sentence)
+  if (isTopFrame() && root.documentElement !== null) {
+    root.documentElement.dataset.wpAddonRoom = view.joined && view.code !== null ? view.code : ''
+  }
 }
 
 /**
- * The bridge to the background (D3): one long-lived `Port`, three verbs out
+ * The bridge to the background (D3): one `Port` at a time, three verbs out
  * (join, say something, and T209's `report`), the room's view and its report
  * count in. The address is read by the app's own parser here - the panel hands
  * over the text a person pasted, and a link the parser refuses never reaches
  * the background at all.
+ *
+ * T215: the port is the thing that dies with the worker (§10.2), so nothing that
+ * matters may depend on it being open. A disconnected port is dropped, the
+ * panel keeps the room and says so, and the next Join press reopens one - the
+ * connect itself is what starts a stopped worker - while the Join travels as a
+ * message the worker must answer (D11). A page that has just loaded opens its
+ * own port, and the background rebuilds the room from the stored seat.
  *
  * A frame without a panel (every frame that is not the top document) still
  * connects, because the elected film may be in it and its report needs a way out.
@@ -1170,10 +1247,105 @@ export interface RoomBridgeHost {
 
 export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null = chromeRuntime()): void {
   if (runtime === null) return
-  const port = runtime.connect({ name: ROOM_PORT })
   const panel = host.panel
   const sender = host.sender
   const obey = host.obey
+
+  /** The port in hand, or null once the background went away. */
+  let port: ChromePort | null = null
+
+  /** Wire one port: what comes in on it, and what happens when it dies. */
+  const attach = (opened: ChromePort): void => {
+    opened.onMessage.addListener((message: unknown) => {
+      if (isViewMessage(message)) {
+        if (panel !== null) applyView(panel, message.view)
+        return
+      }
+      if (isReportsMessage(message)) {
+        // The clock's answer, for the one frame that reports; and the count the
+        // top document carries as `dataset.wpAddonSent` (T209).
+        sender?.setRtt(message.rtt)
+        if (isTopFrame()) document.documentElement.dataset.wpAddonSent = String(message.sent)
+        return
+      }
+      if (isRoomFrameMessage(message)) {
+        // T210: the room's decision, and the estimate it is read against. A frame
+        // that is not holding the elected film has no element and does nothing.
+        obey?.onFrame(message.frame, message.estimate)
+      }
+    })
+    opened.onDisconnect.addListener(() => {
+      // §10.2: the worker was stopped. The panel keeps the room it is showing and
+      // offers Join again, in its own words - a press that can do nothing must
+      // not look like one that worked, and neither must a room that went quiet
+      // (D11). Nothing is invented here: the room's own sentences are the room's.
+      if (port === opened) port = null
+      if (sender !== null) {
+        sender.onSend = null
+        sender.stop()
+      }
+      if (obey !== null) {
+        obey.onPersonEvent = null
+        obey.stop()
+      }
+      panel?.setReconnect(REJOIN_SENTENCE)
+    })
+    if (sender !== null) {
+      sender.onSend = (frame): void => {
+        opened.postMessage({ type: 'report', frame })
+      }
+      // The cadence runs in every frame; a frame that was never told the winner
+      // is its own has no film to read and sends nothing.
+      sender.start()
+    }
+    if (obey !== null) {
+      // §6.6's other half: a press that is not ours is a measurement the room may
+      // want now rather than at the next beat. One report, built by the sender, so
+      // the add-on still has exactly one verb on this channel (D1a).
+      obey.onPersonEvent = (): void => {
+        sender?.tick()
+      }
+      obey.start()
+    }
+  }
+
+  /** Open a port. A stopped worker is started by the connect itself (§10.2). */
+  const openPort = (): ChromePort | null => {
+    if (port !== null) return port
+    try {
+      const opened = runtime.connect({ name: ROOM_PORT })
+      attach(opened)
+      port = opened
+      return opened
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Hand one request to the background the way that wakes it: `sendMessage` is
+   * answered by the worker itself, so a Join cannot vanish into a dead port
+   * (D11). When there is no `sendMessage` to call (a stand-in, a test), the port
+   * carries it and the view is the answer.
+   */
+  const ask = async (request: RoomRequest): Promise<void> => {
+    const opened = openPort()
+    if (runtime.sendMessage === undefined) {
+      opened?.postMessage(request)
+      return
+    }
+    let reply: unknown
+    try {
+      reply = await runtime.sendMessage(request)
+    } catch {
+      // No worker answered: the press did not happen, and it says so.
+      panel?.setSentence(UNREACHABLE_ROOM)
+      return
+    }
+    const answer = reply as { ok?: unknown; sentence?: unknown } | null
+    if (answer === null || typeof answer !== 'object' || answer.ok !== false) return
+    panel?.setSentence(typeof answer.sentence === 'string' ? answer.sentence : UNREACHABLE_ROOM)
+  }
 
   if (panel !== null) {
     panel.onJoin = (address: string, name: string): void => {
@@ -1183,63 +1355,14 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
         return
       }
       panel.setSentence(null)
-      port.postMessage({ type: 'join', target: reading.target, name })
+      void ask({ type: 'join', target: reading.target, name })
     }
     panel.onSend = (text: string): void => {
-      port.postMessage({ type: 'chat', text })
+      openPort()?.postMessage({ type: 'chat', text })
     }
   }
 
-  if (sender !== null) {
-    sender.onSend = (frame): void => {
-      port.postMessage({ type: 'report', frame })
-    }
-    // The cadence runs in every frame; a frame that was never told the winner is
-    // its own has no film to read and sends nothing.
-    sender.start()
-  }
-
-  if (obey !== null) {
-    // §6.6's other half: a press that is not ours is a measurement the room may
-    // want now rather than at the next beat. One report, built by the sender, so
-    // the add-on still has exactly one verb on this channel (D1a).
-    obey.onPersonEvent = (): void => {
-      sender?.tick()
-    }
-    obey.start()
-  }
-
-  port.onMessage.addListener((message: unknown) => {
-    if (isViewMessage(message)) {
-      if (panel !== null) applyView(panel, message.view)
-      return
-    }
-    if (isReportsMessage(message)) {
-      // The clock's answer, for the one frame that reports; and the count the
-      // top document carries as `dataset.wpAddonSent` (T209).
-      sender?.setRtt(message.rtt)
-      if (isTopFrame()) document.documentElement.dataset.wpAddonSent = String(message.sent)
-      return
-    }
-    if (isRoomFrameMessage(message)) {
-      // T210: the room's decision, and the estimate it is read against. A frame
-      // that is not holding the elected film has no element and does nothing.
-      obey?.onFrame(message.frame, message.estimate)
-    }
-  })
-  port.onDisconnect.addListener(() => {
-    // The background went away (a worker restart is session 2's, D9). The
-    // panel keeps what it shows and stops answering; nothing is invented here.
-    if (panel !== null) {
-      panel.onJoin = null
-      panel.onSend = null
-    }
-    if (sender !== null) sender.onSend = null
-    if (obey !== null) {
-      obey.onPersonEvent = null
-      obey.stop()
-    }
-  })
+  openPort()
 }
 
 /** The panel this page's script made, for the resize clamp and the key guard. */
@@ -1319,6 +1442,7 @@ function start(): void {
     // Nothing has been sent yet; a read before the first report says 0 rather
     // than undefined (T209's live check reads this twice).
     document.documentElement.dataset.wpAddonSent = '0'
+    void prefillJoinBox()
   }
 
   window.addEventListener('message', (event: MessageEvent) => {
