@@ -10,15 +10,19 @@
  * `extension/src/obey.ts` touches no DOM: the four numbers and the three calls a
  * `<video>` exposes go in as a plain object, so `node --test` imports it
  * directly (D2).
+ *
+ * T220 adds the join's one apply: the playback a `welcome` carries puts a late
+ * arrival where the room is (`onWelcome`), inside ADR-039's deadband, once - and
+ * the seek it makes is never reported back as the friend's own command.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { ObeyPlayer, type ObeyVideo } from '../../extension/src/obey.ts'
-import { isRoomFrameMessage, roomFrameMessage } from '../../extension/src/bridge.ts'
+import { isRoomFrameMessage, isSnapshotMessage, roomFrameMessage, snapshotMessage } from '../../extension/src/bridge.ts'
 import { RoomClient, memoryStore, type SocketLike } from '../../extension/src/room.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
-import { decideCorrection } from '../../src/shared/timing.ts'
+import { CORRECTION_DEADBAND_SECONDS, decideCorrection, expected } from '../../src/shared/timing.ts'
 import type { NudgeFrame, Playback, StateFrame } from '../../src/shared/protocol.ts'
 
 const LINK = 'http://127.0.0.1:8123/join?c=ABC234'
@@ -163,6 +167,88 @@ test('a programmatic seek is silent; a person\'s seek is the one frame that goes
   assert.equal(obey.attached, true)
 })
 
+/**
+ * The room's playback as a `welcome` carries it (§4.1): the same four numbers a
+ * `state` has, and no frame around them. `updatedAt` is the test's wall clock, so
+ * a playing room's `expected` at this instant is its position.
+ */
+function playbackAt(position: number, playing: boolean): Playback {
+  return { playing, position, updatedAt: 1_000_000, rate: 1 }
+}
+
+test('a welcome at 300 s is one seek into the deadband, with the room\'s own pause', () => {
+  const film = new FakeFilm()
+  // A friend who has just landed on the page: the film is at the start and paused.
+  film.place(0)
+  film.paused = true
+  const clock = clocks()
+  const { obey, sent } = player(film, clock)
+  const playback = playbackAt(300, false)
+
+  obey.onWelcome(playback, ESTIMATE)
+
+  assert.deepEqual(film.calls, ['seek:300'], 'one write, and no play() the room did not ask for')
+  // ADR-039: the applied position is the room's own, so the corrector that takes
+  // over has nothing inside the deadband to correct - it is not walked in.
+  const roomNow = expected(playback, clock.wall)
+  assert.ok(
+    Math.abs(film.currentTime - roomNow) <= CORRECTION_DEADBAND_SECONDS,
+    `${film.currentTime} s is inside ${CORRECTION_DEADBAND_SECONDS} s of the room at ${roomNow} s`,
+  )
+  assert.equal(film.paused, true, 'the room is paused, so the film is')
+  // §6.6 / ADR-030: the seeked that write caused is in the echo set, so the room
+  // never hears the friend's own command.
+  assert.equal(sent(), 0)
+})
+
+test('a welcome for a playing room places the film at the room\'s position and starts it', () => {
+  const film = new FakeFilm()
+  film.place(0)
+  film.paused = true
+  const clock = clocks()
+  const { obey } = player(film, clock)
+  const playback = playbackAt(300, true)
+
+  obey.onWelcome(playback, ESTIMATE)
+
+  assert.deepEqual(film.calls, ['seek:300', 'play'])
+  assert.equal(film.paused, false)
+  assert.ok(Math.abs(film.currentTime - expected(playback, clock.wall)) <= CORRECTION_DEADBAND_SECONDS)
+})
+
+test('a second welcome applies nothing, and the applied seek was never reported back', () => {
+  const film = new FakeFilm()
+  film.place(0)
+  film.paused = true
+  const { obey, sent } = player(film)
+  const playback = playbackAt(300, false)
+
+  obey.onWelcome(playback, ESTIMATE)
+  assert.deepEqual(film.calls, ['seek:300'])
+
+  // The same snapshot again - a reconnect, or the background repeating it to a
+  // second page. D13: one apply, at join; the corrector owns the playhead after.
+  obey.onWelcome(playback, ESTIMATE)
+  assert.deepEqual(film.calls, ['seek:300'], 'no second seek, no second play or pause')
+
+  // The apply's seek was claimed by §6.6's set, so nothing went out... and a move
+  // that really is the friend's still does, so the counter is not simply broken.
+  assert.equal(sent(), 0)
+  film.fire('seeked')
+  assert.equal(sent(), 1)
+})
+
+test('a welcome with no playback applies nothing', () => {
+  const film = new FakeFilm()
+  const { obey, sent } = player(film)
+
+  obey.onWelcome(null, ESTIMATE)
+
+  assert.deepEqual(film.calls, [], 'a room with no film yet has nothing to place')
+  assert.equal(film.currentTime, 100, 'the film is left exactly where it was')
+  assert.equal(sent(), 0)
+})
+
 test('the buffering rule is decideCorrection\'s, and the film\'s real readyState is what it gets', () => {
   const input = {
     drift: -1,
@@ -236,6 +322,23 @@ test('the bridge\'s room-frame message carries one frame and the clock, and refu
   assert.equal(isRoomFrameMessage({ ...message, frame: { type: 'play' } }), false, 'a guest is told no command')
   assert.equal(
     isRoomFrameMessage({ ...message, estimate: { offset: Number.NaN, rtt: 20 } }),
+    false,
+    'a position cannot be read against a clock that is not a number',
+  )
+})
+
+test('the bridge\'s snapshot message carries the room\'s playback and the clock, and refuses a stranger', () => {
+  const playback = playbackAt(300, false)
+  const message = snapshotMessage(playback, ESTIMATE)
+  assert.equal(isSnapshotMessage(message), true)
+  assert.deepEqual(message.playback, playback)
+  assert.equal(isSnapshotMessage({ ...message, playback: null }), true, 'a room with no film yet is a snapshot too')
+
+  assert.equal(isSnapshotMessage({ ...message, kind: 'wpAddonRoom:frame' }), false)
+  assert.equal(isSnapshotMessage({ ...message, playback: { playing: 'yes' } }), false, 'a playback is four numbers and a flag')
+  assert.equal(isSnapshotMessage({ ...message, playback: { ...playback, position: Number.NaN } }), false)
+  assert.equal(
+    isSnapshotMessage({ ...message, estimate: { offset: Number.NaN, rtt: 20 } }),
     false,
     'a position cannot be read against a clock that is not a number',
   )

@@ -7,9 +7,10 @@
  *
  * A page opens one long-lived `Port` named `ROOM_PORT`, sends three verbs - join,
  * say something, hand over a report - and receives the whole `RoomView` on every
- * change, the report count, and (T210) the room's own `state`/`nudge` frames to
- * obey. One view rather than a diff: a page that has just loaded into a room and
- * a page that has been in it for an hour are painted from the same value.
+ * change, the report count, (T210) the room's own `state`/`nudge` frames to
+ * obey, and (T220) the snapshot a join carries. One view rather than a diff: a
+ * page that has just loaded into a room and a page that has been in it for an
+ * hour are painted from the same value.
  *
  * This module has no DOM and no `chrome` call, so `node --test` imports it (D2).
  */
@@ -146,6 +147,55 @@ function isEstimate(value: unknown): value is OffsetEstimate {
   )
 }
 
+/**
+ * The room's playback as the join found it (T220, D13), so a friend who arrives
+ * mid-film is aligned once instead of being walked in by §6.3's ladder.
+ *
+ * It is `welcome.room.playback` - the snapshot the app's own page treats as the
+ * command that puts it where the room is (`Player.svelte`'s `applyState`) - or
+ * the last `state` since, because a page that loaded after the welcome (218's
+ * navigation, a player frame that arrives late) never saw that welcome at all.
+ * The playback is handed over untouched: where the playhead is now is
+ * `expected()`'s to say, on the background's clock, and a guest applies it once
+ * and reports nothing of it (D1a).
+ */
+export const SNAPSHOT_KIND = 'wpAddonRoom:snapshot'
+
+export interface SnapshotMessage {
+  kind: typeof SNAPSHOT_KIND
+  /** `null` is a room with no film yet (§4.2): there is nothing to place. */
+  playback: Playback | null
+  /** The background's clock estimate: `authorityNow()`'s input, not a second clock. */
+  estimate: OffsetEstimate
+}
+
+export function snapshotMessage(playback: Playback | null, estimate: OffsetEstimate): SnapshotMessage {
+  return { kind: SNAPSHOT_KIND, playback, estimate }
+}
+
+export function isSnapshotMessage(message: unknown): message is SnapshotMessage {
+  if (typeof message !== 'object' || message === null) return false
+  const carried = message as Partial<SnapshotMessage>
+  if (carried.kind !== SNAPSHOT_KIND) return false
+  if (carried.playback !== null && playbackOf(carried.playback) === null) return false
+  return isEstimate(carried.estimate)
+}
+
+/**
+ * §4.1's `Playback`, or null when a value is not one. Both the room's own frames
+ * and the snapshot a `welcome` carries go through this: it is the one reading of
+ * what a playback is, so the bridge and `room.ts` cannot disagree about it.
+ */
+export function playbackOf(value: unknown): Playback | null {
+  if (typeof value !== 'object' || value === null) return null
+  const playback = value as Partial<Playback>
+  if (typeof playback.playing !== 'boolean') return null
+  if (typeof playback.position !== 'number' || !Number.isFinite(playback.position)) return null
+  if (typeof playback.updatedAt !== 'number' || !Number.isFinite(playback.updatedAt)) return null
+  if (typeof playback.rate !== 'number' || !Number.isFinite(playback.rate)) return null
+  return playback as Playback
+}
+
 /** Whether a value is one of the two frames a page may be asked to obey. */
 function isRoomFrame(value: unknown): value is StateFrame | NudgeFrame {
   if (typeof value !== 'object' || value === null) return false
@@ -160,15 +210,7 @@ function isRoomFrame(value: unknown): value is StateFrame | NudgeFrame {
   }
   if (frame.type !== 'state') return false
   const state = value as Partial<StateFrame>
-  const playback = state.playback as Partial<Playback> | undefined
-  return (
-    typeof playback === 'object' &&
-    playback !== null &&
-    typeof playback.playing === 'boolean' &&
-    typeof playback.position === 'number' &&
-    typeof playback.updatedAt === 'number' &&
-    typeof playback.rate === 'number'
-  )
+  return playbackOf(state.playback) !== null
 }
 
 export function isRoomFrameMessage(message: unknown): message is RoomFrameMessage {

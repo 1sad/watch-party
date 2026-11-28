@@ -13,6 +13,8 @@
  *
  * T218 adds §10.3's two frames - the page a `welcome` snapshot carries and the
  * `pageCommitted` that announces a change - and the cases at the end of the file.
+ * T220 adds the other half of that snapshot: `welcome.room.playback`, handed on
+ * with the seat so a friend who joins mid-film is aligned once, not walked in.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -420,6 +422,37 @@ test('a room with no page announces no page', async () => {
   socket.deliver({ type: 'pageCommitted', page: '', by: 'owner', at: 9000 })
   await settle()
   assert.equal(harness.events.filter((event) => event.type === 'page').length, 0)
+})
+
+test('a welcome hands the room\'s playback on, and a room with no film says null', async () => {
+  const harness = new Harness()
+  await harness.start()
+  const socket = harness.open()
+
+  // D13 / 220: `welcome.room.playback` is the snapshot the app's own page applies
+  // as its first command (`Player.svelte`'s `applyState`), so it crosses with the
+  // seat. The add-on used to drop it, which is why a late arrival had to be walked
+  // in by the ladder.
+  const playback = { playing: true, position: 300, updatedAt: 1_000, rate: 1 }
+  socket.deliver(welcome({ room: { code: CODE, playback } }))
+  await settle()
+
+  const seated = harness.events.filter((event) => event.type === 'seated')
+  assert.equal(seated.length, 1)
+  const first = seated[0]
+  assert.ok(first !== undefined && first.type === 'seated')
+  assert.deepEqual(first.playback, playback, 'the room\'s own numbers, untouched')
+
+  // §4.2: a room that has no film yet carries no playback at all - the add-on has
+  // nothing to place and stays where it is.
+  socket.deliver(welcome())
+  await settle()
+
+  const again = harness.events.filter((event) => event.type === 'seated')
+  assert.equal(again.length, 2, 'the second welcome re-seats the same member')
+  const second = again[1]
+  assert.ok(second !== undefined && second.type === 'seated')
+  assert.equal(second.playback, null)
 })
 
 test('the view the background sends is the one shape the page accepts', () => {

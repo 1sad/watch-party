@@ -49,6 +49,7 @@ import {
   type ErrorCode,
   type HelloFrame,
   type NudgeFrame,
+  type Playback,
   type PongFrame,
   type ReportFrame,
   type ServerFrame,
@@ -67,6 +68,7 @@ import {
 import { invitationAddress } from '../../src/ui/invite-address.ts'
 import { readJoinLink, UNREACHABLE_ROOM, type JoinTarget } from '../../src/ui/join.ts'
 import { canonicalPage } from '../../src/shared/page.ts'
+import { playbackOf } from './bridge.ts'
 
 /** The two keys this add-on keeps in its own storage. One seat, one clock. */
 export const SEAT_KEY = 'wpAddonSeat'
@@ -264,7 +266,19 @@ export function estimateFromClock(record: ClockRecord): OffsetEstimate {
 
 /** What the room client tells its owner. The background turns these into a view. */
 export type RoomEvent =
-  | { type: 'seated'; selfId: string; code: string; members: WireMember[]; chat: ChatMessage[] }
+  | {
+      type: 'seated'
+      selfId: string
+      code: string
+      members: WireMember[]
+      chat: ChatMessage[]
+      /**
+       * 220 / D13: `welcome.room.playback`, the room's own snapshot of where the
+       * film is - the value the app's page applies as its first command, and the
+       * one the add-on used to discard. `null` is a room with no film yet.
+       */
+      playback: Playback | null
+    }
   | { type: 'members'; members: WireMember[] }
   | { type: 'chat'; message: ChatMessage }
   | { type: 'clock'; rtt: number }
@@ -557,6 +571,9 @@ export class RoomClient {
           code: this.target.code,
           members: Array.isArray(frame.members) ? frame.members : [],
           chat: Array.isArray(frame.chatTail) ? frame.chatTail : [],
+          // D13 / 220: the snapshot crosses with the seat, read through the
+          // bridge's one reading of a playback (never trusted as JSON before).
+          playback: playbackOf(frame.room?.playback),
         })
         // §10.3's first moment: the page the room is already on rides in the
         // snapshot a join carries (`welcome.room.page`), and a member that has

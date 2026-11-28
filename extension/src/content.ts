@@ -92,6 +92,7 @@ import { readJoinLink, UNREACHABLE_ROOM } from '../../src/ui/join.ts'
 import {
   isReportsMessage,
   isRoomFrameMessage,
+  isSnapshotMessage,
   isViewMessage,
   ROOM_PORT,
   type RoomRequest,
@@ -1369,6 +1370,13 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
         // T210: the room's decision, and the estimate it is read against. A frame
         // that is not holding the elected film has no element and does nothing.
         obey?.onFrame(message.frame, message.estimate)
+        return
+      }
+      if (isSnapshotMessage(message)) {
+        // T220 / D13: where the room is, as the join found it. The frame holding
+        // the elected film applies it once; every other frame has no element and
+        // does nothing. From that apply on, the ordinary corrector owns it.
+        obey?.onWelcome(message.playback, message.estimate)
       }
     })
     opened.onDisconnect.addListener(() => {

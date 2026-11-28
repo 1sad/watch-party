@@ -56,6 +56,7 @@ import {
   isJoinTarget,
   reportsMessage,
   roomFrameMessage,
+  snapshotMessage,
   ROOM_PORT,
   VIEW_CHAT_MAX,
   viewMessage,
@@ -64,8 +65,8 @@ import {
   type RoomViewMessage,
 } from './bridge.ts'
 import { sanitiseReport } from './report.ts'
-import type { ChatMessage, WireMember } from '../../src/shared/protocol.ts'
-import { emptyEstimate } from '../../src/shared/timing.ts'
+import type { ChatMessage, Playback, WireMember } from '../../src/shared/protocol.ts'
+import { emptyEstimate, type OffsetEstimate } from '../../src/shared/timing.ts'
 import { UNREADABLE_LINK, type JoinTarget } from '../../src/ui/join.ts'
 
 /** The bits of a `chrome.runtime.Port` this file uses. */
@@ -105,6 +106,16 @@ const runtime = (globalThis as { chrome?: { runtime?: RuntimeLike } }).chrome?.r
 let client: RoomClient | null = null
 let view: RoomView = emptyView()
 const ports = new Set<PortLike>()
+
+/**
+ * 220 / D13: the room's playback as this background last knew it - the snapshot
+ * a `welcome` carries, then every `state` after it. It is held so a page that
+ * connects **after** the welcome (218's navigation, a player frame that loads
+ * late) is still told where the room is: a friend who joins mid-film is aligned
+ * once, from here, rather than walked in by §6.3's ladder. `null` is a room with
+ * no film yet, and nothing is applied then.
+ */
+let roomPlayback: Playback | null = null
 
 /** The add-on's own storage; a session without it keeps the seat while it runs. */
 let store: AddonStore | null = null
@@ -244,6 +255,10 @@ export function applyRoomEvent(event: RoomEvent): void {
         messages: event.chat.map(viewForChat).slice(-VIEW_CHAT_MAX),
         sentence: null,
       }
+      // 220 / D13: the snapshot a join carries, handed to every page - including
+      // the frame holding the film, which is the only one that acts on it.
+      roomPlayback = event.playback
+      sendToPorts(snapshotMessage(roomPlayback, clockEstimate()))
       break
     case 'members':
       view = { ...view, memberCount: presentCount(event.members) }
@@ -262,7 +277,13 @@ export function applyRoomEvent(event: RoomEvent): void {
       // estimate it must be read against. Every frame of every page hears it and
       // only the one holding the elected film acts (`content.ts`), so the relay
       // needs no idea which frame that is.
-      sendToPorts(roomFrameMessage(event.frame, client?.clock ?? emptyEstimate()))
+      //
+      // 220: a `state` is also the room's newest word on where the film is, so
+      // the snapshot kept for a page that has not connected yet stays fresh - a
+      // page that loads after this one is told where the room is **now**, not
+      // where it was at the join.
+      if (event.type === 'state') roomPlayback = event.frame.playback
+      sendToPorts(roomFrameMessage(event.frame, clockEstimate()))
       return
     case 'page':
       // §10.3 / T218: the room's page - the snapshot a join carries, and the
@@ -282,12 +303,25 @@ export function applyRoomEvent(event: RoomEvent): void {
       view = event.code === 'bad_room'
         ? { ...view, joined: false, memberCount: 0, sentence: event.sentence }
         : { ...view, sentence: event.sentence }
+      if (event.code === 'bad_room') roomPlayback = null
       break
     case 'lost':
       view = { ...view, joined: false, memberCount: 0, sentence: event.sentence }
+      // Nothing to align a page to in a room that is over (220).
+      roomPlayback = null
       break
   }
   publish()
+}
+
+/**
+ * The clock a position from the room is read against (D1, D3): the background's
+ * own estimate, never a second one in the page. Before the first `pong` it is an
+ * empty estimate, whose offset is zero - the same value the frames have always
+ * carried in that moment.
+ */
+function clockEstimate(): OffsetEstimate {
+  return client?.clock ?? emptyEstimate()
 }
 
 /** Join a room, replacing whatever this background held before. */
@@ -300,6 +334,8 @@ export function joinRoom(target: JoinTarget, name: string): void {
     onEvent: applyRoomEvent,
   })
   view = { ...emptyView(), code: target.code }
+  // A new room's snapshot is a new room's: the old film's position is not news.
+  roomPlayback = null
   publish()
   publishReports()
   void client.start()
@@ -409,6 +445,11 @@ runtime?.onConnect.addListener((port: PortLike) => {
   try {
     port.postMessage(viewMessage(view))
     port.postMessage(reportsMessage(client?.reportsSent ?? 0, client !== null && client.answered ? client.rtt : null))
+    // 220: a page that connects into a room this worker already holds gets the
+    // room's playback with it. 218's navigation is the case that needs it: the
+    // new document was not there for the `welcome`, so without this it would sit
+    // at the start and be walked in by the ladder.
+    port.postMessage(snapshotMessage(roomPlayback, clockEstimate()))
   } catch {
     ports.delete(port)
   }

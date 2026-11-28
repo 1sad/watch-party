@@ -7,11 +7,12 @@
  * and `createEchoSet` from `echo.ts`. What this file holds is the **wiring** -
  * which frame comes in, which call on the `<video>` goes out - and nothing else.
  *
- * D1a: it obeys. The room's `state` moves the elected element, and the room's
- * `nudge` is held for its authority bound; this module never sends a command
- * (§5's `play`/`pause`/`seek` from a guest is `not_controller`), and a person's
- * own press is only passed on as the measurement the page already has a channel
- * for (`onPersonEvent`, which `content.ts` wires to one `report`).
+ * D1a: it obeys. The room's `state` moves the elected element, the room's
+ * `nudge` is held for its authority bound, and the snapshot a join carries is the
+ * one apply a late arrival gets (T220, `onWelcome`); this module never sends a
+ * command (§5's `play`/`pause`/`seek` from a guest is `not_controller`), and a
+ * person's own press is only passed on as the measurement the page already has a
+ * channel for (`onPersonEvent`, which `content.ts` wires to one `report`).
  *
  * The ladder's own numbers stay where they live: the deadband (ADR-039), the
  * 0.125 s nudge stop (T198), the 4 s / 1.75 s seek thresholds, and §6.7's "never
@@ -103,6 +104,8 @@ export class ObeyPlayer {
   private estimate: OffsetEstimate | null = null
   private playback: Playback | null = null
   private hold: NudgeHold | null = null
+  /** Whether the join's snapshot has had its one apply (T220, D13). */
+  private welcomed = false
   /** The authority instant of our last own correction, for §6.3's 5 s spacing. */
   private lastCorrectionAt: number | null = null
   private timer: unknown = null
@@ -161,6 +164,50 @@ export class ObeyPlayer {
       this.timers.cancel(this.timer)
       this.timer = null
     }
+  }
+
+  /**
+   * The room's playback as the join found it (T220, D13): one apply, at join.
+   *
+   * The app's own page treats `welcome.room.playback` as the command that puts a
+   * late arrival where the room is - `Player.svelte`'s `applyState()` seeks to
+   * `expected(playback, now)`, the same `expected` called here, and then sets the
+   * room's play state. The add-on discarded that snapshot, so a friend who joined
+   * mid-film was walked in by §6.3's ladder, one correction and one deadband at a
+   * time. This is that apply, made once: inside ADR-039's 0.25 s band by
+   * construction, so the corrector that takes over has nothing to correct.
+   *
+   * One apply and no second: a later `welcome` - a reconnect, or the background
+   * repeating the snapshot to a second page - is not a new command, because from
+   * here the ordinary corrector owns the playhead. The seek goes through §6.6's
+   * set like every other write in this file, so the room never hears it back as
+   * the friend's own press (ADR-030's one writer).
+   *
+   * A room with no film yet carries no `playback`: nothing is applied, and a
+   * later snapshot may still be the join's.
+   */
+  onWelcome(playback: Playback | null, estimate: OffsetEstimate): void {
+    if (playback === null || this.welcomed) return
+    this.welcomed = true
+    this.estimate = estimate
+    this.playback = playback
+    // The room spoke: §6.3's 5 s spacing is measured from here, not spent on it.
+    this.lastCorrectionAt = null
+    const video = this.element
+    // The app's own two guards, in the same order: a frame with no elected film,
+    // and an element with no metadata yet. `playback` is held from here on, so
+    // `step()` places the film as soon as either one is there.
+    if (video === null || video.readyState < 1) return
+    const now = authorityNow(this.now(), estimate)
+    const startAt = playback.startAt
+    const scheduled =
+      playback.playing && typeof startAt === 'number' && Number.isFinite(startAt) && startAt > now
+    // §6.4's beat is `step()`'s own rule, already: a snapshot that is still
+    // waiting for one is placed where the beat starts from and paused until it,
+    // rather than projected to `startAt` and then put back by the next look.
+    this.seekTo(scheduled ? playback.position : expected(playback, now))
+    if (!playback.playing || scheduled) this.pauseVideo()
+    else this.playVideo()
   }
 
   /**
