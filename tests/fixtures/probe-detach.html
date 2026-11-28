@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Watch Party probe page - the detach</title>
+<style>
+  body { margin: 0; padding: 16px; background: #14151a; color: #e8e8ea; font: 14px/1.4 system-ui, sans-serif; }
+  button { font: inherit; padding: 6px 12px; margin-right: 8px; }
+  h1 { font-size: 16px; margin: 12px 0 4px; }
+  #hosts { font-family: ui-monospace, monospace; color: #8fd; }
+  #swaps, #bodySwaps { font-family: ui-monospace, monospace; color: #9aa1ad; }
+  video { display: block; width: min(640px, 100%); margin-top: 12px; background: #000; }
+  .note { color: #9aa1ad; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Watch Party probe page - the detach</h1>
+<p>
+  <button id="episode" type="button">Next episode (empties the document element)</button>
+  <button id="body" type="button">Replace the body only</button>
+</p>
+<p>
+  <span id="hosts">hosts -</span>
+  <span id="swaps">swaps 0</span>
+  <span id="bodySwaps">body swaps 0</span>
+</p>
+<video id="film" src="fixture.mp4" controls muted playsinline preload="metadata"></video>
+<p class="note">The 60 s tests/fixtures/fixture.mp4. #hosts counts elements whose tag is the add-on's own.</p>
+<script>
+  // T219: the two ways a site can rebuild itself, on one page.
+  //
+  // #episode is the failing case. A site that moves between episodes by
+  // replacing what `document.documentElement` holds keeps `<html>` itself and
+  // takes every child with it - the add-on's host among them - so the panel is
+  // detached from the document and vanishes with no error until the add-on puts
+  // it back (`replaceChildren`, the strongest form of the swap).
+  //
+  // #body is the case the record used to describe, and it was never the fault:
+  // the add-on's host is a child of `document.documentElement`, not of
+  // `document.body` (measured on ticket 214: `document.body.contains(host)` is
+  // false by design), so replacing the body leaves the panel exactly where it
+  // is. It is here so the two cases can be compared on the same page.
+  //
+  // Nothing is put back by hand, and no element the add-on owns is touched: the
+  // page rebuilds its own markup after each swap, re-wires its own buttons, and
+  // keeps its counters in this closure. #hosts is the page's own record of how
+  // many hosts the document holds, counted by **tag name** - the one
+  // `extension/src/content.ts` creates - and repainted every 200 ms, so a check
+  // can watch the count go 0 -> 1 rather than read only where it ended up.
+  var HOST_TAG = 'watch-party-panel'
+  // This page's own style, kept as text: the rebuild has to make a new <style>
+  // (a whole-document swap takes the old one), and the page's look is not what
+  // any of this is about.
+  var PAGE_CSS = document.querySelector('style').textContent
+  var swaps = 0
+  var bodySwaps = 0
+
+  function markup() {
+    return '<head><meta charset="utf-8">' +
+      '<title>Watch Party probe page - the detach</title>' +
+      '<style>' + PAGE_CSS + '</style></head>' +
+      '<body><h1>Watch Party probe page - the detach</h1>' +
+      '<p><button id="episode" type="button">Next episode (empties the document element)</button>' +
+      '<button id="body" type="button">Replace the body only</button></p>' +
+      '<p><span id="hosts">hosts -</span> <span id="swaps">swaps 0</span> ' +
+      '<span id="bodySwaps">body swaps 0</span></p>' +
+      '<video id="film" src="fixture.mp4" controls muted playsinline preload="metadata"></video>' +
+      '<p class="note">The 60 s tests/fixtures/fixture.mp4. #hosts counts elements whose tag is ' +
+      "the add-on's own.</p></body>"
+  }
+
+  function boot() {
+    var episode = document.getElementById('episode')
+    if (episode) {
+      episode.addEventListener('click', function () {
+        swaps += 1
+        rebuilt(false)
+      })
+    }
+    var body = document.getElementById('body')
+    if (body) {
+      body.addEventListener('click', function () {
+        bodySwaps += 1
+        rebuilt(true)
+      })
+    }
+  }
+
+  function rebuilt(bodyOnly) {
+    // Parsed in an inert document, so the markup's own script tags - there are
+    // none - could never run twice, then imported into this one.
+    var parsed = new DOMParser().parseFromString('<!doctype html><html>' + markup() + '</html>', 'text/html')
+    var head = document.importNode(parsed.head, true)
+    var body = document.importNode(parsed.body, true)
+    if (bodyOnly) document.body.replaceWith(body)
+    else document.documentElement.replaceChildren(head, body)
+    boot()
+    paint()
+  }
+
+  function hostCount() {
+    return document.getElementsByTagName(HOST_TAG).length
+  }
+
+  function paint() {
+    var hosts = document.getElementById('hosts')
+    if (hosts) hosts.textContent = 'hosts ' + hostCount()
+    var s = document.getElementById('swaps')
+    if (s) s.textContent = 'swaps ' + swaps
+    var b = document.getElementById('bodySwaps')
+    if (b) b.textContent = 'body swaps ' + bodySwaps
+  }
+
+  boot()
+  paint()
+  setInterval(paint, 200)
+</script>
+</body>
+</html>

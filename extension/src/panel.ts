@@ -126,3 +126,37 @@ export function resolvePosition(
 export function storedPosition(origin: string, position: PanelPosition): StoredPosition {
   return { origin, x: Math.round(position.x), y: Math.round(position.y) }
 }
+
+/**
+ * The two things the host check asks of a document element (T219): whether it
+ * still holds a node, and the append that puts one back. `HTMLElement` answers
+ * both, and so does a stub, which is why the check lives here rather than in
+ * `content.ts` (D2: the half a unit case can cover without a browser).
+ */
+export interface HostHome {
+  contains(node: Node | null): boolean
+  append(node: Node): void
+}
+
+/** What the host check did: nothing, or one move of the panel's own element. */
+export type HostPlacement = 'attached' | 'reattached'
+
+/**
+ * Keep the panel's host in the document (T219, `§10.6`'s "self-healing" item).
+ *
+ * A page that replaces the document element's children takes the host with it
+ * and the panel vanishes with no error. `append` **moves** the node it is given,
+ * so a host put back this way is the same panel - same shadow root, same typed
+ * message, same remembered position (the position is the host's own transform) -
+ * and never a second one: however often this runs, the document holds exactly
+ * one host.
+ *
+ * A body swap does not reach this at all: the host is a child of
+ * `document.documentElement`, not of `document.body`, so the panel is already
+ * detached from the page's body by design (T214 measured it).
+ */
+export function ensureHostHome(host: Node, home: HostHome): HostPlacement {
+  if (home.contains(host)) return 'attached'
+  home.append(host)
+  return 'reattached'
+}

@@ -65,11 +65,20 @@
  * `window` (`keys.ts`), which is first on a key event's path. Enter-to-send and
  * Escape-to-collapse live in that same listener, before the stop, because a stop
  * at `window` runs before any handler on the input itself.
+ *
+ * T219 is `§10.6`'s self-healing item: a page that moves between episodes by
+ * replacing what the document element holds takes the host with it, and the
+ * panel disappears without a word. One interval, `HOST_CHECK_INTERVAL_MS`, asks
+ * `ensureHostHome` (`panel.ts`) whether the host is still there and moves it
+ * back when it is not - the same element, so never a second panel, and the
+ * remembered position comes with it. A page that replaces only `document.body`
+ * needs none of this: the host is the document element's child, not the body's.
  */
 import { electFilm, type ElectedFilm, type FrameVideos, type FrameVideo } from './election.ts'
 import {
   clampPosition,
   defaultPosition,
+  ensureHostHome,
   FALLBACK_SIZE,
   resolvePosition,
   storageKey,
@@ -112,6 +121,22 @@ export const CANDIDATES_KIND = 'wpAddonFilm:candidates'
  * app's constant (`REPORT_INTERVAL_MS`, 3 s, imported by `report.ts`).
  */
 export const POLL_INTERVAL_MS = 1000
+
+/**
+ * How often the panel checks that its host is still in the document (T219,
+ * `§10.6`'s self-healing item): **500 ms**.
+ *
+ * Half a second rather than a second because the ticket asks the panel back
+ * "within a second" and a 1 s interval would spend the whole of that bound
+ * waiting; half of it leaves the repair a full interval of slack. Why that costs
+ * nothing measurable: each tick is one `Node.contains` walk up the host's own
+ * ancestor chain - no query, no layout, no allocation, no style read - twice a
+ * second, and the interval is **cleared** while the document is hidden rather
+ * than merely skipped, so a tab in the background runs no timer at all. There is
+ * nothing to poll on a page that has not swapped its document element, and the
+ * page's own poll (`POLL_INTERVAL_MS`) is already ten times the work.
+ */
+export const HOST_CHECK_INTERVAL_MS = 500
 
 /**
  * This document's own identity (T213): random per document, never reused, so a
@@ -762,6 +787,24 @@ export class Panel {
   private readonly onFullscreenChange = (): void => {
     this.syncFullscreen()
   }
+  /** The interval that keeps the host in the document (T219); null while hidden. */
+  private hostCheck: ReturnType<typeof setInterval> | null = null
+  /** The list's scroll position as last seen while it had a box (T219). */
+  private logTop = 0
+  private readonly onLogScroll = (): void => {
+    // A detached list has no scroll offset, and the reset that follows a swap is
+    // not somebody scrolling: remembering it would overwrite the place to return
+    // to. Only a scroll that happens while the panel is in the document counts.
+    if (!this.host.isConnected) return
+    this.logTop = this.log.scrollTop
+  }
+  private readonly onVisibilityChange = (): void => {
+    // Shown again: the check runs now, not up to half a second later, because a
+    // page that swapped its document element while hidden is repaired before it
+    // is looked at.
+    this.startHostCheck()
+    if (document.visibilityState === 'visible') this.repairHost()
+  }
 
   constructor(options: PanelOptions = {}) {
     this.origin = options.origin ?? location.origin
@@ -864,6 +907,13 @@ export class Panel {
     // back out; `dataset.wpAddonFullscreen` is the read (a page's own element
     // is not touched - only the host is moved).
     document.addEventListener('fullscreenchange', this.onFullscreenChange)
+
+    // T219: a page that swaps what the document element holds takes the host
+    // with it. `documentElement` is the home because the host is its child, so
+    // this heals a document-element swap and has nothing to do with `body`.
+    this.log.addEventListener('scroll', this.onLogScroll, { passive: true })
+    document.addEventListener('visibilitychange', this.onVisibilityChange)
+    this.startHostCheck()
 
     this.size = this.measure()
     this.place(defaultPosition(this.viewportOf(), this.size))
@@ -998,6 +1048,9 @@ export class Panel {
   /** Take the panel out of the page; the page keeps everything else. */
   destroy(): void {
     document.removeEventListener('fullscreenchange', this.onFullscreenChange)
+    document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    this.log.removeEventListener('scroll', this.onLogScroll)
+    this.stopHostCheck()
     if (guardPanel === this) guardPanel = null
     this.host.remove()
   }
@@ -1092,6 +1145,50 @@ export class Panel {
     document.documentElement.dataset.wpAddonFullscreen = fullscreen === null
       ? 'off'
       : (this.host.parentNode === fullscreen ? 'in' : 'unpainted')
+  }
+
+  /**
+   * The whole of T219's glue: start the check, and start it only while there is
+   * something to look at. While the document is hidden a visited page's own
+   * timers are throttled by the browser anyway, and a panel nobody can see being
+   * missing costs nothing - so the interval is cleared on `hidden` and the
+   * `visible` event runs one check at once, before the interval starts again.
+   */
+  private startHostCheck(): void {
+    this.stopHostCheck()
+    if (document.visibilityState !== 'visible') return
+    this.hostCheck = setInterval(() => this.repairHost(), HOST_CHECK_INTERVAL_MS)
+  }
+
+  private stopHostCheck(): void {
+    if (this.hostCheck !== null) clearInterval(this.hostCheck)
+    this.hostCheck = null
+  }
+
+  /**
+   * Put the host back when the page took it away, and do nothing the rest of the
+   * time - `ensureHostHome` is the decision and the move in one call, so the
+   * check is one `Node.contains` per tick.
+   *
+   * What survives a detach and what does not: the element is **moved**, not
+   * rebuilt, so its shadow root, its listeners, the text typed into the box and
+   * the remembered per-origin position (the host's own `transform`) all stay;
+   * a second panel cannot appear because no element is created here. A detached
+   * element has no layout box, so the list's scroll offset is the one thing the
+   * page's swap has already destroyed - it is put back from the last value seen
+   * while attached, on the next frame, when the list has a box again. The input
+   * is not focused: focus is the person's, not the repair's.
+   */
+  private repairHost(): void {
+    if (ensureHostHome(this.host, document.documentElement) !== 'reattached') return
+    // A page that swapped its document element *and* is fullscreen gets the
+    // panel inside the fullscreen element, exactly where T211 would put it.
+    this.syncFullscreen()
+    const top = this.logTop
+    if (top === 0) return
+    requestAnimationFrame(() => {
+      this.log.scrollTop = top
+    })
   }
 
   /** Drag the panel by its header; the place it is dropped is remembered. */
