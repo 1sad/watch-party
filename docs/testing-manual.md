@@ -459,6 +459,15 @@ loaded, and join a room from the panel.
    socket dials `ws://<host>:<port>/` with no query string and the room code rides in `hello` only (ADR-044).
 5. Read the top document: `document.documentElement.dataset.wpAddon` is the add-on's version, `wpAddonFilm` the film it
    elected, `wpAddonSent` its sent counter, `wpAddonFullscreen` `off`/`in`/`unpainted`. Typing "ar" in the panel moves
-   the film by nothing (ticket 211b).
-6. If Join does nothing, reload the page: the MV3 worker goes idle after roughly 30 s to 3 minutes (§10.2), and the
-   room's address is not stored yet.
+   the film by nothing (ticket 211b). Then press the page's own fullscreen button on the film: the owner's site
+   fullscreens the player's **cross-origin iframe**, so the panel is drawn in that frame's own document instead, exactly
+   one panel at a time (ADR-059, ticket 223) - and on that player the host goes **inside** the element the site
+   fullscreens, not merely into the frame's `<html>` (ticket 224b). It is translucent, steps back to new messages after
+   about two seconds, and the pin keeps it on screen (ADR-059, ticket 224). Run `node scripts/cdp.mjs reveal <id>` first:
+   a press grants activation in this browser only while the page is **visible and focused**, and a hidden or covered page
+   refuses `requestFullscreen()` while the press lands (measured on the real site, ticket 221).
+6. Stop the worker on purpose, then press Join: `node scripts/cdp.mjs worker-stop --port <n>` prints the worker it
+   ended, the panel keeps the room and says it went quiet, and Join **wakes the worker and is answered** - the seat
+   carries the room's address, so `wpAddonRoom` reads the code after the stop as it did before, with no reload (ticket
+   215; `worker-stop` is 216). The engine idles the worker by itself only after roughly 30 s to 3 minutes (§10.2), which
+   is why the tool exists. One stderr line and exit 1 means no worker was running.

@@ -695,8 +695,13 @@ connection as re-establishable. Do not depend on being alive between messages. T
 problems ADR-022 buys us out of by shipping an app instead.
 
 Measured in M5's first session: the worker does go idle after roughly 30 s to 3 minutes, and a Join pressed then
-silently does nothing until the page is reloaded (a reload wakes it). The seat survives a worker restart, but the
-room's address is not stored yet. Both are open, not solved.
+silently did nothing until the page was reloaded, because the room's address lived only in the worker's memory. **Both
+are solved** (ticket 215): the seat in extension storage carries the room's address, a worker woken with nothing but
+storage rebuilds the room from it, and Join sends a message that starts the worker and waits for its answer instead of
+depending on a live port - so a sleeping worker comes back with no reload, `dataset.wpAddonRoom` reads the code before
+and after a `scripts/cdp.mjs worker-stop`, and the failure that remains is one a person can see (a dead server reads
+"Could not reach that room."). `scripts/cdp.mjs worker-stop` ends the worker on demand, which is how a check proves it
+(ticket 216).
 
 ### 10.3 Page following
 

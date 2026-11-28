@@ -306,6 +306,22 @@ as phase 6, `phase-6-bugfix`).
 | T25 | Chat overlay: shadow DOM, constructed stylesheet, fullscreen re-parenting, keyboard/click isolation | R18, R19 |
 | T26 | Dual-browser build: two manifests, polyfill, two artefacts | E8 passes |
 
+**Built (phase 8, tickets 204-224b):** the add-on is a fourth client of the same protocol - one panel in a shadow root
+on the page, joining by the room's link, the room's own chat, reporting and obeying the film inside the site's
+cross-origin player frame; the MV3 worker's sleep survived by a seat that stores the room's address and a Join that
+wakes it (215); page following (218), the panel repairing itself after a document swap (219), and a mid-film join in one
+seek (220). In fullscreen the panel is drawn in whichever document owns the fullscreen element - on the owner's site the
+player's cross-origin iframe, with the host **inside** the element the site fullscreens - one panel at a time,
+translucent, stepping back to new messages with a pin (ADR-059; 223, 223b, 224, 224b). The gate's four reads pass on the
+owner's site: worst gap **0.118 s** (read 1), `ar` moving nothing (read 2, re-taken in session 3), the panel in the
+fullscreen picture (read 3, after 223-224b), and a browser without the add-on still reading R54's sentence (read 4);
+221b's three two-browser reads ran too, and the two correctors **did not fight** across 64 s of playing (0 seeks, 0 rate
+changes either side). `npm run addon:package` (222) builds `release/watchparty-addon-<version>-chrome.zip` and
+`-firefox.zip` beside a copy of `docs/install-addon.md` and its four pictures. **Still open:** Firefox is unit-checked
+only and its signed `.xpi` needs the owner's Mozilla account (ADR-057, D8, D14); and the one fault the reads found is the
+**app's** - at the film's end the room's expected position sits 0.25 s under the media, so the sidecar snaps that member
+every ~5.4 s (filed as 221b2, not run).
+
 ### M6 — Rescue and Linux
 
 | # | Ticket | Acceptance |
@@ -358,6 +374,7 @@ Appended rather than inserted, so ticket numbers stay continuous (T1…T30).
 | Offset hides a real desync | medium | never auto-set; badge the duration mismatch; show each offset in the roster |
 | Rescue turns the owner into a distributor | medium | one member only, opt-in per person, never the default, never the whole room |
 | The room dies with the owner in file mode and someone expected otherwise | low | say it before the film starts; that is the only honest answer |
+| The add-on's own corrector fights the sidecar's, or a site's fullscreen hides the panel | medium | the add-on obeys and never initiates (D1a), and ADR-059 draws the one panel in the fullscreen element's own document; measured: 64 s of playing with 0 seeks and 0 rate changes on either side (221b), and the panel in the real site's fullscreen picture (221, read 3) |
 | Scope creep (library, transcoding, queue, phone app) | high | ADR-027 and §0; anything not in `spec.md §2` needs a new ADR |
 
 ### Measured 2026-11-23 - what a caller who knows only the address can reach
