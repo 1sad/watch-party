@@ -18,9 +18,29 @@
  * an origin, while a cross-origin postMessage is exactly the channel a browser
  * gives two frames of the same tab.
  *
- * The panel and the socket arrive in 207/208; this ticket only measures.
+ * T207 adds the panel: one host element in the top document, one shadow root,
+ * one constructed stylesheet (never a `<style>` element - a strict page CSP
+ * blocks inline styles without saying so), the room's chat as a list, an input
+ * and a Send button. It keeps its own keyboard: the input's `keydown`/`keyup`/
+ * `keypress` are stopped in the capture phase, so a page that binds space or a
+ * letter on `document` never sees a message being typed (R19). The panel takes
+ * no focus on load; a click is what focuses the input.
+ *
+ * The socket arrives in 208: the messages here are local, and Send appends to
+ * the list, so the panel can be judged on its own.
  */
 import { electFilm, type FrameVideos, type FrameVideo } from './election.ts'
+import {
+  clampPosition,
+  defaultPosition,
+  FALLBACK_SIZE,
+  resolvePosition,
+  storageKey,
+  storedPosition,
+  type PanelPosition,
+  type PanelSize,
+  type Viewport,
+} from './panel.ts'
 import { PLAYER_REPORT_TTL_MS } from '../../src/shared/player.ts'
 
 // Stamped in by `scripts/build-addon.mjs` from package.json, so the marker and
@@ -180,6 +200,476 @@ export function isCandidatesMessage(data: unknown): data is CandidatesMessage {
     && Array.isArray(message.candidates)
 }
 
+/**
+ * The panel's host element. A custom element name so it is greppable in a
+ * page's own DOM and cannot collide with a site's `div`.
+ */
+export const PANEL_HOST_TAG = 'watch-party-panel'
+
+/** How many messages the list keeps before the oldest leaves: a log, not an archive. */
+export const PANEL_LIST_MAX = 50
+
+/**
+ * The panel's whole look. One constructed stylesheet and nothing else: a
+ * `<style>` element is inline style to a page's CSP, which blocks it silently,
+ * and this string is adopted through `shadow.adoptedStyleSheets` instead.
+ */
+const PANEL_CSS = `
+:host {
+  all: initial;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 2147483647;
+  font: 13px/1.4 "Segoe UI", system-ui, -apple-system, sans-serif;
+  color: #f2f3f5;
+  contain: layout style;
+}
+.wp-panel {
+  box-sizing: border-box;
+  width: 300px;
+  height: 380px;
+  display: flex;
+  flex-direction: column;
+  background: #1c1e23;
+  border: 1px solid #3b3f48;
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+.wp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #262931;
+  border-bottom: 1px solid #3b3f48;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.wp-name {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wp-members {
+  margin-left: auto;
+  color: #9aa1ad;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.wp-collapse {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: #9aa1ad;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.wp-collapse:hover { background: #333843; color: #f2f3f5; }
+.wp-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+.wp-log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wp-msg { display: flex; gap: 6px; align-items: baseline; }
+.wp-who { color: #7fd1a0; font-weight: 600; flex: none; }
+.wp-what { word-break: break-word; }
+.wp-send {
+  display: flex;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid #3b3f48;
+  background: #22252c;
+}
+.wp-input {
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  background: #14161a;
+  border: 1px solid #3b3f48;
+  border-radius: 6px;
+  color: #f2f3f5;
+  font: inherit;
+  padding: 6px 8px;
+  outline: none;
+}
+.wp-input:focus { border-color: #5a8dee; }
+.wp-sendbutton {
+  appearance: none;
+  border: 1px solid #5a8dee;
+  background: #3b6fd4;
+  color: #ffffff;
+  font: inherit;
+  padding: 6px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.wp-sendbutton:hover { background: #4a7eea; }
+.wp-bubble {
+  display: none;
+  appearance: none;
+  width: 46px;
+  height: 46px;
+  border-radius: 23px;
+  border: 1px solid #5a8dee;
+  background: #3b6fd4;
+  color: #ffffff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+:host([collapsed]) .wp-panel { display: none; }
+:host([collapsed]) .wp-bubble { display: block; }
+`
+
+/** The storage the panel's position lives in. Two calls, so a test can stand in. */
+export interface PositionStore {
+  read(origin: string): Promise<unknown>
+  write(origin: string, position: PanelPosition): Promise<void>
+}
+
+/** The bits of `chrome.storage.local` this file uses. */
+type ChromeStorageLocal = {
+  get(key: string): Promise<Record<string, unknown>>
+  set(items: Record<string, unknown>): Promise<void>
+}
+
+/**
+ * The add-on's own storage, or null outside an extension. `chrome.storage.local`
+ * works from a content script with the manifest's `storage` permission, and it
+ * is not the page's: nothing a site clears can move the panel.
+ */
+export function chromePositionStore(): PositionStore | null {
+  const api = (globalThis as { chrome?: { storage?: { local?: Partial<ChromeStorageLocal> } } }).chrome
+  const local = api?.storage?.local
+  if (local === undefined || typeof local.get !== 'function' || typeof local.set !== 'function') return null
+  const get = local.get.bind(local)
+  const set = local.set.bind(local)
+  return {
+    read: async (origin: string): Promise<unknown> => {
+      const key = storageKey(origin)
+      const found = await get(key)
+      return found?.[key]
+    },
+    write: async (origin: string, position: PanelPosition): Promise<void> => {
+      await set({ [storageKey(origin)]: storedPosition(origin, position) })
+    },
+  }
+}
+
+/** One message in the list. */
+export interface PanelMessage {
+  who: string
+  text: string
+}
+
+/** What a caller can do to the panel. Everything else is its own. */
+export interface PanelOptions {
+  /** The room's name; 208 fills it from the room. */
+  roomName?: string
+  /** How many people are in the room, the host and the add-on included. */
+  members?: number
+  /** The origin the position is remembered for. Defaults to `location.origin`. */
+  origin?: string
+  /** The window's size. Defaults to the live viewport, read on every drag. */
+  viewport?: () => Viewport
+  /** Where the position is kept; null means this session only. */
+  store?: PositionStore | null
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
+  const made = document.createElement(tag)
+  made.className = className
+  if (text !== undefined) made.textContent = text
+  return made
+}
+
+/**
+ * The panel on the page: one host element in the top document, one open shadow
+ * root, one adopted constructed stylesheet. Nothing here writes outside the
+ * shadow root except the position record (the ticket's safety line).
+ */
+export class Panel {
+  /** The one element in the page's own DOM. */
+  readonly host: HTMLElement
+
+  private readonly shadow: ShadowRoot
+  private readonly log: HTMLOListElement
+  private readonly name: HTMLElement
+  private readonly members: HTMLElement
+  private readonly input: HTMLInputElement
+  private readonly form: HTMLFormElement
+  private readonly head: HTMLElement
+  private readonly origin: string
+  private readonly viewportOf: () => Viewport
+  private readonly store: PositionStore | null
+  private position: PanelPosition
+  private size: PanelSize = FALLBACK_SIZE
+  private unread = 0
+  private drag: { pointerId: number; dx: number; dy: number } | null = null
+
+  constructor(options: PanelOptions = {}) {
+    this.origin = options.origin ?? location.origin
+    this.viewportOf = options.viewport ?? ((): Viewport => ({ width: window.innerWidth, height: window.innerHeight }))
+    this.store = options.store === undefined ? chromePositionStore() : options.store
+    this.position = defaultPosition(this.viewportOf(), FALLBACK_SIZE)
+
+    this.host = document.createElement(PANEL_HOST_TAG)
+    this.shadow = this.host.attachShadow({ mode: 'open' })
+
+    // The ticket's rule: a constructed stylesheet, adopted, never a <style>.
+    const sheet = new CSSStyleSheet()
+    sheet.replaceSync(PANEL_CSS)
+    this.shadow.adoptedStyleSheets = [sheet]
+
+    // The header: the room's name, how many are in it, and the collapse control.
+    this.head = element('div', 'wp-head')
+    this.name = element('span', 'wp-name', options.roomName ?? 'Watch Party')
+    this.members = element('span', 'wp-members', this.memberText(options.members ?? 1))
+    const collapse = element('button', 'wp-collapse', '-')
+    collapse.type = 'button'
+    collapse.setAttribute('aria-label', 'Hide the chat')
+    collapse.addEventListener('click', () => this.collapse())
+    this.head.append(this.name, this.members, collapse)
+
+    // The list: one item per message, oldest first.
+    this.log = document.createElement('ol')
+    this.log.className = 'wp-log'
+
+    // The input and Send.
+    this.form = document.createElement('form')
+    this.form.className = 'wp-send'
+    this.input = element('input', 'wp-input')
+    this.input.type = 'text'
+    this.input.autocomplete = 'off'
+    this.input.placeholder = 'Message'
+    this.input.setAttribute('aria-label', 'Message')
+    const send = element('button', 'wp-sendbutton', 'Send')
+    send.type = 'submit'
+    this.form.append(this.input, send)
+    this.form.addEventListener('submit', (event: Event) => {
+      event.preventDefault()
+      this.send()
+    })
+
+    const body = element('div', 'wp-body')
+    body.append(this.log, this.form)
+
+    // The unread bubble the collapse control leaves behind: the panel's place,
+    // shrunk to a circle, with how many messages arrived while it was hidden.
+    const bubble = element('button', 'wp-bubble', '0')
+    bubble.type = 'button'
+    bubble.setAttribute('aria-label', 'Show the chat')
+    bubble.addEventListener('click', () => this.expand())
+
+    const panel = element('div', 'wp-panel')
+    panel.append(this.head, body)
+    this.shadow.append(panel, bubble)
+
+    this.swallowKeys(panel)
+    this.makeDraggable()
+
+    // `documentElement`, not `body`: a site may replace its body (213 hardens
+    // this), and the panel is the top document's, not the page's.
+    document.documentElement.append(this.host)
+
+    this.size = this.measure()
+    this.place(defaultPosition(this.viewportOf(), this.size))
+    void this.restore()
+  }
+
+  /** The panel's box as the browser laid it out; the fallback until it is visible. */
+  measure(): PanelSize {
+    const box = this.host.getBoundingClientRect()
+    const width = Math.round(box.width)
+    const height = Math.round(box.height)
+    if (width > 0 && height > 0) return { width, height }
+    return this.size
+  }
+
+  /** Apply a position, clamping it to this viewport first. */
+  place(position: PanelPosition): void {
+    this.size = this.measure()
+    const inside = clampPosition(position, this.viewportOf(), this.size)
+    this.position = inside
+    // CSSOM, not an inline `style` attribute: a page's CSP blocks the attribute.
+    this.host.style.transform = `translate(${inside.x}px, ${inside.y}px)`
+  }
+
+  /** The position the panel is at now, in CSS pixels. */
+  get positionNow(): PanelPosition {
+    return this.position
+  }
+
+  /** Put a message in the list. `who` is the name the room shows. */
+  append(message: PanelMessage): void {
+    const item = document.createElement('li')
+    item.className = 'wp-msg'
+    item.append(element('span', 'wp-who', message.who), element('span', 'wp-what', message.text))
+    this.log.append(item)
+    while (this.log.childElementCount > PANEL_LIST_MAX) this.log.firstElementChild?.remove()
+    this.log.scrollTop = this.log.scrollHeight
+    if (this.host.hasAttribute('collapsed')) this.setUnread(this.unread + 1)
+  }
+
+  /** The messages in the list, oldest first: what the panel shows, as data. */
+  messages(): PanelMessage[] {
+    return Array.from(this.log.children).map((item) => ({
+      who: item.querySelector('.wp-who')?.textContent ?? '',
+      text: item.querySelector('.wp-what')?.textContent ?? '',
+    }))
+  }
+
+  /** Send what is typed: local in this ticket, the room's in 208. */
+  send(): void {
+    const text = this.input.value.trim()
+    if (text === '') return
+    this.input.value = ''
+    this.append({ who: 'You', text })
+    this.input.focus()
+  }
+
+  /** Hide the panel, leaving the bubble. The input is left, so the page gets its keys back. */
+  collapse(): void {
+    this.input.blur()
+    this.host.setAttribute('collapsed', '')
+    this.setUnread(this.unread)
+  }
+
+  /** Show the panel again and clear the bubble's count. */
+  expand(): void {
+    this.host.removeAttribute('collapsed')
+    this.setUnread(0)
+  }
+
+  /** Room name and member count come from the room in 208; set them here. */
+  setRoom(roomName: string, members: number): void {
+    this.name.textContent = roomName
+    this.members.textContent = this.memberText(members)
+  }
+
+  /** Take the panel out of the page; the page keeps everything else. */
+  destroy(): void {
+    this.host.remove()
+  }
+
+  private memberText(members: number): string {
+    return `${members} here`
+  }
+
+  private setUnread(count: number): void {
+    this.unread = Math.max(0, count)
+    const bubble = this.shadow.querySelector('.wp-bubble')
+    if (bubble !== null) bubble.textContent = String(this.unread)
+  }
+
+  /**
+   * The panel's keyboard is the panel's (R19). `keydown`, `keyup` and `keypress`
+   * are stopped in the **capture** phase, on the shadow's own container first and
+   * on the input itself as the second line, so the event never leaves the shadow
+   * root and a site that binds space, an arrow or a letter on `document` or on
+   * an ancestor sees nothing. The default action is untouched: the character
+   * still goes into the input.
+   *
+   * A capture listener the *page* put on `window` or `document` runs before any
+   * listener of ours can - the event path starts there - and no add-on can
+   * change that; the fixture's listener, like a site's keyboard handler, is on
+   * `document` in the bubble phase, which is what this stops.
+   */
+  private swallowKeys(root: HTMLElement): void {
+    const swallow = (event: Event): void => {
+      event.stopImmediatePropagation()
+    }
+    for (const type of ['keydown', 'keyup', 'keypress']) {
+      root.addEventListener(type, swallow, true)
+      this.input.addEventListener(type, swallow, true)
+    }
+  }
+
+  /** Drag the panel by its header; the place it is dropped is remembered. */
+  private makeDraggable(): void {
+    this.head.addEventListener('pointerdown', (event: PointerEvent) => {
+      if (event.button !== 0) return
+      if (event.target instanceof Element && event.target.closest('button') !== null) return
+      const box = this.host.getBoundingClientRect()
+      this.drag = { pointerId: event.pointerId, dx: event.clientX - box.left, dy: event.clientY - box.top }
+      try {
+        // A pointer already released is not a reason to lose the drag.
+        this.head.setPointerCapture(event.pointerId)
+      } catch (error) {
+        // The move events still arrive while the pointer is over the header.
+      }
+      event.preventDefault()
+    })
+    this.head.addEventListener('pointermove', (event: PointerEvent) => {
+      if (this.drag === null || event.pointerId !== this.drag.pointerId) return
+      this.place({ x: event.clientX - this.drag.dx, y: event.clientY - this.drag.dy })
+    })
+    const drop = (event: PointerEvent): void => {
+      if (this.drag === null || event.pointerId !== this.drag.pointerId) return
+      this.drag = null
+      try {
+        if (this.head.hasPointerCapture(event.pointerId)) this.head.releasePointerCapture(event.pointerId)
+      } catch (error) {
+        // Nothing captured: the browser already released it.
+      }
+      void this.remember()
+    }
+    this.head.addEventListener('pointerup', drop)
+    this.head.addEventListener('pointercancel', drop)
+  }
+
+  /** Read this origin's position back and go there. */
+  private async restore(): Promise<void> {
+    if (this.store === null) return
+    try {
+      const stored = await this.store.read(this.origin)
+      this.place(resolvePosition(stored, this.origin, this.viewportOf(), this.measure()))
+    } catch (error) {
+      // Storage refusing is not a reason to lose the panel; it stays where it is.
+    }
+  }
+
+  /** Write the position for this origin. One record, nothing else. */
+  private async remember(): Promise<void> {
+    if (this.store === null) return
+    try {
+      await this.store.write(this.origin, storedPosition(this.origin, this.position))
+    } catch (error) {
+      // Same: a session without the record is still a usable panel.
+    }
+  }
+}
+
+/** Whether this document already carries a panel: it appears once. */
+export function existingPanel(root: Document = document): HTMLElement | null {
+  return root.querySelector(PANEL_HOST_TAG)
+}
+
+/** The panel this page's script made, for the resize clamp. */
+let currentPanel: Panel | null = null
+
 /** Where this script does its work, when it is running in a page. */
 export function run(): void {
   boot()
@@ -189,6 +679,11 @@ export function run(): void {
   if (reporter !== null) {
     window.addEventListener('message', (event: MessageEvent) => {
       if (isCandidatesMessage(event.data)) reporter.report(event.data)
+    })
+    if (existingPanel() === null) currentPanel = new Panel()
+    // A window that grew or shrank keeps the panel on the screen (the ticket's "clamped").
+    window.addEventListener('resize', () => {
+      if (currentPanel !== null) currentPanel.place(currentPanel.positionNow)
     })
   }
 

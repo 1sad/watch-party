@@ -1,0 +1,102 @@
+<!doctype html>
+<!--
+  probe-keys.html - the instrument for R19's proof (ticket 207, reused by 211).
+
+  A page whose player is a stand-in and whose keyboard is awake: a `keydown`
+  listener on `document` seeks on `a`, toggles play on space, and records every
+  key it receives in `document.documentElement.dataset.wpKeys` as JSON.
+
+  So `node scripts/cdp.mjs eval <id> "document.documentElement.dataset.wpKeys"`
+  answers two different things:
+    - `undefined` (or `[]`) while the add-on's panel has the focus: the page
+      received no key at all, which is R19;
+    - `["a","r"]` when the same two keys are typed with the panel not focused:
+      the page's own listener works, so the empty read above is the panel and
+      not a dead page.
+
+  The listener is on `document` in the bubble phase on purpose: that is where a
+  site binds its shortcuts, and it is what the panel's capture-phase stop
+  protects. Nothing here loads any script or makes any request.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>probe-keys - a page that hears its keyboard</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #101216;
+      color: #e8eaf0;
+      font: 15px/1.5 system-ui, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+    }
+    h1 { font-size: 18px; margin: 0; font-weight: 600; color: #c9cfdb; }
+    #film {
+      width: 420px;
+      height: 236px;
+      border: 1px solid #333a46;
+      border-radius: 10px;
+      background: radial-gradient(circle at 50% 40%, #1b2637, #0c0f14 70%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    #at { font-size: 34px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    #state { color: #8fa0ba; }
+    #received {
+      font: 12px/1.5 ui-monospace, monospace;
+      color: #7fd1a0;
+      min-height: 18px;
+      white-space: pre-wrap;
+      max-width: 560px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <h1>probe-keys</h1>
+  <div id="film">
+    <span id="at">0</span>
+    <span id="state">playing</span>
+  </div>
+  <div id="received"></div>
+  <script>
+    // The stand-in player: `a` seeks forward one second, space toggles play.
+    // It is a page's own player as far as the keyboard is concerned, and the
+    // numbers it shows are the proof that a key reached it.
+    var film = { at: 0, playing: true }
+    function render() {
+      document.getElementById('at').textContent = String(film.at) + ' s'
+      document.getElementById('state').textContent = film.playing ? 'playing' : 'paused'
+    }
+    render()
+
+    var received = []
+
+    document.addEventListener('keydown', function (event) {
+      received.push(event.key)
+      // JSON on the top element, so one `cdp.mjs eval` reads exactly what this
+      // page heard - no scraping the screen.
+      document.documentElement.dataset.wpKeys = JSON.stringify(received)
+      document.getElementById('received').textContent = 'heard: ' + received.join(' ')
+
+      if (event.key === 'a') {
+        film.at += 1
+        render()
+      }
+      if (event.key === ' ') {
+        film.playing = !film.playing
+        render()
+      }
+    })
+  </script>
+</body>
+</html>
