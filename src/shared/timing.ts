@@ -194,6 +194,21 @@ export function scheduledStartAt(nowMs: number, maxRttMs: number): number {
 }
 
 /**
+ * §6.5: the gate waits 8 s for the windows that have not answered, then starts
+ * the room on whoever has (§6.4's beat, from `scheduledStartAt`). It is a
+ * timing number like the two above, so it lives here rather than in the room.
+ */
+export const GATE_DEADLINE_MS = 8000
+
+/**
+ * §6.5 step 3, and §6.7's buffering line: a player at `readyState >= 3` has
+ * enough of the film to play the seek's target, which is the one thing a window
+ * tells the gate. Both clients that answer (the page's two player kinds and the
+ * add-on) read this one number, so they cannot disagree about "ready".
+ */
+export const GATE_READY_STATE = 3
+
+/**
  * §4.5: every seek lands in `[0, duration − 0.25]`. The quarter second keeps a
  * player from seeking exactly to the end, where some browsers fire `ended`
  * before the room says to.

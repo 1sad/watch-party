@@ -604,6 +604,14 @@ export class RoomClient {
         // a->m, this member only: §6.3's rate and its authority bound.
         this.emit({ type: 'nudge', frame })
         return
+      case 'ready':
+        // §6.5: the room is waiting for this window to reach the seek's target.
+        // The page's own follower has already been told to seek there by the
+        // `state` that preceded this frame, so the answer is the frame itself -
+        // without it a room with an add-on member would wait out the whole 8 s
+        // deadline on every seek.
+        this.send({ type: 'readyAck' })
+        return
       case 'error':
         this.refused(frame.code)
         return

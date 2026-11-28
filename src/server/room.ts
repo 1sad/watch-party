@@ -9,14 +9,22 @@ import type {
   Member,
   Playback,
   PlaybackReason,
+  ReadyFrame,
   RoomSnapshot,
   WireMember,
 } from '../shared/protocol.ts'
+import { readyFrame } from '../shared/protocol.ts'
 import { ANONYMOUS, displayNames } from '../shared/names.ts'
 import { pushChat } from '../shared/chat.ts'
 import { contentTypeFor } from '../shared/media.ts'
 import { canonicalPage, PAGE_STAGE_MS, playbackAfterPageCommit } from '../shared/page.ts'
-import { clampToMedia, expected, scheduledStartAt, seekIsDuplicate } from '../shared/timing.ts'
+import {
+  clampToMedia,
+  expected,
+  GATE_DEADLINE_MS,
+  scheduledStartAt,
+  seekIsDuplicate,
+} from '../shared/timing.ts'
 
 /**
  * ADR-044: the room seats ten. The number is a setting, not a property of the
@@ -56,6 +64,24 @@ export interface PendingPage {
  */
 export type RoomMedia = Media & { path: string }
 
+/**
+ * §6.5's ready gate, as the room holds it (ticket 226). `waiting` is fixed when
+ * the gate opens — the members the authority is hearing from — so a member who
+ * joins while it is open is never owed an answer, and a second ack from a member
+ * already in `ready` changes nothing. It lives in the room because it is a fact
+ * about what the room is waiting for, not about one socket; the timer that ends
+ * it is `socket.ts`'s, like ADR-032's.
+ */
+export interface ReadyGate {
+  /** The member whose seek opened it: the release's `state` is published as theirs. */
+  by: string
+  deadline: number
+  /** The acks that have arrived, in arrival order. */
+  ready: string[]
+  /** Who the gate still owes an answer from; empty is the release. */
+  waiting: string[]
+}
+
 /** §4.1, in memory, owned by the sidecar (ADR-034: the host learns nothing). */
 export interface RoomState {
   code: string
@@ -75,6 +101,8 @@ export interface RoomState {
   pendingPage: PendingPage | null
   media: RoomMedia | null
   playback: Playback
+  /** §6.5's gate while a seek is waiting for every window; `null` otherwise. */
+  gate: ReadyGate | null
   /** Monotonic on every mutation (§4.3 invariant 2). */
   revision: number
   members: Map<string, Member>
@@ -102,6 +130,7 @@ export function createRoom(code: string, now: () => number = Date.now): RoomStat
     pendingPage: null,
     media: null,
     playback: { playing: false, position: 0, updatedAt: now(), rate: 1 },
+    gate: null,
     revision: 0,
     members: new Map(),
     seatProofs: new Map(),
@@ -382,6 +411,9 @@ export function commitDuePage(room: RoomState, now: () => number = Date.now): Pa
   room.media = null
   room.playback = playbackAfterPageCommit(at)
   room.pendingPage = null
+  // A new film is not the old film's gate: the seek it was waiting for named a
+  // playhead the room no longer has.
+  room.gate = null
   room.revision += 1
   return { page: pending.page, by: pending.by, at }
 }
@@ -448,9 +480,94 @@ export function discardRoom(room: RoomState, now: () => number = Date.now): void
   room.pendingPage = null
   room.media = null
   room.playback = { playing: false, position: 0, updatedAt: now(), rate: 1 }
+  room.gate = null
   room.members.clear()
   room.chat = []
   room.revision += 1
+}
+
+/**
+ * §6.5 step 2: the seek has paused the room at its target, and the gate opens.
+ * `waiting` is every member the authority is still hearing from — the roster it
+ * already keeps (ADR-049) is the only answer to "who must answer", so an
+ * `offline` row is not owed one. The gate replaces any gate already open: a
+ * second seek is a new wait, with its own deadline and its own acks.
+ */
+export function openReadyGate(room: RoomState, by: string, nowMs: number): ReadyGate {
+  const waiting = [...room.members.values()]
+    .filter((member) => member.status !== 'offline')
+    .map((member) => member.id)
+  const gate: ReadyGate = { by, deadline: nowMs + GATE_DEADLINE_MS, ready: [], waiting }
+  room.gate = gate
+  return gate
+}
+
+/** What one `readyAck` did to the gate. */
+export interface GateAck {
+  /** False for a second ack, or one that arrives with no gate open: harmless (§6.5). */
+  changed: boolean
+  /** True when this ack emptied `waiting`, so the room may start now. */
+  complete: boolean
+}
+
+/**
+ * §6.5 step 3: one member's player can play the seek's target. A member in
+ * `ready` already is unchanged by a second ack, and a member who joined after
+ * the gate opened was never in `waiting`, so their ack is not news either.
+ */
+export function ackReadyGate(room: RoomState, memberId: string): GateAck {
+  const gate = room.gate
+  if (gate === null) return { changed: false, complete: false }
+  const index = gate.waiting.indexOf(memberId)
+  if (index === -1) return { changed: false, complete: false }
+  gate.waiting.splice(index, 1)
+  gate.ready.push(memberId)
+  return { changed: true, complete: gate.waiting.length === 0 }
+}
+
+/** §6.5 step 4's other trigger: the deadline has passed, whoever has answered. */
+export function gateIsDue(room: RoomState, nowMs: number): boolean {
+  return room.gate !== null && nowMs >= room.gate.deadline
+}
+
+/** §5's `ready` frame for the gate the room is holding, or `null` when none is open. */
+export function gateFrame(room: RoomState): ReadyFrame | null {
+  const gate = room.gate
+  if (gate === null) return null
+  return readyFrame(gate.ready, gate.waiting, gate.deadline)
+}
+
+/** What the release settled on, for the log line that reads floor vs RTT. */
+export interface GateRelease {
+  startAt: number
+  maxRtt: number
+  /** The halves as they stood at the release: who answered, and who never did. */
+  ready: string[]
+  waiting: string[]
+}
+
+/**
+ * §6.5 step 4, through §6.4's one rule: when everyone has acked, or the deadline
+ * passes, the room plays from the seek's target on a scheduled beat, so every
+ * window starts on the same instant rather than on its own packet arrival. A
+ * client that never acked is left to §6.3's ladder (§6.5 step 5) — it is not
+ * waited for again, and nothing about it is posted to chat.
+ */
+export function releaseReadyGate(room: RoomState, nowMs: number): GateRelease | null {
+  const gate = room.gate
+  if (gate === null) return null
+  room.gate = null
+  // §6.4: the same input a `play` uses, from the same place, so the gate's beat
+  // and a press's beat cannot be two different numbers.
+  const maxRtt = Math.max(0, ...[...room.members.values()].map((member) => member.rtt))
+  const startAt = scheduledStartAt(nowMs, maxRtt)
+  room.playback.playing = true
+  // §5: `position` is valid at `updatedAt`, and during the lead the playhead has
+  // not moved, so the beat itself is the anchor (§4.3 invariant 3).
+  room.playback.updatedAt = startAt
+  room.playback.startAt = startAt
+  room.revision += 1
+  return { startAt, maxRtt, ready: [...gate.ready], waiting: [...gate.waiting] }
 }
 
 export type CommandOutcome =
@@ -464,6 +581,12 @@ export type CommandOutcome =
       maxRtt?: number
       /** `startAt − press`, for the log line that shows floor vs RTT. */
       leadMs?: number
+      /**
+       * §6.5: the gate this command opened. The authority broadcasts its `ready`
+       * frame and arms the deadline; the room's playback is paused at the seek's
+       * target until the gate releases.
+       */
+      gate?: ReadyGate
     }
   /** Accepted as a command, but it changed nothing: §5's idempotency rule. */
   | { ok: true; applied: false }
@@ -527,6 +650,13 @@ export function applyCommand(
   const maxRtt = Math.max(0, ...[...room.members.values()].map((member) => member.rtt))
   const startAt = scheduledStartAt(at, maxRtt)
 
+  // §6.5: a seek while the room is playing is the gate's, not an instant play.
+  // The room pauses at the target, and this command's beat is the release's.
+  const gated = frame.type === 'seek' && frame.wasPlaying === true
+  // Any other command ends a gate that was open: §6.5 is one seek's wait, and a
+  // press while it is open is the room deciding not to wait any longer.
+  room.gate = null
+
   if (frame.type === 'play') {
     room.playback.playing = true
     room.playback.position = target
@@ -534,8 +664,18 @@ export function applyCommand(
     room.playback.playing = false
     room.playback.position = target
   } else {
-    room.playback.playing = frame.wasPlaying === true
+    room.playback.playing = gated ? false : frame.wasPlaying === true
     room.playback.position = target
+  }
+
+  if (gated) {
+    // §5: a paused `playback` is at its `position` whatever `updatedAt` says, and
+    // the release supplies the beat (§6.4) once the gate has everyone's answer.
+    room.playback.updatedAt = at
+    delete room.playback.startAt
+    const gate = openReadyGate(room, memberId, at)
+    room.revision += 1
+    return { ok: true, applied: true, reason: frame.type, gate }
   }
 
   if (room.playback.playing) {

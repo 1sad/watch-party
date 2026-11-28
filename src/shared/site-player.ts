@@ -334,6 +334,42 @@ export function realignPlan(
 }
 
 /**
+ * §6.5 with §6.7's offset: the plan a `ready` frame asks of the elected element
+ * — a seek to **this member's own** target (`expected + timelineOffset`), which
+ * the gated `state` alone cannot express because the room's playback carries no
+ * offset. It is one paused seek and nothing else: the gate's release is the
+ * frame that starts the film (§6.4), so no `resume` is set here.
+ *
+ * §4.3 invariant 9's skip applies (`SEEK_SKIP_SECONDS`): an element already
+ * inside §5's window of the target is where the room wants it, and the caller
+ * answers the gate with `readyAck` without a second write.
+ */
+export function gateSeekPlan(
+  elected: PlayerCandidate | null,
+  target: number,
+  revision: number,
+  reason: PlaybackReason,
+): PagePlan | null {
+  if (elected === null) return null
+  if (!Number.isFinite(target)) return null
+  if (elected.readyState >= 1 && Math.abs(elected.t - target) <= SEEK_SKIP_SECONDS) return null
+  return {
+    command: {
+      source: elected.source,
+      href: elected.href,
+      id: elected.id,
+      reason,
+      revision,
+      kind: 'playerCommand',
+      action: 'seek',
+      target,
+    },
+    echoes: ['seeked'],
+    beatMs: 0,
+  }
+}
+
+/**
  * T14: §6.3's nudge for the site view — the file adapter's `held` hold, with
  * the element behind the bridge. The shape is `Player.svelte`'s on purpose: one
  * hold, one deadline, one watch, and **one owner of `playbackRate`**, so nothing

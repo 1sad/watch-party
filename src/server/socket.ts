@@ -27,17 +27,20 @@ import {
   targetFor,
 } from '../shared/timing.ts'
 import {
+  ackReadyGate,
   applyCommand,
   cancelPage,
   commitDuePage,
   discardRoom,
   displayNameOf,
   dropPendingPage,
+  gateFrame,
   joinRoom,
   markOffline,
   markOnline,
   postChat,
   postSystemChat,
+  releaseReadyGate,
   renameMember,
   setMedia,
   snapshot,
@@ -325,6 +328,9 @@ export function attachRoomSocket(
     if (commit === null) return
     const text = JSON.stringify(pageCommittedFrame(commit.page, commit.by, commit.at))
     for (const socket of sockets.keys()) socket.send(text)
+    // §6.5: a page commit resets the room to a new film, so the gate that was
+    // waiting for a seek on the old one is gone (`commitDuePage` clears it).
+    stopGateTimer()
     log(`[page] committed page=${commit.page} by=${commit.by} at=${commit.at}`)
     // ADR-049: the room's log says where it went, once, at the commit and never
     // at the stage - a cancelled preview posts nothing, because this function is
@@ -351,6 +357,63 @@ export function attachRoomSocket(
       commitPage()
     }, Math.max(0, expiresAt - now()))
     pageTimer.unref?.()
+  }
+
+  /**
+   * §6.5's deadline, owned by the authority exactly as ADR-032's window is: one
+   * timer per open gate, re-armed if it fires a hair early, and it releases the
+   * gate even when a window never answers. The gate itself is `room.ts`'s; this
+   * only decides *when* the room stops waiting, so a test can drive the same
+   * release by moving `room.gate`'s deadline rather than by waiting 8 s.
+   */
+  let gateTimer: ReturnType<typeof setTimeout> | null = null
+
+  const stopGateTimer = (): void => {
+    if (gateTimer === null) return
+    clearTimeout(gateTimer)
+    gateTimer = null
+  }
+
+  /** §5's `ready` frame, to everyone including the sender (§5's echo rule). */
+  const broadcastReady = (): void => {
+    const frame = gateFrame(room)
+    if (frame === null) return
+    const text = JSON.stringify(frame)
+    for (const socket of sockets.keys()) socket.send(text)
+    debug(
+      `gate ready=${frame.ready.length} waiting=${frame.waiting.length} deadline=${frame.deadline}`,
+    )
+  }
+
+  const releaseGate = (by: string): void => {
+    stopGateTimer()
+    const released = releaseReadyGate(room, now())
+    if (released === null) return
+    // §6.5 step 4: the state that carries `startAt` is §6.4's scheduled start, so
+    // every window starts on the same beat. §6.5 step 5: the ones that never
+    // acked are left to the ladder, and nothing about them goes to chat.
+    debug(
+      `gate released startAt=${released.startAt} maxRtt=${released.maxRtt} ` +
+        `ready=${released.ready.length} waitedOut=${released.waiting.length}`,
+    )
+    broadcastState(by, 'seek')
+  }
+
+  const armGateTimer = (): void => {
+    stopGateTimer()
+    const gate = room.gate
+    if (gate === null) return
+    gateTimer = setTimeout(() => {
+      gateTimer = null
+      const current = room.gate
+      if (current === null) return
+      if (now() < current.deadline) {
+        armGateTimer()
+        return
+      }
+      releaseGate(current.by)
+    }, Math.max(0, gate.deadline - now()))
+    gateTimer.unref?.()
   }
 
   const joinMember = (socket: PeerSocket, frame: ClientFrame, remoteAddress: string | undefined): void => {
@@ -522,6 +585,16 @@ export function attachRoomSocket(
             )
           }
           broadcastState(member.id, result.reason)
+          if (result.gate !== undefined) {
+            // §6.5 steps 2 and 3: the room is paused at the target, everyone is
+            // told what the gate owes them, and the deadline starts now.
+            broadcastReady()
+            armGateTimer()
+          } else {
+            // Any other applied command ended a gate that was open (`applyCommand`
+            // clears it), so its timer goes with it.
+            stopGateTimer()
+          }
           if (frame.type === 'seek') {
             // §4.6's third sentence: the authority's position, never the client's text.
             broadcastChat(
@@ -547,6 +620,16 @@ export function attachRoomSocket(
           send(socket, { type: 'pong', t0: frame.t0, t1, t2: now() })
           return
         }
+        case 'readyAck': {
+          // §6.5 step 3: one member's player can play the seek's target. A second
+          // ack, or one that arrives after the deadline, changes nothing and is
+          // not an error (§6.5's last line).
+          const ack = ackReadyGate(room, member.id)
+          if (!ack.changed) return
+          broadcastReady()
+          if (ack.complete) releaseGate(member.id)
+          return
+        }
         case 'report': {
           // §5: a measurement, never a command. It may produce a correction to
           // **this member only**; it can never move `playback` or `revision`
@@ -565,6 +648,16 @@ export function attachRoomSocket(
           const at = now()
           // §6.4: the authority's `maxRtt` input arrives on every report (T8).
           member.rtt = Math.max(0, frame.rtt)
+
+          // §6.5: while the gate is open the room is paused at the seek's target
+          // and every window is moving to it, so a report is not evidence of
+          // drift — the ladder issues no rate nudge, no seek and no snap until the
+          // gate has released. A strike taken during the wait would leave a
+          // correction armed against a member that has just arrived on target.
+          if (room.gate !== null) {
+            member.driftStrikes = 0
+            return
+          }
 
           // §4.5's sign, once: the member's playhead in room time versus where
           // the room says this member's copy should be. T221b2: the upper bound
@@ -785,6 +878,8 @@ export function attachRoomSocket(
       if (room.owner === member.id) {
         // No window outlives the room it belonged to.
         stopPageTimer()
+        // §6.5's gate is a fact about this room, so it ends with the room.
+        stopGateTimer()
         // One system line, not "sam left" plus a second line: the room's end is
         // the one fact worth telling, and chat carries it exactly once (§4.6).
         broadcastChat(postChat(room, { kind: 'system', name: label, text: ROOM_OVER_SENTENCE }, now))

@@ -1,6 +1,14 @@
 <script lang="ts">
-  import type { CommandFrame, Media, NudgeFrame, Playback, ReportFrame } from '../shared/protocol.ts'
+  import type {
+    CommandFrame,
+    Media,
+    NudgeFrame,
+    Playback,
+    ReadyAckFrame,
+    ReportFrame,
+  } from '../shared/protocol.ts'
   import {
+    GATE_READY_STATE,
     NUDGE_WATCH_MS,
     REPORT_INTERVAL_MS,
     SEEK_SKIP_SECONDS,
@@ -27,13 +35,19 @@
      */
     clock: () => number
     /** §5's commands and §5's `report`. The page sends them; the player never touches a socket. */
-    send: (frame: CommandFrame | ReportFrame) => void
+    send: (frame: CommandFrame | ReportFrame | ReadyAckFrame) => void
     /** T5's rtt estimate, which every `report` carries for §6.4's `maxRtt` (T8). */
     rtt: () => number
     /** Bumped when the room refused a command or a `welcome` replaced the room. */
     realign: number
     /** The authority's latest nudge for this window, or null (§6.3, T7b2). */
     nudge: NudgeFrame | null
+    /**
+     * §6.5's gate, as this window's own target in media seconds — the room's seek
+     * target plus this member's `timelineOffset` (§6.7), worked out by the page so
+     * the offset sign stays in one place. Null when no gate is open.
+     */
+    gateTarget: number | null
     /**
      * §4.2's file, as the room holds it (T9a3). Its `duration` is what the
      * owner's page measured at pick time, and this player's bar uses it rather
@@ -63,7 +77,7 @@
     blockedLine: string
   }
 
-  let { playback, revision, clock, send, rtt, realign, nudge, media, src, devPlay, emptyLine, blockedLine }: Props =
+  let { playback, revision, clock, send, rtt, realign, nudge, gateTarget, media, src, devPlay, emptyLine, blockedLine }: Props =
     $props()
 
   // §6.6's set: the events this component's own play/pause/seek calls cause.
@@ -451,6 +465,47 @@
       if (reportTimer !== undefined) clearInterval(reportTimer)
       reportTimer = undefined
     }
+  })
+
+  /**
+   * §6.5: the gate's own seek, then one `readyAck` once this element can play it.
+   * The room is paused at the seek's target while a gate is open, so nothing else
+   * moves the playhead: this puts *this* window's copy on its own target (the
+   * page added `timelineOffset`, §6.7) and answers the room at
+   * `readyState >= GATE_READY_STATE`. `seekTo` skips a write inside §5's window,
+   * so a re-render cannot double-seek, and the watch keeps placing the element
+   * until its metadata arrives — a window that is still loading answers the
+   * moment it can, which is the whole point of waiting for it.
+   */
+  let gateWatch: ReturnType<typeof setInterval> | undefined
+
+  function stopGateWatch(): void {
+    if (gateWatch === undefined) return
+    clearInterval(gateWatch)
+    gateWatch = undefined
+  }
+
+  $effect(() => {
+    const target = gateTarget
+    const element = video
+    if (element === null || target === null) {
+      stopGateWatch()
+      return
+    }
+    const tick = (): void => {
+      // §6.5: the seek first, then the answer. Both are judged against the
+      // clamped target, so a target past §4.5's writable end does not keep this
+      // window silent until the deadline.
+      const want = clampToMedia(target, seekBound())
+      const gap = Math.abs(element.currentTime - want)
+      if (gap > SEEK_SKIP_SECONDS) seekTo(want)
+      if (element.readyState < GATE_READY_STATE || gap > SEEK_SKIP_SECONDS) return
+      stopGateWatch()
+      send({ type: 'readyAck' })
+    }
+    tick()
+    if (gateWatch === undefined) gateWatch = setInterval(tick, NUDGE_WATCH_MS)
+    return () => stopGateWatch()
   })
 
   // The authority's own frames: only a *new* nudge object is applied, so a

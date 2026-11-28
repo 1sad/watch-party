@@ -337,6 +337,40 @@ export interface NudgeFrame {
   untilAuthorityMs: number
 }
 
+/**
+ * a→m: §6.5's gate progress, in the shape §5 declares — `ready[]`, `waiting[]`
+ * and the deadline (ticket 226). Both lists are member ids: `ready` are the
+ * windows whose player has said it can play the seek's target, `waiting` the
+ * ones the gate still owes an answer from. A member who joins while the gate is
+ * open is in neither. It is never a chat line: the gate is the room's own
+ * machinery, not news (`spec.md` §6.5).
+ */
+export interface ReadyFrame {
+  type: 'ready'
+  ready: string[]
+  waiting: string[]
+  /** Authority-clock instant the gate ends whether or not everyone answered. */
+  deadline: number
+}
+
+/** The one place a `ready` frame is made, for the reason `stateFrame()` is one. */
+export function readyFrame(
+  ready: readonly string[],
+  waiting: readonly string[],
+  deadline: number,
+): ReadyFrame {
+  return { type: 'ready', ready: [...ready], waiting: [...waiting], deadline }
+}
+
+/**
+ * m→a: §6.5 step 3 — this window's player is on the seek's target and has
+ * `readyState >= 3`, so the room may start. Empty by design: the sender is the
+ * frame, and the authority knows who it is by the socket.
+ */
+export interface ReadyAckFrame {
+  type: 'readyAck'
+}
+
 export type ClientFrame =
   | HelloFrame
   | RenameFrame
@@ -347,6 +381,7 @@ export type ClientFrame =
   | ChatSendFrame
   | PingFrame
   | ReportFrame
+  | ReadyAckFrame
 
 export interface WelcomeFrame {
   type: 'welcome'
@@ -451,3 +486,4 @@ export type ServerFrame =
   | ChatFrame
   | PongFrame
   | NudgeFrame
+  | ReadyFrame

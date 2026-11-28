@@ -11,6 +11,7 @@
     type NudgeFrame,
     type Playback,
     type PlaybackReason,
+    type ReadyAckFrame,
     type ReportFrame,
     type ServerFrame,
     type SetMediaFrame,
@@ -83,6 +84,7 @@
     driftLogDue,
     echoEntries,
     followerStep,
+    gateSeekPlan,
     planFromState,
     reportFromPlayer,
     type FollowerStep,
@@ -91,12 +93,15 @@
     type PlayerPageCommand,
   } from '../shared/site-player.ts'
   import {
+    GATE_READY_STATE,
     NUDGE_WATCH_MS,
     PING_INTERVAL_MS,
+    SEEK_SKIP_SECONDS,
     authorityNow,
     emptyEstimate,
     estimateOffset,
     sampleFrom,
+    targetFor,
     type OffsetEstimate,
   } from '../shared/timing.ts'
 
@@ -249,6 +254,17 @@
   // only reader, and it applies them through `expected()` (invariant 9).
   let playback = $state<Playback | null>(null)
   let revision = $state(0)
+  /**
+   * §6.5's gate, as this window sees it (ticket 226): where this member's own
+   * copy must be for the room's seek — the room's target plus this member's
+   * `timelineOffset` (§6.7), worked out with `targetFor` so the offset sign is
+   * written once. `null` when no gate is open. Both players answer the room with
+   * `readyAck` once they are on it; `gateSeq` names the open gate, so one window
+   * answers each gate once however many reports it sends.
+   */
+  let gateTarget = $state<number | null>(null)
+  let gateSeq = 0
+  let gateAckedSeq = 0
   /**
    * The authority epoch this window's room view is stamped with (§4.3 invariant
    * 6): `welcome` says which era the replica belongs to, and every
@@ -740,6 +756,9 @@
       // a reconnect, a different room).
       playback = frame.room.playback
       revision = frame.room.revision
+      // T226: a fresh snapshot is a fresh room view; a gate from the connection
+      // this one replaced is not something this window can still answer.
+      gateTarget = null
       // §4.1's controllers, as the snapshot stated them: T06 uses this to tell a
       // controller's click on the site's player from a guest's.
       controllers = frame.room.controllers
@@ -791,9 +810,30 @@
       playback = frame.playback
       revision = frame.revision
       playbackReason = frame.reason
+      // §6.5: a `state` is the room moving the playhead, and the gate's own
+      // release is one of them — either way the seek this window was waiting to
+      // answer is over, so no further `readyAck` belongs to it.
+      gateTarget = null
       // T06 item 1: the site view's player is a follower too (ADR-029), and a
       // `state` is the one frame that moves it.
       driveSite(frame)
+    } else if (frame.type === 'ready') {
+      // §6.5 steps 2-3: the room is paused at the seek's target and this window
+      // owes it an answer. Where its own copy belongs is `targetFor` — the room's
+      // position plus this member's `timelineOffset` (§6.7) — and the file player
+      // and the site view each take it from here rather than deriving it again.
+      const me = members.find((member) => member.id === selfId)
+      gateTarget =
+        playback === null
+          ? null
+          : targetFor(playback, { timelineOffset: me?.timelineOffset ?? 0 }, authorityClock())
+      gateSeq += 1
+      // The site view's half of "seek to your own target first": the gated
+      // `state` moved the elected element to the room's position, and the offset
+      // is this window's alone, so the seek that carries it is made here.
+      if (gateTarget !== null && roomPage !== null && pendingPreview === null) {
+        postToSite(gateSeekPlan(elected, gateTarget, revision, 'seek'))
+      }
     } else if (frame.type === 'pageCommitted') {
       // §5: the authority's word that the staged page is now the room's. Every
       // window moves on this frame and on nothing else — the bar's countdown is
@@ -957,7 +997,7 @@
   }
 
   /** §5's commands and §5's `report`, in the one shape the player hands them over. */
-  function sendCommand(frame: CommandFrame | ReportFrame): void {
+  function sendCommand(frame: CommandFrame | ReportFrame | ReadyAckFrame): void {
     if (socket === null || selfId === null) return
     // ADR-032 as amended: what this window measures while a preview is up
     // belongs to the preview's page, not the room's film, so it stays here.
@@ -1725,6 +1765,20 @@
       origin: location.origin,
       rtt: estimate.rtt,
     }))
+    // §6.5 step 3, the site view's half: the element is on the gate's target and
+    // can play it, so this window answers the room — once per gate, however many
+    // reports follow (a second ack is harmless, but one is enough). The reading
+    // must be at the target as well as ready: a report from before the seek is
+    // an answer about the wrong frame.
+    if (
+      gateTarget !== null &&
+      gateAckedSeq !== gateSeq &&
+      reading.readyState >= GATE_READY_STATE &&
+      Math.abs(reading.t - gateTarget) <= SEEK_SKIP_SECONDS
+    ) {
+      gateAckedSeq = gateSeq
+      sendCommand({ type: 'readyAck' })
+    }
     const now = performance.now()
     if (!driftLogDue(driftLineAt, now)) return
     driftLineAt = now
@@ -2515,6 +2569,7 @@
                 {revision}
                 {realign}
                 {nudge}
+                {gateTarget}
                 {media}
                 src={playerSrc}
                 {devPlay}
