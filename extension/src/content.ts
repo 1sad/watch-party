@@ -1903,6 +1903,20 @@ export function applyView(panel: Panel, view: RoomView, root: Document = documen
  * message the worker must answer (D11). A page that has just loaded opens its
  * own port, and the background rebuilds the room from the stored seat.
  *
+ * T221b3: a page left open must also come back **without** a press, because
+ * "reconnect on wake" is §10.2's rule and a page that looks joined while it
+ * hears nothing is the failure it exists to prevent. The trigger is a reason,
+ * never a timer - a tab nobody is looking at costs nothing:
+ *
+ *   - the film's own report (§5's 3 s cadence, which only beats while the film
+ *     plays), a person's press in the panel (join, chat, pin), the page's own
+ *     fullscreen, and someone coming back to the tab (`wake` below);
+ *   - each reason opens a port only when there is none, so this is one re-open
+ *     per wake, not a reconnect loop: a paused page with nothing to say stays
+ *     quiet, and a new port is told the whole room again (the background
+ *     repaints the view, the pin, the panel's home and the room's playback to
+ *     every port that connects, T223/T224c/T220).
+ *
  * A frame without a panel (every frame that is not the top document) still
  * connects, because the elected film may be in it and its report needs a way out.
  */
@@ -1919,8 +1933,20 @@ export interface RoomBridgeHost {
   obey: ObeyPlayer | null
 }
 
-export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null = chromeRuntime()): void {
-  if (runtime === null) return
+/** What a page can ask of its bridge besides sending on it (T221b3). */
+export interface RoomBridge {
+  /**
+   * Bring the background's port back if the worker went away, and do nothing
+   * while one is open (T221b3). One call per reason - coming back to the tab,
+   * the page's own fullscreen - so this can never be a reconnect loop, and it is
+   * never called on a timer: a tab nobody is looking at costs nothing. A new
+   * port is told the room again by the background's own connect path.
+   */
+  wake(): void
+}
+
+export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null = chromeRuntime()): RoomBridge {
+  if (runtime === null) return { wake: (): void => {} }
   const sender = host.sender
   const obey = host.obey
 
@@ -2013,8 +2039,15 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
       // (D11). Nothing is invented here: the room's own sentences are the room's.
       if (port === opened) port = null
       if (sender !== null) {
-        sender.onSend = null
-        sender.stop()
+        // T221b3: the cadence is **kept**, not stopped. A film that is playing
+        // has a report to make, and making it is the page's own reason to come
+        // back - the report opens a port if there is none, which is what wakes
+        // the worker (§10.2), and the woken worker repaints the room to it. A
+        // paused film sends nothing (ReportSender.tick), so a page with nothing
+        // to say stays quiet instead of reconnecting on a timer.
+        sender.onSend = (frame): void => {
+          openPort()?.postMessage({ type: 'report', frame })
+        }
       }
       if (obey !== null) {
         obey.onPersonEvent = null
@@ -2073,6 +2106,18 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
   }
 
   /**
+   * T221b3: come back if the worker went away, and only then. One port at a
+   * time, opened by a reason and never by a timer, so a page with nothing to say
+   * leaves the worker asleep and a phone's battery alone. The new port is told
+   * the room by the background's own connect path (the view, the pin, the
+   * panel's home and the room's playback), and `attach` sends this document's
+   * fullscreen claim again - a woken worker has forgotten it.
+   */
+  const wake = (): void => {
+    openPort()
+  }
+
+  /**
    * Hand one request to the background the way that wakes it: `sendMessage` is
    * answered by the worker itself, so a Join cannot vanish into a dead port
    * (D11). When there is no `sendMessage` to call (a stand-in, a test), the port
@@ -2102,6 +2147,8 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
   panelNow()
 
   openPort()
+
+  return { wake }
 }
 
 /** The panel this page's script made, for the resize clamp and the key guard. */
@@ -2218,6 +2265,7 @@ function start(): void {
     reportPanelHome()
   })
 
+  let bridge: RoomBridge | null = null
   if (reporter !== null) {
     // The top document's own winner never takes the postMessage route.
     reporter.onWinner = follow
@@ -2226,7 +2274,7 @@ function start(): void {
       // T211b: the guard installed at document_start answers for this panel now.
       guardPanel = currentPanel
       // The panel is the way in (D5), so the room's own bridge comes with it.
-      connectRoom({ panel: () => currentPanel, sender, obey })
+      bridge = connectRoom({ panel: () => currentPanel, sender, obey })
     }
     // A window that grew or shrank keeps the panel on the screen (the ticket's "clamped").
     window.addEventListener('resize', () => {
@@ -2235,7 +2283,23 @@ function start(): void {
   } else {
     // A subframe: no panel of its own unless it owns the fullscreen element
     // (T223), but its film may be the one the room hears about.
-    connectRoom({ panel: () => framePanel, sender, obey })
+    bridge = connectRoom({ panel: () => framePanel, sender, obey })
+  }
+
+  // T221b3 / D11: the page's own reasons to bring a dead port back. A fullscreen
+  // press is a reason in every frame (the top document's - a frame the page
+  // around it fullscreens sees no change of its own, T223), and so is a person
+  // coming back to the tab, which is what a page left open all evening looks
+  // like. Neither is a timer, so a tab nobody is looking at stays asleep; both
+  // are one call, and `wake` does nothing while a port is open.
+  if (bridge !== null) {
+    const wake = (): void => {
+      bridge?.wake()
+    }
+    document.addEventListener('fullscreenchange', wake)
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') wake()
+    })
   }
 
   const tick = (): void => {

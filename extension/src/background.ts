@@ -148,6 +148,13 @@ let panelHome: string | null = null
  * pressed in either has to be carried here for the other to obey. It is the same
  * place and the same shape as `panelHome`, and like it, in memory only: a reload
  * is a fresh session ("for the session", ADR-059), so nothing is stored.
+ *
+ * T221b3: that has one visible consequence the ticket accepts - a worker that
+ * went to sleep comes back with `false`, so a pinned panel steps back after a
+ * sleep. Storing it is the one thing 221b3 forbids (215's seat is the only
+ * stored state), and §10.2 is why the value cannot be assumed to survive. What
+ * does survive is the press: a pin pressed after the wake crosses to whichever
+ * document draws the panel, exactly as it did before the sleep.
  */
 let panelPinned = false
 
