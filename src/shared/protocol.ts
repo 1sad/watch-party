@@ -199,6 +199,13 @@ export interface HelloFrame {
    * address has no vote in the successor choice.
    */
   address?: string
+  /**
+   * T04 / ADR-024, ADR-061: this hello is a **node's link to another node**, not
+   * a page asking for a seat. One app dials another so the room of N apps holds
+   * its N(N-1)/2 links; the frame is still gated by the room code like any other
+   * caller (ADR-044), opens no seat, appears in no roster and relays nothing.
+   */
+  node?: boolean
 }
 
 export interface RenameFrame {
@@ -520,6 +527,32 @@ export interface NodeAddress {
 }
 
 /**
+ * a→m: the room's nodes (T04, ADR-024 "every app holds a direct connection to
+ * every other app", ADR-061's N(N-1)/2 links).
+ *
+ * The authority sends it to every connection it holds - a node's link and a
+ * page's socket alike - on that connection's welcome and on every change of the
+ * room's node list. Every node that holds the room's replica dials the nodes it
+ * does not have a link to and drops the links to the ones that left, so the
+ * mesh is one list sent from the room's one writer rather than a second opinion.
+ *
+ * `id` is the seat the node's link serves (the `NodeAddress.memberId` the room
+ * already keeps): a node is never a roster member, and its own window's seat is
+ * the only name it has.
+ */
+export interface PeersFrame {
+  type: 'peers'
+  members: PeerNode[]
+}
+
+export interface PeerNode {
+  /** The seat this node's link serves; `roomState.nodes`' own key. */
+  id: string
+  /** `host:port`, exactly as the node's `hello` carried it. */
+  address: string
+}
+
+/**
  * T03 / `spec.md` §4.4 rule 2, ADR-061: the room has a new host. Every window
  * shows it as one line; every node that hears it knows which epoch is current,
  * so a frame carrying the old one is refused `stale_host` (§4.3 invariant 6).
@@ -606,6 +639,7 @@ export type ServerFrame =
   | WelcomeFrame
   | MembersFrame
   | RoomStateFrame
+  | PeersFrame
   | AuthorityChangedFrame
   | MediaFrame
   | PageCommittedFrame

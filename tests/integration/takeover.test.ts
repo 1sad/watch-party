@@ -166,8 +166,11 @@ test('T03: three nodes in one room; the authority is destroyed and the room move
     assert.equal(welcomedCat.type, 'welcome')
     if (welcomedCat.type !== 'welcome') return
 
-    // The room holds where each node answers, and it reached both replicas.
-    await waitFor(() => authority.room.nodes.size === 2, 3000, 'the room to learn both nodes')
+    // The room holds where each node answers, and it reached both replicas. T04
+    // made the room's own node one of them: sam's window carries the address of
+    // the app that serves the room, so a survivor can dial it - and the dead
+    // address, not the seat, is what rules it out at the transfer below.
+    await waitFor(() => authority.room.nodes.size === 3, 3000, 'the room to learn its three nodes')
     await waitFor(
       () => nodeC.replica.latest()?.nodes?.some((node) => node.memberId === welcomedBob.selfId) === true,
       3000,

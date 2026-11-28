@@ -1,0 +1,198 @@
+/**
+ * T04 / ADR-024, ADR-061: the mesh's own decisions, without a room.
+ *
+ * A node's link is the part of the phase a room cannot show: who dials whom
+ * (one link per pair, never two), what a link carries (its `hello`, the room's
+ * own ping, and nothing of a page's), and what "up" means. `createMesh()` takes
+ * its dialler as an option for exactly this: the cases below hold peers that
+ * answer, peers that stay silent, and a peer that leaves the room.
+ */
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { createMesh, dialsFrom, peersFrame, type MeshSocket } from '../../src/server/mesh.ts'
+
+/** A socket that records what the mesh said and can be told what the peer did. */
+class FakeSocket implements MeshSocket {
+  readonly url: string
+  readonly sent: string[] = []
+  closed = false
+  private readonly handlers = new Map<string, ((data?: unknown) => void)[]>()
+
+  constructor(url: string) {
+    this.url = url
+  }
+
+  send(data: string): void {
+    this.sent.push(data)
+  }
+
+  close(): void {
+    this.closed = true
+  }
+
+  on(event: string, listener: (data?: unknown) => void): void {
+    const existing = this.handlers.get(event) ?? []
+    existing.push(listener)
+    this.handlers.set(event, existing)
+  }
+
+  /** Something the peer did: its handshake finished, it spoke, or it went away. */
+  emit(event: 'open' | 'close' | 'error'): void
+  emit(event: 'message', data: unknown): void
+  emit(event: 'open' | 'close' | 'error' | 'message', data?: unknown): void {
+    for (const listener of this.handlers.get(event) ?? []) listener(data)
+  }
+
+  frames(): Record<string, unknown>[] {
+    return this.sent.map((text) => JSON.parse(text) as Record<string, unknown>)
+  }
+}
+
+/** A mesh whose dialler hands back the sockets it opened, in order. */
+function meshWithPeers(): {
+  mesh: ReturnType<typeof createMesh>
+  opened: FakeSocket[]
+} {
+  const opened: FakeSocket[] = []
+  const mesh = createMesh({
+    code: () => 'ROOM01',
+    address: () => '127.0.0.1:6002',
+    open: (url) => {
+      const socket = new FakeSocket(url)
+      opened.push(socket)
+      return socket
+    },
+    pingMs: 1_000,
+    silenceMs: 60_000,
+    log: () => {},
+  })
+  return { mesh, opened }
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+test('T04: the peers frame is the room\'s node list, sorted, with nothing undialable on it', () => {
+  const frame = peersFrame(
+    new Map([
+      ['seat-b', '127.0.0.1:6003'],
+      ['seat-a', '127.0.0.1:6001'],
+      ['seat-x', 'not-an-address'],
+    ]),
+  )
+  assert.equal(frame.type, 'peers')
+  assert.deepEqual(frame.members, [
+    { id: 'seat-a', address: '127.0.0.1:6001' },
+    { id: 'seat-b', address: '127.0.0.1:6003' },
+  ])
+  // Two nodes holding the same room hold the same list.
+  assert.deepEqual(peersFrame(new Map()), { type: 'peers', members: [] })
+})
+
+test('T04: a pair has one dialling side - the lower address - so no pair holds two links', () => {
+  assert.equal(dialsFrom('127.0.0.1:6001', '127.0.0.1:6002'), true)
+  assert.equal(dialsFrom('127.0.0.1:6002', '127.0.0.1:6001'), false)
+  assert.equal(dialsFrom('127.0.0.1:6002', '127.0.0.1:6002'), false, 'a node never dials itself')
+  assert.equal(dialsFrom(null, '127.0.0.1:6001'), false, 'a node with no address yet dials nobody')
+})
+
+test('T04: adopting the room\'s list dials the peers this side owns, one hello each', () => {
+  const { mesh, opened } = meshWithPeers()
+  mesh.adopt([
+    { id: 'a', address: '127.0.0.1:6001' },
+    { id: 'b', address: '127.0.0.1:6002' },
+    { id: 'c', address: '127.0.0.1:6003' },
+    { id: 'd', address: '127.0.0.1:6004' },
+  ])
+  // Lower addresses dial this node; this node dials the higher ones.
+  assert.deepEqual(
+    opened.map((socket) => socket.url),
+    ['ws://127.0.0.1:6003/', 'ws://127.0.0.1:6004/'],
+  )
+  assert.equal(mesh.ends(), 0, 'a link is an end once its handshake is done')
+
+  opened[0]?.emit('open')
+  assert.equal(mesh.ends(), 1)
+  // The link says who is calling and which room it is (ADR-044), and where the
+  // peer can dial back - the same `host:port` a page's hello carries.
+  assert.deepEqual(opened[0]?.frames()[0], {
+    type: 'hello',
+    code: 'ROOM01',
+    node: true,
+    address: '127.0.0.1:6002',
+  })
+  assert.deepEqual(mesh.up(), ['127.0.0.1:6003'])
+  mesh.close()
+})
+
+test('T04: a peer that leaves the room loses its link, and the next one is dialled', () => {
+  const { mesh, opened } = meshWithPeers()
+  mesh.adopt([{ id: 'c', address: '127.0.0.1:6003' }])
+  opened[0]?.emit('open')
+  assert.equal(mesh.ends(), 1)
+
+  mesh.adopt([])
+  assert.equal(opened[0]?.closed, true, 'the link to a node the room no longer lists is closed')
+  assert.equal(mesh.ends(), 0)
+  assert.deepEqual(mesh.up(), [])
+
+  mesh.adopt([{ id: 'e', address: '127.0.0.1:6005' }])
+  assert.equal(opened.length, 2, 'a node that joined after it is dialled too')
+  mesh.close()
+})
+
+test('T04: a node that dialled in is an end, answers the room\'s ping, and carries nothing else', () => {
+  const { mesh } = meshWithPeers()
+  const replies: { type: string; t0?: number; t1?: number; t2?: number }[] = []
+  const link = mesh.accept('127.0.0.1:6001', (frame) => {
+    replies.push(frame as { type: string })
+  })
+  assert.equal(mesh.ends(), 1)
+  assert.deepEqual(mesh.up(), ['127.0.0.1:6001'])
+
+  // §6.1's beat, answered in the room's own shape: one protocol on both links.
+  link.heard(JSON.stringify({ type: 'ping', t0: 42 }))
+  assert.equal(replies[0]?.type, 'pong')
+  assert.equal(replies[0]?.t0, 42)
+
+  // ADR-061: a node never relays another node's frames, and this is the count
+  // that says so. `peers` is the mesh's own upkeep, a page's frame is not.
+  link.heard(JSON.stringify({ type: 'peers', members: [] }))
+  assert.equal(mesh.foreign(), 0)
+  link.heard(JSON.stringify({ type: 'chat', kind: 'user', text: 'through a third node' }))
+  assert.equal(mesh.foreign(), 1)
+
+  link.dropped()
+  assert.equal(mesh.ends(), 0)
+  mesh.close()
+})
+
+test('T04: a peer that stops answering is down, and the node that dials it dials again', async () => {
+  const opened: FakeSocket[] = []
+  const mesh = createMesh({
+    code: () => 'ROOM01',
+    address: () => '127.0.0.1:6002',
+    open: (url) => {
+      const socket = new FakeSocket(url)
+      opened.push(socket)
+      return socket
+    },
+    pingMs: 20,
+    silenceMs: 80,
+    log: () => {},
+  })
+  mesh.adopt([{ id: 'c', address: '127.0.0.1:6003' }])
+  opened[0]?.emit('open')
+  assert.equal(mesh.ends(), 1)
+  // The link pinged and got nothing back: the peer is not up (10 s in the app,
+  // 80 ms here), so the end goes and the sweep tries the room's list again.
+  await sleep(300)
+  assert.equal(opened[0]?.closed, true)
+  assert.ok(
+    (opened[0]?.frames().filter((frame) => frame.type === 'ping').length ?? 0) >= 1,
+    'the dead link was pinged before it was dropped',
+  )
+  assert.ok(opened.length > 1, 'a peer the room still lists is dialled again')
+  mesh.close()
+})

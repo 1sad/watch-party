@@ -66,15 +66,30 @@ export function addressOf(state: RoomStateFrame, memberId: string): string | nul
  * `excludeMemberId` is the seat whose link just closed: it held the room and is
  * now dead, and no node may hand the room back to it (§4.4 rule 3, a returning
  * host never reclaims).
+ *
+ * `excludeAddress` is the address that link answered on (T04). A room whose
+ * app holds it from the start has no authority seat to exclude
+ * (`room.authority.memberId` is `''` until a transfer), and its own node is in
+ * the list with the address that just died - so the address, which every
+ * survivor measured for itself, is what says which entry is the dead one.
  */
-export function successorOf(state: RoomStateFrame, excludeMemberId: string): NodeAddress | null {
+export function successorOf(
+  state: RoomStateFrame,
+  excludeMemberId: string,
+  excludeAddress: string | null = null,
+): NodeAddress | null {
+  const dead = excludeAddress === null ? null : parseDialAddress(excludeAddress)
+  const deadAddress = dead === null ? null : `${dead.host}:${dead.port}`
   const candidates = state.seats
     .filter((seat) => seat.id !== excludeMemberId)
     .slice()
     .sort((left, right) => left.joinedAt - right.joinedAt || (left.id < right.id ? -1 : 1))
   for (const seat of candidates) {
     const address = addressOf(state, seat.id)
-    if (address === null || parseDialAddress(address) === null) continue
+    if (address === null) continue
+    const parsed = parseDialAddress(address)
+    if (parsed === null) continue
+    if (deadAddress !== null && `${parsed.host}:${parsed.port}` === deadAddress) continue
     return { memberId: seat.id, address }
   }
   return null
