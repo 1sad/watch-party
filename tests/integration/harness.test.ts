@@ -349,8 +349,14 @@ test('§6.4/T8: every client starts within 100 ms of the one scheduled instant, 
 
     const resumedAt = Date.now()
     harness.owner.send({ type: 'seek', position: 40, wasPlaying: true })
+    for (const client of harness.clients) {
+      await client.nextOf('ready')
+      client.send({ type: 'readyAck' })
+    }
     const resumed = (
-      await harness.owner.next((frame) => frame.type === 'state' && frame.reason === 'seek')
+      await harness.owner.next(
+        (frame) => frame.type === 'state' && frame.reason === 'seek' && frame.playback.startAt !== undefined,
+      )
     ).frame as StateFrame
     const resumedStart = resumed.playback.startAt
     assert.equal(typeof resumedStart, 'number', 'a resuming seek schedules a start')
