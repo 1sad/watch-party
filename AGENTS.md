@@ -13,8 +13,12 @@ and Open a file at every moment, and the room following a page's own navigation.
 its YouTube video inside the page, and the page's own narrow layout below 900 px - and its two-browser gate **passed on
 2026-11-28** (two real browsers and the owner's Android phone in one room; the two faults it found are fixed), so phase
 7 is closed;
-**M5 "Add-on" is being built** (the Chrome/Firefox extension from GitHub, no store, ADR-057) — **session 1 is done**:
-the rig, the build, the panel, the room and the keyboard guard (tickets 204-211), with session 2 still to come;
+**M5 "Add-on" is being built** (the Chrome/Firefox extension from GitHub, no store, ADR-057) — **sessions 1 and 2 are
+done**: the rig, the build, the panel, the room and the keyboard guard (204-211), then the worker that survives going to
+sleep, page following, the panel repairing itself and the mid-film join (215-220); the two-browser gate passes three of
+its four reads on the owner's site and its fullscreen read is open, because the site fullscreens the player's
+cross-origin iframe (**ADR-059** - the panel is drawn there and steps back to new messages). The release and the docs
+pass (222, 225) come next;
 **M3 "the room obeys"** (ready gate, buffering, reconnects, cinema mode - 7-9 tickets) follows it. 51 and 52 are `blocked` on
 the M3 plan (the phase record the owner keeps on their machine).
 **0.5.0 is the shipped build** — its portable files are attached
@@ -23,7 +27,9 @@ read it before believing any claim about what works. **The working record -
 specs, tickets, session notes, costs - is kept on the owner's machine and is not in this public repo**, so a fresh
 clone has the code and `docs/` only.
 
-**Rebuilt on 2026-11-16** around ADR-022 … ADR-027. **ADR-058** (the relay is a visible on/off toggle in the window's
+**Rebuilt on 2026-11-16** around ADR-022 … ADR-027. **ADR-059** (the add-on's one panel is drawn in whichever document
+owns the fullscreen element - a site can fullscreen the player's cross-origin iframe - and it steps back to new messages
+with a pin), **ADR-058** (the relay is a visible on/off toggle in the window's
 chrome; capturing the host's picture is not a fallback), **ADR-057** (every site in a browser: an add-on for Chrome and
 Firefox from GitHub, ahead of any relay), **ADR-056** (one invitation, on every screen), **ADR-055** (the narrow layout is
 the page's when no window says otherwise) and **ADR-054** (a browser guest is a viewer like any other) are the newest,
@@ -43,7 +49,7 @@ the document is stale.
 1. `README.md` — one screen of orientation.
 2. `docs/open-questions.md` §A — the four blockers that change the architecture. Read before believing the spec.
 3. `docs/spec.md` — requirements (R1–R59), model, protocol, sync, modes, milestones.
-4. `docs/decisions.md` — ADR-001…058, each with the alternatives rejected and why. ADR-022 onward is current;
+4. `docs/decisions.md` — ADR-001…059, each with the alternatives rejected and why. ADR-022 onward is current;
    **ADR-030…033 supersede earlier answers** and are the ones to read first.
 5. `docs/handoff.md` — experiments, tickets, test recipes, risks.
 6. `docs/research.md` — **reference, not required reading.** §25 is the link index (repos, libraries, licences);

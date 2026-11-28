@@ -1,11 +1,11 @@
-# Decisions
+﻿# Decisions
 
 Each entry: what we chose, why, what we rejected, what it costs us. Numbered so later sessions can cite them
-("per ADR-005…"). Anything marked **unverified** is a grill target in `open-questions.md`.
+("per ADR-005вЂ¦"). Anything marked **unverified** is a grill target in `open-questions.md`.
 
 ---
 
-## ADR-001 — Build our own; do not depend on Emby or Jellyfin
+## ADR-001 вЂ” Build our own; do not depend on Emby or Jellyfin
 
 **Decision.** Standalone app. No media-server dependency.
 
@@ -13,15 +13,15 @@ Each entry: what we chose, why, what we rejected, what it costs us. Numbered so 
 Emby/Jellyfin instance, and it spends its existence fighting that server's HLS pipeline. We want the same
 behaviour without adopting a second product's bugs, its auth model, and its upgrade cycle.
 
-**Rejected.** (a) Jellyfin + built-in SyncPlay — every viewer needs an account. (b) `emby-watchparty` — needs a
-media server. (c) A Jellyfin plugin — cannot create accountless guests, and it is C# against a moving target.
+**Rejected.** (a) Jellyfin + built-in SyncPlay вЂ” every viewer needs an account. (b) `emby-watchparty` вЂ” needs a
+media server. (c) A Jellyfin plugin вЂ” cannot create accountless guests, and it is C# against a moving target.
 
-**Cost.** We implement media serving ourselves. Mitigation: Modes 1–2 are proxies, so the first two milestones
+**Cost.** We implement media serving ourselves. Mitigation: Modes 1вЂ“2 are proxies, so the first two milestones
 need no encoder at all.
 
 ---
 
-## ADR-002 — One server-authoritative timeline, not peer authority
+## ADR-002 вЂ” One server-authoritative timeline, not peer authority
 
 **Decision.** The server owns `{playing, position, updatedAt, revision}`. Clients derive, never dictate.
 
@@ -36,7 +36,7 @@ it doesn't), and last-writer-wins command fan-out.
 
 ---
 
-## ADR-003 — Store a position-and-timestamp, not "seek to X now"
+## ADR-003 вЂ” Store a position-and-timestamp, not "seek to X now"
 
 **Decision.** Mutations write `position` at `updatedAt`; clients compute `position + (now - updatedAt)`.
 
@@ -46,12 +46,12 @@ converge on.
 
 **Rejected.** Broadcasting imperative "seek to 41:12 now" commands and hoping everyone applies them simultaneously.
 
-**Cost.** Requires a decent clock-offset estimate (ADR-003 depends on §6.1 of the spec). Without it, the formula
+**Cost.** Requires a decent clock-offset estimate (ADR-003 depends on В§6.1 of the spec). Without it, the formula
 is confidently wrong.
 
 ---
 
-## ADR-004 — One rendition; the weakest link sets the room's quality
+## ADR-004 вЂ” One rendition; the weakest link sets the room's quality
 
 > **Amended 2026-11-16 (ADR-027):** this rule now governs file mode only, and file mode is a test rig. In website
 > mode the site picks the quality per viewer and we get no say, so there is no ladder, no capacity probe and no
@@ -64,13 +64,13 @@ No adaptive ladder in v1.
 streaming exists to serve heterogeneous clients; a movie night with five friends does not need it.
 
 **Rejected.** Per-viewer ABR (complexity, CPU, and it undermines "same picture for everyone"), and streaming the
-original remux (a 25 Mbit/s file × 5 = 125 Mbit/s of upload).
+original remux (a 25 Mbit/s file Г— 5 = 125 Mbit/s of upload).
 
 **Cost.** One person on bad wifi drags the room to 480p. Acceptable; the UI shows why.
 
 ---
 
-## ADR-005 — Serverless extension: possible, but it saves less than it looks like
+## ADR-005 вЂ” Serverless extension: possible, but it saves less than it looks like
 
 > **Amended 2026-11-16 (ADR-024):** the "stretch milestone M6" is gone, and so is the WebRTC plan. The peer mesh is
 > plain WebSocket over an opened port (ADR-023), carrying chat and control only. **The analysis below still holds**
@@ -80,27 +80,27 @@ original remux (a 25 Mbit/s file × 5 = 125 Mbit/s of upload).
 **Decision.** Define the protocol transport-agnostically now; ship the WebSocket relay first; add a WebRTC
 data-channel transport as a stretch milestone (M6) with a designated peer as authority.
 
-**The user question.** Can the extension work with no host at all — just people with it installed, sharing a code?
+**The user question.** Can the extension work with no host at all вЂ” just people with it installed, sharing a code?
 
 **Answer, precisely.**
 
 1. **No host for the *video* is already true.** In the extension path each browser pulls from the site itself.
-   The server carries only sync frames (~1 KB/s total). So "serverless" does not save bandwidth — it saves you
+   The server carries only sync frames (~1 KB/s total). So "serverless" does not save bandwidth вЂ” it saves you
    *running a box*.
 2. **No host *at all* is not free.** WebRTC requires a rendezvous: "a form of discovery and media format
-   negotiation must take place… called signaling" (MDN). WebRTC does not specify it; you supply it. Three shapes:
+   negotiation must take placeвЂ¦ called signaling" (MDN). WebRTC does not specify it; you supply it. Three shapes:
    - **Public rendezvous, your code names the topic.** A public relay (Nostr relay, an MQTT-over-WebSocket
      broker, a free hosted WebSocket) carries the offer/answer and later the tiny sync frames. Users type a code;
      the code is hashed into a topic. Nobody runs a server, but *someone else's* server is still in the path.
    - **Manual signaling.** Copy/paste an offer blob, get an answer blob back. Genuinely serverless, genuinely
-     unusable as "just share a code" — it is a handshake, done once per pair.
+     unusable as "just share a code" вЂ” it is a handshake, done once per pair.
    - **A peer as relay.** Impossible from an extension: content scripts cannot listen on ports, and MV3 workers
      are killed when idle.
 3. **NAT traversal needs help regardless.** WebRTC uses STUN for address discovery and TURN when a direct path
    fails (MDN). Without TURN, a meaningful minority of network pairs simply cannot connect. **Unverified** how big
-   that minority is for our specific group — it is the first experiment in `open-questions.md`.
+   that minority is for our specific group вЂ” it is the first experiment in `open-questions.md`.
 4. **Authority returns as a problem.** With no server, who decides the true position? You need one peer as clock
-   authority plus an election when they leave — the same shape KoalaSync implements with `hostPeerId`, and the
+   authority plus an election when they leave вЂ” the same shape KoalaSync implements with `hostPeerId`, and the
    same class of bug it documents as accepted (`NOFIX-1`).
 5. **MV3 lifetime.** The background worker dies after ~30 s without events, so a long-lived socket is not
    guaranteed; the transport must tolerate being torn down and rebuilt.
@@ -112,17 +112,17 @@ rate limits, worker lifetime). For five friends the operational cost is one cont
 engine free of transport assumptions, and do not let server-only fields leak into client math. That is what makes
 M6 additive rather than a rewrite.
 
-**Rejected.** (a) Extension that only works peer-to-peer with public relays from day one — highest bug surface,
-worst debuggability. (b) Bundling a local helper binary ("just run this exe") — that is a server with extra steps
+**Rejected.** (a) Extension that only works peer-to-peer with public relays from day one вЂ” highest bug surface,
+worst debuggability. (b) Bundling a local helper binary ("just run this exe") вЂ” that is a server with extra steps
 and worse security.
 
 **Cost.** If the host's box is off, no rooms. That is the trade for reliability.
 
 ---
 
-## ADR-006 — Never sync inside a third-party iframe
+## ADR-006 вЂ” Never sync inside a third-party iframe
 
-**Decision.** No `myapp.com/watch?url=…` embedding. Third-party pages are synced by the extension, or not at all.
+**Decision.** No `myapp.com/watch?url=вЂ¦` embedding. Third-party pages are synced by the extension, or not at all.
 
 **Why.** A page cannot script a cross-origin iframe (same-origin policy). Proxying the HTML to inject a script
 breaks on CSP, signed assets, referrer checks, and turns the box into a re-hoster.
@@ -139,7 +139,7 @@ breaks on CSP, signed assets, referrer checks, and turns the box into a re-hoste
 
 ---
 
-## ADR-007 — No built-in site resolver or downloader in v1
+## ADR-007 вЂ” No built-in site resolver or downloader in v1
 
 **Decision.** The app plays files it is given and URLs a user pastes. It does not ship `yt-dlp` integration or a
 site scraper.
@@ -154,7 +154,7 @@ user supplies.
 
 ---
 
-## ADR-008 — Sidecar WebVTT for subtitles; JASSUB later if ASS matters
+## ADR-008 вЂ” Sidecar WebVTT for subtitles; JASSUB later if ASS matters
 
 **Decision.** Convert text subtitle tracks to `.vtt` at import, serve as files, render as `<track>`s per viewer.
 
@@ -168,21 +168,21 @@ option later via JASSUB).
 
 ---
 
-## ADR-009 — Multiple audio languages are a separate, later milestone
+## ADR-009 вЂ” Multiple audio languages are a separate, later milestone
 
 **Decision.** v1 is single-audio. Multi-language uses HLS alternate audio renditions (`EXT-X-MEDIA`), one video
 plus N audio streams.
 
-**Why.** The obvious API, `HTMLMediaElement.audioTracks`, is not Baseline — it does not work in some major
+**Why.** The obvious API, `HTMLMediaElement.audioTracks`, is not Baseline вЂ” it does not work in some major
 browsers. Doing it properly forces HLS, which forces keyframe and segment discipline.
 
-**Rejected.** Separate complete file per language (2–3× storage, and switching means a reload plus resync).
+**Rejected.** Separate complete file per language (2вЂ“3Г— storage, and switching means a reload plus resync).
 
 **Cost.** v1 is single-language. Fine for most films; a real limitation for anime.
 
 ---
 
-## ADR-010 — Rooms live in memory
+## ADR-010 вЂ” Rooms live in memory
 
 > **Amended 2026-11-16 (ADR-024):** still no database, and now not even a TTL. A room exists only while at least one
 > app is in it; there is no machine left running to hold one, so R16 is dropped rather than deferred.
@@ -198,7 +198,7 @@ browsers. Doing it properly forces HLS, which forces keyframe and segment discip
 
 ---
 
-## ADR-011 — Name-only identity; anyone can control by default
+## ADR-011 вЂ” Name-only identity; anyone can control by default
 
 > **Amended 2026-11-16 (ADR-025):** the `host` control mode is **removed**, not defaulted. Everyone controls
 > everything. "Host" now means only "the app currently holding authority", and a name may be set after joining
@@ -216,10 +216,10 @@ invited room of five friends is a social problem; the fix is kick, not auth.
 
 ---
 
-## ADR-012 — Node + TypeScript, `ws`, Vite + Svelte
+## ADR-012 вЂ” Node + TypeScript, `ws`, Vite + Svelte
 
 > **Amended 2026-11-16 (ADR-022):** same languages, different shell. The client is a desktop app embedding WebView2,
-> not an SPA served by a browser-facing server. `ws` survives — now as the direct connection between apps rather than
+> not an SPA served by a browser-facing server. `ws` survives вЂ” now as the direct connection between apps rather than
 > a socket into a shared server.
 >
 > **Amended 2026-11-20 (ADR-034):** same languages, and now a named process: TypeScript runs in a sidecar spawned by a
@@ -238,7 +238,7 @@ and server speak different languages), Socket.IO (transport fallbacks we don't n
 
 ---
 
-## ADR-013 — hls.js for HLS, not shaka-player
+## ADR-013 вЂ” hls.js for HLS, not shaka-player
 
 > **Amended 2026-11-16 (ADR-027):** HLS is v2. Nothing loads hls.js in v1, because the only HLS sources would be
 > relayed ones and the relay is not built. The comparison stands for when it returns.
@@ -254,22 +254,22 @@ and it is the library every reference project uses.
 
 ---
 
-## ADR-014 — No Electron, no peer-to-peer video, no queue
+## ADR-014 вЂ” No Electron, no peer-to-peer video, no queue
 
 > **Amended 2026-11-16 (ADR-022):** we do now ship a desktop program, but still not a browser: it borrows the engine
-> Windows already has. Peer-to-peer **video** remains out, forever — the mesh carries chat and control only. The queue
+> Windows already has. Peer-to-peer **video** remains out, forever вЂ” the mesh carries chat and control only. The queue
 > is still out.
 
 **Decision.** Browser only, server-relayed control, one media at a time.
 
-**Why.** These are the three scope items that most plausibly explain Metastream's bug load (see research §16):
+**Why.** These are the three scope items that most plausibly explain Metastream's bug load (see research В§16):
 shipping a browser, making correctness depend on five NATs, and building a queue nobody asked for.
 
 **Cost.** No desktop app, no "watch my local file without uploading" between friends. Deliberate.
 
 ---
 
-## ADR-015 — One codebase, two manifests (Chrome + Firefox)
+## ADR-015 вЂ” One codebase, two manifests (Chrome + Firefox)
 
 > **Amended 2026-11-16 (ADR-022):** this is now the *fallback* client's rule, and its scope is website mode only. It
 > is built after the app (M5), not first. Everything below about manifests, lifetimes and store distribution still
@@ -286,14 +286,14 @@ so `<all_urls>` needs a plain-English explanation in the listing.
 
 **Rejected.** Chrome-only (the user needs Firefox); a build-time framework that hides the difference (more
 dependency than the difference is worth); per-site permission requests in v1 (better trust story, but three extra
-UI flows — revisit if the store prompt scares people).
+UI flows вЂ” revisit if the store prompt scares people).
 
 **Cost.** Two build artefacts, two store accounts, and a test matrix that doubles. Mitigation: the diff is
 manifest plus a handful of API shims; the sync engine is transport- and browser-agnostic.
 
 ---
 
-## ADR-016 — Host failover with epochs; the old host never reclaims
+## ADR-016 вЂ” Host failover with epochs; the old host never reclaims
 
 > **Amended 2026-11-16 (ADR-024, ADR-025):** the mechanism survives almost verbatim; the words and one rule change.
 > Authority transfers to the earliest-joined online member with an epoch bump, and a returning member never
@@ -309,8 +309,8 @@ breaking. Two of those are easy; the third only works with a version number on t
 was merely paused in a lift can resume and fight the new one. "Never auto-reclaim" is what prevents the
 `peerId`-impersonation class of bug KoalaSync documents as accepted.
 
-**Rejected.** (a) No failover — a dead host freezes the room's controls. (b) First-to-reconnect reclaims — two
-hosts, silently. (c) Electing by "who has the best connection" — non-deterministic, and every client must agree.
+**Rejected.** (a) No failover вЂ” a dead host freezes the room's controls. (b) First-to-reconnect reclaims вЂ” two
+hosts, silently. (c) Electing by "who has the best connection" вЂ” non-deterministic, and every client must agree.
 
 **Honest limitation.** A disconnected host *cannot* be told at the moment it happens. What we guarantee is local
 detection in ~10 s, a clear banner, and an explicit "you were replaced by X" on return. Anything else would be
@@ -321,22 +321,22 @@ including the edge cases (host is the only member; host has no player but a live
 
 ---
 
-## ADR-017 — Per-viewer timeline offset; room-level audio language when we own the file
+## ADR-017 вЂ” Per-viewer timeline offset; room-level audio language when we own the file
 
 **Decision.** Two mechanisms for "we're not watching the same cut":
 
 1. **When we serve the file:** the room has one video timeline and N audio renditions. Sub/dub differences
-   *cannot happen* — only the audio stream changes.
+   *cannot happen* вЂ” only the audio stream changes.
 2. **When the extension drives a site:** each member carries `timelineOffset` seconds, applied symmetrically
-   (`target + offset`, `report − offset`), exactly as Syncplay's `_userOffset` does.
+   (`target + offset`, `report в€’ offset`), exactly as Syncplay's `_userOffset` does.
 
 **Why.** Different mirrors and different dubs are a real, observed problem. A single number per member, settable
 with one "Align here" click while paused, fixes every *constant* difference with no protocol change and no
 server-side mapping table. Syncplay has shipped this for years, which is the strongest available evidence that
 it is the right level of complexity.
 
-**Rejected.** (a) Forcing everyone onto the same mirror — fights the user, and some mirrors are blocked per ISP.
-(b) Auto-detecting offsets by audio fingerprinting — a research project. (c) Anchor-point mapping in v1 — real but
+**Rejected.** (a) Forcing everyone onto the same mirror вЂ” fights the user, and some mirrors are blocked per ISP.
+(b) Auto-detecting offsets by audio fingerprinting вЂ” a research project. (c) Anchor-point mapping in v1 вЂ” real but
 rare, and it belongs after the simple case works.
 
 **Cost / limits.** A genuinely different edit drifts progressively and no constant fixes it. That is why the spec
@@ -345,7 +345,7 @@ a duration mismatch beyond 2.5 s downgrades a member's sync to advisory rather t
 
 ---
 
-## ADR-018 — The media library is a folder scan, not a media server
+## ADR-018 вЂ” The media library is a folder scan, not a media server
 
 > **Amended 2026-11-16 (ADR-027):** the library is v2. File mode is "pick one file" and nothing scans a folder in
 > v1. The design below is kept for when that changes; it is not a commitment.
@@ -365,10 +365,10 @@ come later.
 
 ---
 
-## ADR-019 — One-click rooms; invites ride in the URL fragment
+## ADR-019 вЂ” One-click rooms; invites ride in the URL fragment
 
 > **Amended 2026-11-16 (ADR-023):** the invite is ours now. It is a `watchparty://` link carrying the owner's address
-> and the room code, and it no longer lands on a third-party page — so the fragment trick has nothing to hide from and
+> and the room code, and it no longer lands on a third-party page вЂ” so the fragment trick has nothing to hide from and
 > is gone. "One click, one link, nothing typed" survives unchanged.
 
 **Decision.** Extension: "Start room here" creates the room and copies the invite. Invite with a source page is
@@ -376,7 +376,7 @@ come later.
 
 **Why.** The two friction points are "host has to set something up" and "guest has to be told something". A
 toolbar button plus a link they already know how to click removes both. The fragment is the only part of a URL
-that browsers never send to the server, so the invite leaks nothing to the third-party site — and it works on any
+that browsers never send to the server, so the invite leaks nothing to the third-party site вЂ” and it works on any
 domain without our page being involved.
 
 **Rejected.** A separate landing page for every invite (extra hop, extra click, and the guest loses the page
@@ -387,7 +387,7 @@ path (kept as the fallback for web-only guests).
 
 ---
 
-## ADR-020 — Chat is server-owned and rendered by two front doors
+## ADR-020 вЂ” Chat is server-owned and rendered by two front doors
 
 **Decision.** One chat per room, held on the server as a 100-message ring buffer, rendered by the web room **and**
 by a shadow-DOM overlay injected by the extension. Same message list, same send path, same system messages.
@@ -396,21 +396,21 @@ by a shadow-DOM overlay injected by the extension. Same message list, same send 
 overlay has to just work, including for someone who joins late. Keeping history on the server makes that true for
 free; keeping it in either client makes it a sync problem on top of a sync problem.
 
-**Rejected.** (a) An overlay that renders only messages sent after it opened — halves the feature for a tenth of
-the work. (b) Embedding a third-party chat (Discord widget) — external dependency, worse fit, and it breaks the
-"same room" idea. (c) A separate always-on-top chat window as the *primary* UI — actually less fragile, but it
+**Rejected.** (a) An overlay that renders only messages sent after it opened вЂ” halves the feature for a tenth of
+the work. (b) Embedding a third-party chat (Discord widget) вЂ” external dependency, worse fit, and it breaks the
+"same room" idea. (c) A separate always-on-top chat window as the *primary* UI вЂ” actually less fragile, but it
 loses the in-page context, so it is the fallback rather than the design.
 
-**Cost.** The overlay needs the four survival tricks in spec §10.6 (shadow DOM, constructed stylesheet,
+**Cost.** The overlay needs the four survival tricks in spec В§10.6 (shadow DOM, constructed stylesheet,
 fullscreen re-parenting, keyboard/click isolation). That is a day of work and the main source of "it looks broken
 on site X" reports.
 
 ---
 
-## ADR-021 — Offsets are suggested from stable observation, never from duration
+## ADR-021 вЂ” Offsets are suggested from stable observation, never from duration
 
 **Decision.** A member's `timelineOffset` is set by one click (align / nudge), and *suggested* when their
-`myPosition − expected` has been stable to ±0.5 s for 10 s with the correction ladder idle. Suggestions are stored
+`myPosition в€’ expected` has been stable to В±0.5 s for 10 s with the correction ladder idle. Suggestions are stored
 per source key (origin + rounded duration), not per room.
 
 **Why.** The observed case is concrete: a dub with a 5 s logo the sub lacks. Duration delta (5 s) tells you *that*
@@ -418,40 +418,40 @@ the copies differ, but not whether the extra time is at the front (needs +5) or 
 observation tells you which. And requiring an idle ladder is what prevents a bad connection being mistaken for
 content and permanently baked in as an offset.
 
-**Rejected.** (a) Auto-applying without asking — a single mis-detection is then sticky and mysterious. (b) Using
-duration delta as the offset — wrong for tail differences. (c) Nothing at all — the 5 s logo then shows up as a
+**Rejected.** (a) Auto-applying without asking вЂ” a single mis-detection is then sticky and mysterious. (b) Using
+duration delta as the offset вЂ” wrong for tail differences. (c) Nothing at all вЂ” the 5 s logo then shows up as a
 permanent, uncorrectable argument between two viewers.
 
-**Cost.** One extra server-side check per report and a bit of UI. The subtle failure — a member with a genuinely
-drifting network looks "stable" during a long buffering lull — is handled by the ladder-idle requirement and by
+**Cost.** One extra server-side check per report and a bit of UI. The subtle failure вЂ” a member with a genuinely
+drifting network looks "stable" during a long buffering lull вЂ” is handled by the ladder-idle requirement and by
 never auto-applying.
 
 ---
 
-# Part 2 — ADR-022 to ADR-027 (2026-11-16)
+# Part 2 вЂ” ADR-022 to ADR-027 (2026-11-16)
 
 The user restated the product: **the group watches streaming sites, not downloaded files; the app must be free
 forever, account-free, and need no server anybody has to run or rent; the host starts a program for the evening,
 shares one link, and closes it afterwards.** ADR-022 to ADR-027 record what that changes. Where they contradict an
 earlier ADR, the earlier ADR is amended in place and says so.
 
-## ADR-022 — The desktop app is the front door; the add-on is a website-only fallback
+## ADR-022 вЂ” The desktop app is the front door; the add-on is a website-only fallback
 
 **Decision.** The primary client is a Windows desktop app. It carries a browser window built on the engine Windows
-already ships (WebView2 — the same engine as Edge, present on effectively every Windows 10/11 machine) and blocks
-ad and tracker requests at the network level. The browser add-on is a later, *narrower* client: website mode only —
+already ships (WebView2 вЂ” the same engine as Edge, present on effectively every Windows 10/11 machine) and blocks
+ad and tracker requests at the network level. The browser add-on is a later, *narrower* client: website mode only вЂ”
 navigate the tab to the room's page, sync it, carry chat.
 
 **Why.** Four of the riskiest problems in the add-on plan disappear entirely, because we own the browser instead of
-negotiating with someone else's page: the chat panel that gets lost when a site goes fullscreen (spec §10.6), the
+negotiating with someone else's page: the chat panel that gets lost when a site goes fullscreen (spec В§10.6), the
 site's keyboard shortcuts stealing the chat input, strict page policies blocking our styling, and the background
 worker being killed mid-film. Ad filtering is a product requirement on these sites, and an app is where that
-belongs — an add-on cannot block ads for someone who does not already run an adblocker. It also avoids asking five
+belongs вЂ” an add-on cannot block ads for someone who does not already run an adblocker. It also avoids asking five
 people to install a browser extension, which two of the major browsers make awkward.
 
-**Rejected.** (a) Add-on first (ADR-015's original plan) — keeps all four problems and does nothing for ads.
-(b) Electron — ships a whole browser per friend, ~10× the download, and is the shape ADR-014 rejected. (c) A web
-page alone — cannot touch another site's player (ADR-006).
+**Rejected.** (a) Add-on first (ADR-015's original plan) вЂ” keeps all four problems and does nothing for ads.
+(b) Electron вЂ” ships a whole browser per friend, ~10Г— the download, and is the shape ADR-014 rejected. (c) A web
+page alone вЂ” cannot touch another site's player (ADR-006).
 
 **Cost.** Windows first; Linux and Android are later ports, and there is no phone path for the add-on. Shipping an
 unsigned Windows program has its own friction (SmartScreen warnings), and there are now two clients to keep in
@@ -469,7 +469,7 @@ installed. ADR-015 (one codebase, two manifests) survives as the *fallback* clie
 
 ---
 
-## ADR-023 — Free and accountless: direct connections with automatic router opening
+## ADR-023 вЂ” Free and accountless: direct connections with automatic router opening
 
 **Decision.** Every running app asks its router to open one high-numbered port (UPnP/NAT-PMP), learns its own
 public address, and puts that address in the invite link. Members connect **directly to each other** over plain
@@ -477,12 +477,12 @@ WebSocket on those ports. No paid tunnel, no rented server, no third-party meeti
 WebRTC/STUN/TURN.
 
 **Why.** It is the user's stated requirement, and it is sufficient because of what travels: only chat and
-play/pause/seek — kilobytes per second — never video, because in website mode every app streams from the site
-itself. The earlier blocker (see the tunnel research in `research.md` §27) was bandwidth, and bandwidth is not on
+play/pause/seek вЂ” kilobytes per second вЂ” never video, because in website mode every app streams from the site
+itself. The earlier blocker (see the tunnel research in `research.md` В§27) was bandwidth, and bandwidth is not on
 this path. Dropping WebRTC also drops NAT traversal *as a negotiation problem*: one side has an open door, the
 other dials out, which is what NAT is built to allow.
 
-**Rejected.** Tailscale (an install per friend), Cloudflare Tunnel (its terms forbid unpaid video serving — moot
+**Rejected.** Tailscale (an install per friend), Cloudflare Tunnel (its terms forbid unpaid video serving вЂ” moot
 here, but it also needs an account and a domain), ngrok/zrok free tiers (volume-capped), a public rendezvous
 service (someone else's uptime, explicitly rejected by the user), and paste-it-back handshakes (three clicks per
 person per evening).
@@ -497,25 +497,25 @@ before anything is built on it.**
 > connection proved it: the router opened a port on request, but the provider NATs the whole line, so there is no
 > public address for anyone to reach. That connection cannot host, full stop. The decision below therefore holds
 > only for members whose provider gives them a real address; the host role has to fall to one of those, and the app
-> must test its own reachability at start and say so plainly. If no member qualifies, this ADR is reopened — the
+> must test its own reachability at start and say so plainly. If no member qualifies, this ADR is reopened вЂ” the
 > candidate being a funnel for the control channel only, which is cheap because no video travels on it.
 
 ---
 
-## ADR-024 — Website mode is peer-to-peer, and the room outlives its owner
+## ADR-024 вЂ” Website mode is peer-to-peer, and the room outlives its owner
 
 **Decision.** In website mode every app holds a direct connection to every other app. Room state is replicated;
 exactly one app holds **authority** at a time (ADR-002 survives intact), and authority passes to another connected
 app when the owner leaves or goes silent. Local-file mode is the deliberate exception: that room dies with the
 owner's app, because the owner holds the only copy of the bytes.
 
-**Why.** In website mode the film has nothing to do with the room — each app is streaming from the site — so
+**Why.** In website mode the film has nothing to do with the room вЂ” each app is streaming from the site вЂ” so
 losing the app that holds authority changes nothing on screen. That is what makes "no interruption" true rather
 than aspirational, and it is why the user's answer is implementable here and not in file mode. Replicating the
 room also means a late joiner can be told the room's state and chat tail by any member, not just by one.
 
-**Rejected.** (a) A central relay — needs an account or a server to run, and reintroduces exactly the single point
-of failure the user wants gone. (b) Room dies with the owner in website mode — the thing being corrected.
+**Rejected.** (a) A central relay вЂ” needs an account or a server to run, and reintroduces exactly the single point
+of failure the user wants gone. (b) Room dies with the owner in website mode вЂ” the thing being corrected.
 
 **Cost.** Authority transfer, mesh upkeep and admitting new members are real distributed-systems work; a few
 hundred milliseconds pass while authority moves, invisible only because no video depends on it. This is the single
@@ -523,12 +523,12 @@ largest piece of engineering in the project and it is deliberately sequenced aft
 version (ADR-027).
 
 **Amends.** ADR-002 (one server-authoritative timeline) becomes "one *app*-authoritative timeline": the authority
-is a role, not a machine. ADR-005's WebRTC transport is dropped — the mesh runs on plain WebSocket. ADR-016's
+is a role, not a machine. ADR-005's WebRTC transport is dropped вЂ” the mesh runs on plain WebSocket. ADR-016's
 promotion rule becomes authority transfer with no vote.
 
 ---
 
-## ADR-025 — Everyone controls; "owner" and "host" are different words
+## ADR-025 вЂ” Everyone controls; "owner" and "host" are different words
 
 > **Amended 2026-11-20 (ADR-030):** the shared-control rule is **reversed**. Control is host-only by default and
 > delegable, and personal preferences (mirror, sub/dub, audio, subtitles, volume) are never broadcast. The
@@ -537,15 +537,15 @@ promotion rule becomes authority transfer with no vote.
 **Decision.** Any member may change the page, the film, play, pause, seek, and pick their own subtitles. Two words
 do different jobs:
 
-- **Owner** — the member whose app is serving local file bytes. Cannot be handed over. If they leave, that room
+- **Owner** вЂ” the member whose app is serving local file bytes. Cannot be handed over. If they leave, that room
   ends.
-- **Host** — whoever currently holds room authority. Moves automatically, by rule, with a notice; nobody votes.
+- **Host** вЂ” whoever currently holds room authority. Moves automatically, by rule, with a notice; nobody votes.
 
 **Why.** The user's requirement is shared control, so the old `controlMode: 'host' | 'everyone'` switch (ADR-011)
 is removed rather than defaulted. Splitting the words is what lets "closing the program ends the room" and "the
 room survives the host leaving" both be true without contradiction.
 
-**Rejected.** (a) Keeping a host-only control mode — the user does not want one. (b) One word for both roles —
+**Rejected.** (a) Keeping a host-only control mode вЂ” the user does not want one. (b) One word for both roles вЂ”
 the source of the contradiction this ADR removes.
 
 **Cost.** Two words to learn, and the roster must show both (who owns the media, who holds authority) or people
@@ -556,53 +556,53 @@ replaced by ordinary authority transfer (a returning member is a normal member, 
 
 ---
 
-## ADR-026 — Rescue relay: one stranded viewer, fed the stream the page already plays
+## ADR-026 вЂ” Rescue relay: one stranded viewer, fed the stream the page already plays
 
 **Decision.** A member who cannot load the site (geo-block, broken player, a dead mirror) can request a **rescue**.
 The owner approves with one click. The owner's app then relays that *one* viewer's picture, using the stream the
-owner's own app is already playing — read from the page it is running, not scraped from scratch. Everyone else
+owner's own app is already playing вЂ” read from the page it is running, not scraped from scratch. Everyone else
 keeps watching from the site.
 
 **Why.** This is the one failure the peer-to-peer model cannot fix by itself, and the user identified it as the
 difference between a tool that works for four of five people and one that works for five. It costs one viewer's
-worth of the owner's upload, adds no link-hunting (ADR-007 stays intact — we reuse a stream the owner's browser
+worth of the owner's upload, adds no link-hunting (ADR-007 stays intact вЂ” we reuse a stream the owner's browser
 legitimately has), and needs no new protocol beyond a request and an approval.
 
-**Rejected.** (a) Relaying for the whole room — spends the owner's upload for everybody and puts them squarely in
-the distributing position research §9 and §15 warn about. (b) A built-in link extractor — ADR-007. (c) Telling the
-stranded person to sort out their connection — the honest but useless answer.
+**Rejected.** (a) Relaying for the whole room вЂ” spends the owner's upload for everybody and puts them squarely in
+the distributing position research В§9 and В§15 warn about. (b) A built-in link extractor вЂ” ADR-007. (c) Telling the
+stranded person to sort out their connection вЂ” the honest but useless answer.
 
 **Cost.** Only works where the page's stream is fetchable from the owner's machine outside the browser, which many
 sites make hard by tying URLs to the browser session: that is **E6**, and it may fail on some sites. The owner's
 upload carries that viewer for the whole film. And this is the single feature that makes the owner a distributor
-of someone else's stream, which is the risk research §15 named — accepted by the user, recorded here.
+of someone else's stream, which is the risk research В§15 named вЂ” accepted by the user, recorded here.
 
 ---
 
-## ADR-027 — Scope order: website mode first, files second
+## ADR-027 вЂ” Scope order: website mode first, files second
 
-**Decision.** Build order: app shell with the browser window and ad filtering → website mode (page navigation,
-sync, chat) → peer mesh and authority transfer → add-on fallback → local file mode (deliberately small) → rescue
-relay → Linux.
+**Decision.** Build order: app shell with the browser window and ad filtering в†’ website mode (page navigation,
+sync, chat) в†’ peer mesh and authority transfer в†’ add-on fallback в†’ local file mode (deliberately small) в†’ rescue
+relay в†’ Linux.
 
 **Why.** The user's watching is 80% streaming sites, so the file path is a *test rig*: it is the only way to prove
-the sync engine without depending on someone else's website behaving. Everything that only serves files — the
-folder library, transcoding, the HLS relay, audio languages — falls behind the website path.
+the sync engine without depending on someone else's website behaving. Everything that only serves files вЂ” the
+folder library, transcoding, the HLS relay, audio languages вЂ” falls behind the website path.
 
-**Rejected.** Library-first (the original M1/M2 order) — it would build the side dish before the meal.
+**Rejected.** Library-first (the original M1/M2 order) вЂ” it would build the side dish before the meal.
 
-**Cost.** The media library, Modes 1–4, subtitles-per-file and multiple audio languages are all now v2 or later,
+**Cost.** The media library, Modes 1вЂ“4, subtitles-per-file and multiple audio languages are all now v2 or later,
 and `open-questions.md` records that honestly rather than keeping them in a milestone table pretending otherwise.
 
 ---
 
-## Research note — tunnels and public links (2026-11-16)
+## Research note вЂ” tunnels and public links (2026-11-16)
 
 Recorded because it was checked and the answer is what makes ADR-023 viable on a zero budget. Sources and dates in
-`research.md` §27.
+`research.md` В§27.
 
 - **Tailscale Funnel** gives a public `https://machine.tailnet.ts.net` URL that outsiders can open with no client,
-  but the bandwidth limit is **unpublished and non-configurable** (a third party measured ~7 Mbit/s — right at a
+  but the bandwidth limit is **unpublished and non-configurable** (a third party measured ~7 Mbit/s вЂ” right at a
   five-viewer budget, with no headroom) and it is still beta.
 - **Cloudflare Tunnel** works and is free, but its Service-Specific Terms reserve the right to cut off unpaid
   accounts serving "video and other large files", and whether a Tunnel hostname counts as "the CDN" is not stated.
@@ -612,7 +612,7 @@ Recorded because it was checked and the answer is what makes ADR-023 viable on a
 
 ---
 
-# Part 3 — ADR-028 to ADR-030 (2026-11-20)
+# Part 3 вЂ” ADR-028 to ADR-030 (2026-11-20)
 
 From eleven sites tested against the E2 spike. Nine of the eleven findings were UI failures rather than playback
 failures, which is what makes them cheap to fix.
@@ -634,9 +634,9 @@ does can hide our UI.
 That inconsistency alone kills cinema mode (R28) and hides the chat, the roster and the "you are 4 s behind" warning
 exactly when the film starts. Fullscreen is a layout decision, and only one party can own it.
 
-**Rejected.** (a) Let the page decide (today's behaviour) — inconsistent, and the overlay is impossible.
-(b) Chat in a separate always-on-top window — loses the in-page feel and fights Windows window focus.
-(c) Hide our UI during real fullscreen and rely on keyboard shortcuts — unusable for chat.
+**Rejected.** (a) Let the page decide (today's behaviour) вЂ” inconsistent, and the overlay is impossible.
+(b) Chat in a separate always-on-top window вЂ” loses the in-page feel and fights Windows window focus.
+(c) Hide our UI during real fullscreen and rely on keyboard shortcuts вЂ” unusable for chat.
 
 **Cost.** A player that "looks wrong" when fullscreen is denied (rare; the picture simply stays in the window), and
 one browser-specific hook each for Electron (`enter-html-full-screen`) and WebView2
@@ -644,13 +644,13 @@ one browser-specific hook each for Electron (`enter-html-full-screen`) and WebVi
 
 ---
 
-## ADR-029 — Player-originated changes are room commands, but only from the controller; and a player is always a
+## ADR-029 вЂ” Player-originated changes are room commands, but only from the controller; and a player is always a
 follower on load
 
 **Decision.** Two rules that together make anime players livable:
 
-1. **A player is always a follower.** Whenever a player element appears or reappears — page load, mirror switch,
-   episode change, a site rebuilding its own player — the client never adopts the player's position. It commands the
+1. **A player is always a follower.** Whenever a player element appears or reappears вЂ” page load, mirror switch,
+   episode change, a site rebuilding its own player вЂ” the client never adopts the player's position. It commands the
    player to the room's expected position.
 2. **What a controller's player does on its own is a room event.** Skip-intro is a seek; auto-next and clicking an
    episode in the site's list are page changes. A non-controller's player doing the same is accepted *locally*, not
@@ -658,12 +658,12 @@ follower on load
 
 **Why.** These sites are full of scripts that move the playhead: skip intro, skip outro, auto-next, quality reloads,
 mirror fallback. Either you fight them forever, or you make them room events. Making them room events is one rule
-instead of per-site code, and rule 1 is what makes a mirror switch keep the time rather than restarting at zero —
+instead of per-site code, and rule 1 is what makes a mirror switch keep the time rather than restarting at zero вЂ”
 including for whoever pressed the button.
 
-**Rejected.** (a) Suppress all player-originated movement — the ladder then fights the page in a loop, and the
+**Rejected.** (a) Suppress all player-originated movement вЂ” the ladder then fights the page in a loop, and the
 "skip intro" that everyone has enabled becomes unusable. (b) Broadcast every player movement including
-non-controllers' — five people's mirrors produce five different skips and a seek storm.
+non-controllers' вЂ” five people's mirrors produce five different skips and a seek storm.
 
 **Cost.** A non-controller whose mirror skips at a different point drifts by that amount, permanently. That is a
 *content* difference, so the honest fix is the offset (ADR-021) and its suggestion; the badge already catches the
@@ -671,7 +671,7 @@ case where it is unexplained.
 
 ---
 
-## ADR-030 — Control is a role again; personal preferences never leave the window
+## ADR-030 вЂ” Control is a role again; personal preferences never leave the window
 
 > **Amended 2026-11-20:** room actions are now **staged** for five seconds before they take effect (ADR-032 as amended 2026-11-24: two seconds until then), so a
 > misclick costs nothing; and control survives a reconnect and follows the host role (ADR-033). Everything below
@@ -679,10 +679,10 @@ case where it is unexplained.
 
 **Decision.** Split every action into two kinds:
 
-- **Room actions** — play, pause, seek, choose the page, choose the film, choose the episode, and whether a
+- **Room actions** вЂ” play, pause, seek, choose the page, choose the film, choose the episode, and whether a
   skip is followed. These require **control**. The owner has it always; anyone may be granted it for the session,
   and the roster shows who has it. Room actions are staged for five seconds before they reach anyone (ADR-032 as amended 2026-11-24).
-- **Personal choices** — which mirror or server, sub or dub, audio track, subtitles, volume, quality, sidebar or
+- **Personal choices** вЂ” which mirror or server, sub or dub, audio track, subtitles, volume, quality, sidebar or
   cinema. These are never broadcast and never touch room state.
 
 **Why.** Two separate problems, one rule. A stray click on episode 7 dragging five people is a real annoyance; and
@@ -690,9 +690,9 @@ sub-versus-dub is a *preference*, so making it a room event would force one pers
 without special handling because each app has its own browser: switching to dub changes only that window, and the
 per-member offset absorbs the runtime difference.
 
-**Rejected.** (a) Everyone controls everything (ADR-025) — a misclick moves the room, and a personal sub/dub choice
-becomes a group decision. (b) Host-only with no delegation — the host becomes the remote and cannot relax for a
-minute. (c) Broadcasting source changes and letting each client ignore them — a broadcast nobody should act on is a
+**Rejected.** (a) Everyone controls everything (ADR-025) вЂ” a misclick moves the room, and a personal sub/dub choice
+becomes a group decision. (b) Host-only with no delegation вЂ” the host becomes the remote and cannot relax for a
+minute. (c) Broadcasting source changes and letting each client ignore them вЂ” a broadcast nobody should act on is a
 bug waiting to be mistaken for a feature.
 
 **Cost.** One more role in the protocol and the roster, and a member who wants to skip the intro in a host-only room
@@ -703,58 +703,58 @@ both survive; only the rule that everyone may act is reversed.
 
 ---
 
-## ADR-031 — Peer-to-peer plumbing is blocked by default
+## ADR-031 вЂ” Peer-to-peer plumbing is blocked by default
 
 **Decision.** The app disables `RTCPeerConnection` in every page before the page's own scripts run, and offers a
 per-site **Allow** switch. When a page tries to use it, one line appears: *"this site tried to connect directly to
-other computers — blocked"*, with the reason and the switch. Nothing else changes; if a player genuinely needs it,
+other computers вЂ” blocked"*, with the reason and the switch. Nothing else changes; if a player genuinely needs it,
 allowing takes one click and is remembered for that site.
 
 **Why.** The user's stated preference, and the asymmetry justifies it: a blocked feature costs a minute of
 confusion, while a page quietly uploading pieces of a film to strangers is the one pattern in this product that
-produces cease-and-desist letters in Germany — uploads are traceable and monitored, whereas downloading is the same
+produces cease-and-desist letters in Germany вЂ” uploads are traceable and monitored, whereas downloading is the same
 exposure as watching on any such site. We cannot tell which pages upload without looking, and looking per site is
 worse than blocking all of them and asking.
 
-**Rejected.** (a) Allow by default with a notice — the notice arrives after the connection is already open, which is
-too late for the thing being protected against. (b) Block silently — a player that breaks would look like our bug.
-(c) Block with no override — a site whose player depends on it would have no answer.
+**Rejected.** (a) Allow by default with a notice вЂ” the notice arrives after the connection is already open, which is
+too late for the thing being protected against. (b) Block silently вЂ” a player that breaks would look like our bug.
+(c) Block with no override вЂ” a site whose player depends on it would have no answer.
 
 **Cost.** A site whose *player* uses peer-to-peer delivery will not play until the member allows it, so the message
 has to make that obvious. Measured context: only 1 of the 11 sites tested triggered it, and on that one the video
-itself came over plain HTTPS — so what got blocked was something else on the page, which is exactly the case worth
+itself came over plain HTTPS вЂ” so what got blocked was something else on the page, which is exactly the case worth
 blocking.
 
 ---
 
-## ADR-032 — Room changes are staged for two seconds before they commit
+## ADR-032 вЂ” Room changes are staged for two seconds before they commit
 
-> **Amended 2026-11-21 (ADR-029, `spec.md` §5):** while a change is pending, the initiator's page is a **preview** —
+> **Amended 2026-11-21 (ADR-029, `spec.md` В§5):** while a change is pending, the initiator's page is a **preview** вЂ”
 > not a follower yet. No realignment runs against it, it sends no position reports, and no room command reaches it
 > until the window ends. On Cancel it navigates back and realigns to the committed room; on commit it becomes the
-> page, and the room's playback resets to position 0, paused (§5, `pageCommitted`).
+> page, and the room's playback resets to position 0, paused (В§5, `pageCommitted`).
 
-> **Amended 2026-11-24 (phase 6, R31):** the stage is **five seconds**, not two — the owner found two too short to
+> **Amended 2026-11-24 (phase 6, R31):** the stage is **five seconds**, not two вЂ” the owner found two too short to
 > catch a misclick. The countdown, the Cancel and the commit order are unchanged. The title and the "Why" paragraph
 > keep the original number because that is the argument they were written with.
 
 **Decision.** A room action from a controller (change page, episode, or film) does **not** reach anyone immediately.
 The authority holds it as pending for **5 s** (two seconds until 2026-11-24, phase 6: the owner found two too short to
 catch a misclick; the countdown and Cancel are unchanged), showing the initiator a countdown with **Cancel**. If they cancel
-inside the window, nothing happens and nobody else ever learns it did — not a flicker, not a toast. If they don't,
+inside the window, nothing happens and nobody else ever learns it did вЂ” not a flicker, not a toast. If they don't,
 the change commits and every app navigates as one.
 
 The initiator **does** see their own new page immediately, so they can tell whether they picked the right episode.
 Only the other members wait; their screens stay exactly where they were until the commit.
 
-**Why.** The user's reasoning, and it is the right way round: an undo-and-revert is visible even when it is undone —
+**Why.** The user's reasoning, and it is the right way round: an undo-and-revert is visible even when it is undone вЂ”
 five people watch a page load, a player appear, and then vanish. Staging means the mistake is invisible because it
 never happened outside one window. Two seconds is long enough to catch a misclick and short enough that nobody
 notices the delay when the click was intended.
 
-**Rejected.** (a) Apply immediately, then offer Undo — the revert is visible and the room's position for the aborted
-page is briefly nonsense. (b) Ask for confirmation before committing — a dialog on every episode click is
-unbearable when clicking through six episodes. (c) No protection at all — one stray click moves five people.
+**Rejected.** (a) Apply immediately, then offer Undo вЂ” the revert is visible and the room's position for the aborted
+page is briefly nonsense. (b) Ask for confirmation before committing вЂ” a dialog on every episode click is
+unbearable when clicking through six episodes. (c) No protection at all вЂ” one stray click moves five people.
 
 **Cost.** Two new protocol states (`setPage` carrying a staging delay, and `cancelPage`), a pending entry the
 authority must expire if the initiator disconnects mid-window, and a rule for what happens when two controllers
@@ -763,16 +763,16 @@ countdown is cancelled with a toast.
 
 ---
 
-## ADR-033 — Control survives a reconnect and follows the host role
+## ADR-033 вЂ” Control survives a reconnect and follows the host role
 
 **Decision.** Three rules, so nobody is ever locked out of their own room:
 
-1. **A grant persists.** Control is bound to a member's stable id, which the app stores, so reconnecting — including
-   after a crash, a lost connection or a browser restart — restores it. It is lost only if the member joins from a
+1. **A grant persists.** Control is bound to a member's stable id, which the app stores, so reconnecting вЂ” including
+   after a crash, a lost connection or a browser restart вЂ” restores it. It is lost only if the member joins from a
    fresh install or a different machine, in which case they are a new member and must be granted again.
 2. **Control moves with the host role.** When authority transfers (ADR-024), control transfers with it, so the room
    always has at least one person able to act.
-3. **Anyone can claim it when nobody has it.** If no online member holds control — everyone who had it left — the
+3. **Anyone can claim it when nobody has it.** If no online member holds control вЂ” everyone who had it left вЂ” the
    roster shows **Take control** to every member, and the first to press it gets it. The roster shows who has it, so
    this is never a silent grab.
 
@@ -780,9 +780,9 @@ countdown is cancelled with a toast.
 keeps playing and nobody can pause it. The user named the popup option explicitly, and making it visible-but-available
 is better than automatic promotion of a random member, who may be the person least able to pick the next episode.
 
-**Rejected.** (a) Automatic promotion of the earliest-joined member — deterministic, but it hands the remote to
-whoever joined first, which is not the same as whoever is willing. (b) Grants expire with the session — a Wi-Fi
-blip would silently demote someone mid-film. (c) Owner-only control with no escape hatch — one person's crash
+**Rejected.** (a) Automatic promotion of the earliest-joined member вЂ” deterministic, but it hands the remote to
+whoever joined first, which is not the same as whoever is willing. (b) Grants expire with the session вЂ” a Wi-Fi
+blip would silently demote someone mid-film. (c) Owner-only control with no escape hatch вЂ” one person's crash
 freezes the room.
 
 **Cost.** A stable member id per install, one more roster state, and an edge case: two people pressing **Take
@@ -791,18 +791,18 @@ notice.
 
 ---
 
-## Research note — filter lists (2026-11-20)
+## Research note вЂ” filter lists (2026-11-20)
 
 uBlock Origin's own filter lists are reusable, and using them does not make our app GPL: the lists are data, and
 redistributing them with their notices is fine. **Bundling the uBlock Origin Lite *extension*** is the thing with
-consequences — it is GPL-3.0, it needs MV3 support in whichever engine we embed, and Electron's extension support is
+consequences вЂ” it is GPL-3.0, it needs MV3 support in whichever engine we embed, and Electron's extension support is
 materially incomplete (its own docs still describe an MV2-era background script), so a failure in the spike would
 prove nothing about WebView2. Accepted plan: our own blocker, driven by those lists (T30), with a separate later
 spike for loading uBOL inside WebView2 as a quality upgrade (T38) once the real shell exists.
 
 ---
 
-## ADR-034 — The window is a small .NET host around WebView2; the room stays in TypeScript
+## ADR-034 вЂ” The window is a small .NET host around WebView2; the room stays in TypeScript
 
 > **Amended 2026-11-21 (ADR-038):** the window holds **two** WebView2 controls - our page and the site - not one
 > filling it. Everything else here stands, including "the host contains no product logic".
@@ -815,10 +815,10 @@ spike for loading uBOL inside WebView2 as a quality upgrade (T38) once the real 
 
 **Decision.** The app is one install, one launch and one window, made of two processes that start and stop together:
 
-- a **native host** — a .NET WinForms executable in `host/`. It owns the window, one WebView2 control filling it, the
+- a **native host** вЂ” a .NET WinForms executable in `host/`. It owns the window, one WebView2 control filling it, the
   request filter, fullscreen interception, the native "pick a file" dialog, and the lifetime of the other process. It
   contains no product logic.
-- a **sidecar** — Node 24 + TypeScript in `src/`. It owns the room, the protocol, chat, the clock, the position model,
+- a **sidecar** вЂ” Node 24 + TypeScript in `src/`. It owns the room, the protocol, chat, the clock, the position model,
   the drift ladder and file serving. **One listener, two jobs**: it serves the page the window loads and it accepts
   the room's connections, on the port opened at startup and bound to all interfaces, because a guest has to reach
   it. The window itself loads that page from `127.0.0.1`.
@@ -827,14 +827,14 @@ The engine is WebView2, the runtime Windows already has (ADR-022), so nothing is
 shipping a browser stands.
 
 **Why.** ADR-012 and ADR-022 together leave exactly one question open: which process creates the native window.
-Every capability M2 depends on is a first-party API of the .NET WebView2 control — `AddWebResourceRequestedFilter`
+Every capability M2 depends on is a first-party API of the .NET WebView2 control вЂ” `AddWebResourceRequestedFilter`
 in its three-argument form with `WebResourceRequested` for ad filtering (R20; the two-argument form is documented as
 "does not behave as expected for iframes", and 6 of the 11 sites in E2 keep the player in a cross-origin frame),
-`ContainsFullScreenElementChanged` for app-owned fullscreen (ADR-028), `AddScriptToExecuteOnDocumentCreatedAsync` —
-which runs before any page script and in child frames too — for blocking peer-to-peer plumbing (ADR-031),
+`ContainsFullScreenElementChanged` for app-owned fullscreen (ADR-028), `AddScriptToExecuteOnDocumentCreatedAsync` вЂ”
+which runs before any page script and in child frames too вЂ” for blocking peer-to-peer plumbing (ADR-031),
 `PermissionRequested` for granting the page the `Autoplay` permission so a scheduled start is not refused by the
-autoplay policy (§14), and `ExecuteScriptAsync`/CDP for driving the player (M2). The alternative hosts are thin
-cross-language wrappers over the same runtime — the Go, Rust and C++ "webview" libraries, Python's pywebview — which
+autoplay policy (В§14), and `ExecuteScriptAsync`/CDP for driving the player (M2). The alternative hosts are thin
+cross-language wrappers over the same runtime вЂ” the Go, Rust and C++ "webview" libraries, Python's pywebview вЂ” which
 expose a single JS-evaluation bridge and none of those hooks. Choosing one of those is choosing to reopen this
 decision at M2. .NET is the supported path, it installs per user with no admin rights and no system change, and its
 surface here is a few hundred lines that one person can read in a sitting.
@@ -842,7 +842,7 @@ surface here is a few hundred lines that one person can read in a sitting.
 > **Amended 2026-11-21 (measurement, no new decision):** the `PermissionRequested` lever above is **not** a lever we
 > have. Measured on WebView2 runtime 157 (phase 1, ticket 01): it does not fire for autoplay, so nothing in the app can
 > grant the page the `Autoplay` permission that way. The rest of the capability list stands. What does let a scheduled
-> start play (`spec.md` §14) is unmeasured; when it is measured, this line names it.
+> start play (`spec.md` В§14) is unmeasured; when it is measured, this line names it.
 
 > **Amended 2026-11-26 (ticket 184):** a start that fails says which of the two faults it is. No engine at all keeps
 > the missing-runtime sentence, which names both ways to get one. An engine that is installed and still will not start
@@ -854,16 +854,16 @@ surface here is a few hundred lines that one person can read in a sitting.
 > 2026-11-26, WebView2 157 refused a user-data folder under `%TEMP%` with `0x8000FFFF` while the same folder inside
 > the app folder opened the page. The packaged copy's `<exe folder>\profile` is unchanged.
 
-**Rejected.** (a) Electron — banned twice (ADR-014, ADR-022) and it ships a browser to every friend. (b) A webview
-wrapper in Go or Rust — one binary and a smaller footprint, but no request filter, no fullscreen event and no
-pre-page script hook, so M2 would have to bypass or replace it. (c) Python with pywebview — the same wrapper limits
-plus a third language in a project whose sync maths is copied from TypeScript references. (d) The whole app in C# —
+**Rejected.** (a) Electron вЂ” banned twice (ADR-014, ADR-022) and it ships a browser to every friend. (b) A webview
+wrapper in Go or Rust вЂ” one binary and a smaller footprint, but no request filter, no fullscreen event and no
+pre-page script hook, so M2 would have to bypass or replace it. (c) Python with pywebview вЂ” the same wrapper limits
+plus a third language in a project whose sync maths is copied from TypeScript references. (d) The whole app in C# вЂ”
 reverses ADR-012, loses the reference implementations the ladder and clock filter are lifted from, and splits the wire
-types away from the add-on. (e) WPF instead of WinForms — viable and better at high DPI; rejected because the native
+types away from the add-on. (e) WPF instead of WinForms вЂ” viable and better at high DPI; rejected because the native
 layout is one WebView2 filling the window, so a richer layout system buys nothing, and it stays the fallback if DPI
 scaling bites.
 
-**Cost.** Two runtimes and two processes per person. The non-functional target "≤ 300 MB resident with a page open"
+**Cost.** Two runtimes and two processes per person. The non-functional target "в‰¤ 300 MB resident with a page open"
 becomes a number to measure rather than assume, and it is the risk this decision carries. The build is `dotnet build`
 plus `npm`, so `npm run dev` is an orchestrator rather than a compiler. And two lifetimes must be supervised: if the
 window closes the sidecar must die, and if the sidecar dies the window must say so instead of showing a dead page.
@@ -873,13 +873,13 @@ loopback. ADR-022 (WebView2, not a bundled browser) is unchanged and now names w
 
 ---
 
-## ADR-035 — M1's dependency list, and the five things it deliberately does not add
+## ADR-035 вЂ” M1's dependency list, and the five things it deliberately does not add
 
-> **Amended 2026-11-21 (ADR-036):** two dev-only dependencies are added — `typescript` and `svelte-check`. Neither
+> **Amended 2026-11-21 (ADR-036):** two dev-only dependencies are added вЂ” `typescript` and `svelte-check`. Neither
 > ships in the app, and neither replaces anything in this list: `node --test` is still the test runner and the
 > "no test framework" answer below still holds.
 >
-> **Amended 2026-11-21 (ADR-037):** type declarations only — `@types/node`, `@types/ws`, `vite/client` — are added
+> **Amended 2026-11-21 (ADR-037):** type declarations only вЂ” `@types/node`, `@types/ws`, `vite/client` вЂ” are added
 > and are not counted against this list. They ship nothing and change no runtime.
 >
 > **Amended 2026-11-22 (ADR-040):** the licence constraint at the foot of this ADR binds **code** dependencies, and a
@@ -903,7 +903,7 @@ v2, ADR-013). New in this phase:
   DOM.
 - **No HTTP framework** (`express`, `fastify`). The sidecar serves one page and one file: `node:http` plus `node:fs`
   is smaller than any framework's own dependency tree.
-- **No `mime` package.** File mode plays MP4/WebM and refuses the rest (R11, §7.2), so a four-entry map
+- **No `mime` package.** File mode plays MP4/WebM and refuses the rest (R11, В§7.2), so a four-entry map
   (`mp4`, `m4v`, `webm`, `mov`) is the whole requirement.
 - **No `uuid` package.** `node:crypto` has `randomUUID`.
 - **No database, ORM or state library.** The room is in memory and stays there (ADR-010).
@@ -912,16 +912,16 @@ v2, ADR-013). New in this phase:
 phase, so a reviewer can check the phase against one table instead of reconstructing intent from `package.json`.
 
 **Cost.** `nat-port-mapper` brings a few transitive packages, and it is the only dependency whose failure is
-environmental — a router that ignores UPnP. If it cannot be made to work, the fallback is a hand-written SSDP/SOAP
+environmental вЂ” a router that ignores UPnP. If it cannot be made to work, the fallback is a hand-written SSDP/SOAP
 client, not an unmaintained substitute; that fallback is a code change, not a new ADR.
 
 **Constraint carried into every ticket.** Permissive licences only. A dependency's licence is read before it is
 installed; anything GPL or AGPL in the app itself is refused. The uBlock-extension GPL question is separate and later
 (T38).
 
-## ADR-036 — A dev-only typechecker, and a pre-commit hook as the only guardrail
+## ADR-036 вЂ” A dev-only typechecker, and a pre-commit hook as the only guardrail
 
-**Decision.** Two `devDependencies` — `typescript` and `svelte-check` — plus one script (`npm run check`) and one
+**Decision.** Two `devDependencies` вЂ” `typescript` and `svelte-check` вЂ” plus one script (`npm run check`) and one
 committed hook (`.githooks/pre-commit`, activated with `git config core.hooksPath .githooks`). The hook runs
 `npm test`, and runs `npm run check` once the baseline is green. Neither dependency is imported by the app; neither
 reaches a build that ships.
@@ -942,7 +942,7 @@ reaches a build that ships.
 **Why a typechecker, and why not the two things already here.** Tests run TypeScript by *stripping* the types
 (Node 24) and Vite transpiles it the same way (esbuild): both delete the annotations without ever reading them, so a
 wrong type is invisible until the line runs, and a renamed field is invisible until it is `undefined` at runtime. The
-build is not a check either — it is run by hand, and `npm test` covers `tests/unit` and nothing else. `tsc --noEmit`
+build is not a check either вЂ” it is run by hand, and `npm test` covers `tests/unit` and nothing else. `tsc --noEmit`
 alone would still miss the `.svelte` files, which is most of what a player is; `svelte-check` wraps `tsc` and reads
 the markup, so it is one command instead of two. `typescript` is its peer dependency, not a second tool.
 
@@ -952,10 +952,10 @@ apart from the work under review. Without the hook, "does it still typecheck?" i
 ask, which is the same as not asking it.
 
 **The cost, stated so nobody is surprised.** A hook that takes long gets `--no-verify`'d, and then it protects
-nothing. So the hook's budget is about 20 seconds and it deliberately excludes `npm run test:integration` — that
+nothing. So the hook's budget is about 20 seconds and it deliberately excludes `npm run test:integration` вЂ” that
 suite is 23 s and climbing and it opens real sockets. The consequence is unavoidable and should be written down: the
 protocol's integration assertions are **not** guarded by the hook, only by whoever runs them. If that turns out to
-bite, the fix is a faster suite or a second hook for the files that need it — not a slower hook.
+bite, the fix is a faster suite or a second hook for the files that need it вЂ” not a slower hook.
 
 **Why not a CI service.** There is no remote to run a pipeline against, and a hosted runner is a paid service
 (ADR-023). Same answer if a remote appears later: the hook stays the local gate, and CI becomes a second copy of the
@@ -965,12 +965,12 @@ same two commands.
 things, and those things are tickets, not a licence to edit whatever turns red on the way past. If the first run is
 red the hook ships with `npm test` alone, the errors are recorded, and a green baseline is its own ticket.
 
-**Refused, with the cheaper answer each time.** `vitest`/`jest` with type-aware assertions — `node --test` stays
-(ADR-035). `husky` — it is a dependency that installs a shell script; `core.hooksPath` is a git setting and the hook
-is a file in the repo. `lint-staged` — the suites are small enough that running both whole is under the budget, and
+**Refused, with the cheaper answer each time.** `vitest`/`jest` with type-aware assertions вЂ” `node --test` stays
+(ADR-035). `husky` вЂ” it is a dependency that installs a shell script; `core.hooksPath` is a git setting and the hook
+is a file in the repo. `lint-staged` вЂ” the suites are small enough that running both whole is under the budget, and
 a partial run is a way to miss the thing that broke.
 
-## ADR-037 — Type declarations for what is already installed are not dependencies
+## ADR-037 вЂ” Type declarations for what is already installed are not dependencies
 
 > **Amends ADR-035** and **ADR-036**: `@types/node`, `@types/ws` and the `vite/client` type entry are permitted,
 > dev-only, and do not count against either list.
@@ -985,9 +985,9 @@ person has to audit; a declaration adds neither. Refusing them would have meant 
 standard library.
 
 **Why not the cheaper answers.** Excluding the tests from `tsconfig.json` and leaving the sources alone was the other
-option: 79 of the 127 errors measured on 2026-11-21 are `Cannot find name 'node:…'`, which no amount of narrowing
+option: 79 of the 127 errors measured on 2026-11-21 are `Cannot find name 'node:вЂ¦'`, which no amount of narrowing
 makes correct. Adding `// @ts-nocheck` to the files that import `node:` is the same move with extra steps, and it
-turns a check into decoration — which is what ADR-036 exists to avoid.
+turns a check into decoration вЂ” which is what ADR-036 exists to avoid.
 
 **What this does not decide.** Whether the genuine strict-mode errors (about 30, measured on 2026-11-21: `possibly
 null`, a `.unref` on a number, implicit `any` in tests) are fixed or suppressed. They are T8a2. Suppression is
@@ -996,17 +996,17 @@ not.
 
 ---
 
-## ADR-038 — The window holds two views: our page, and the site
+## ADR-038 вЂ” The window holds two views: our page, and the site
 
 > **Amends ADR-034:** the window contains **two** WebView2 controls, not one filling it.
 >
 > **Amended 2026-11-22 (ticket 37, the user's answer):** a room that holds a file **may take a page**. The address
 > bar stays available while a file plays, so that transition has a route, and the page commit clears the file in
-> every window: `media` becomes `null` in the same handler that sets `roomPage`, so `spec.md` §4.2's invariant holds
+> every window: `media` becomes `null` in the same handler that sets `roomPage`, so `spec.md` В§4.2's invariant holds
 > from that moment and the site view is the one that is shown and navigated.
 >
 > **Amended 2026-11-22 (ticket 41, what the stage shows):** while a room that holds a file stages a page, the room is
-> still a file — `page` is `null` and `media` is set — so the staged page is a window-local preview of a page the room
+> still a file вЂ” `page` is `null` and `media` is set вЂ” so the staged page is a window-local preview of a page the room
 > has not committed, not a second kind of media. For the stage's five seconds (two when this was decided on 2026-11-22) both views are up: the site view appears
 > at once and the host docks the app view to its page-mode width, so the file's picture is briefly a 380 px column.
 > A commit clears the file (above) and the layout stays; a cancel hides the site view and the file room is as it was.
@@ -1018,19 +1018,19 @@ not.
 
 **Decision.** The window is a native frame around two WebView2 controls, with a layout the host owns:
 
-- **The app view** — our Svelte page, still served by the sidecar and loaded from `127.0.0.1`. It is the room's only
-  client: chat, roster, controls, and the address bar across the top. It may not navigate — `NavigationStarting`
-  cancels anything that is not the sidecar's own origin — and it keeps the file picker's `WebMessage` bridge to
+- **The app view** вЂ” our Svelte page, still served by the sidecar and loaded from `127.0.0.1`. It is the room's only
+  client: chat, roster, controls, and the address bar across the top. It may not navigate вЂ” `NavigationStarting`
+  cancels anything that is not the sidecar's own origin вЂ” and it keeps the file picker's `WebMessage` bridge to
   itself.
-- **The site view** — a second control, its own engine, loading whatever page the room names. The request filter, the
+- **The site view** вЂ” a second control, its own engine, loading whatever page the room names. The request filter, the
   fullscreen interception and the popup policy apply to this view alone. Nothing of ours runs in it except one bridge
-  script, injected by the host with `AddScriptToExecuteOnDocumentCreatedAsync` so it exists in every frame — including
-  the cross-origin player frames E2 found on 6 of 11 sites — before any page script.
-- **The host** — a relay and a layout, still no room logic. Site to app: the bridge's `WebMessageReceived` is re-posted
+  script, injected by the host with `AddScriptToExecuteOnDocumentCreatedAsync` so it exists in every frame вЂ” including
+  the cross-origin player frames E2 found on 6 of 11 sites вЂ” before any page script.
+- **The host** вЂ” a relay and a layout, still no room logic. Site to app: the bridge's `WebMessageReceived` is re-posted
   to the app view together with the source frame's URL. App to site: a command is posted to the site view and handed to
   the bridge, which applies it to the elected player.
 - **With no page, there is no site view.** File mode hides it and the app view fills the window exactly as in M1: a
-  room is either a site or a file, never both (§4.2), and the file-mode picture must not be squeezed into a column.
+  room is either a site or a file, never both (В§4.2), and the file-mode picture must not be squeezed into a column.
   The one exception is the staged preview described above: the room is still a file, the site view appears at once,
   and the column lasts only until the commit or the cancel.
 - **Popups never open a window.** A site view's `NewWindowRequested` is cancelled and the app says so in one line
@@ -1045,25 +1045,25 @@ handling inside a page we do not control, where one site's script or CSP can bre
 **Why the app view stays on loopback.** It keeps all room logic in TypeScript (ADR-034). It closes a leak M1 never
 looked at: `WebMessageReceived` never reads `e.Source`, so any document the engine loads could send `pick`/`probe`;
 with our bridge confined to the app view's origin, a third-party page has no bridge to abuse. And it makes R19's
-"typing in chat never pauses the film" free — focus in the app view cannot reach the site's keyboard shortcuts.
+"typing in chat never pauses the film" free вЂ” focus in the app view cannot reach the site's keyboard shortcuts.
 
-**Rejected.** (a) One engine with our UI injected into the site — the sidebar inherits the site's CSP, DOM and script
-faults. (b) Our UI in an iframe over the site — forbidden by ADR-006 and unscriptable. (c) An address bar drawn by
-WinForms — R29 wants a right-click menu and a visible Paste button, which the HTML bar gets for free, and native
-widgets would put product logic in the host. (d) A second browser or process — banned by ADR-022.
+**Rejected.** (a) One engine with our UI injected into the site вЂ” the sidebar inherits the site's CSP, DOM and script
+faults. (b) Our UI in an iframe over the site вЂ” forbidden by ADR-006 and unscriptable. (c) An address bar drawn by
+WinForms вЂ” R29 wants a right-click menu and a visible Paste button, which the HTML bar gets for free, and native
+widgets would put product logic in the host. (d) A second browser or process вЂ” banned by ADR-022.
 
-**Cost.** Two renderers per person, so the "≤ 300 MB with a page open" target now counts both, and it becomes a number
-to measure. Every command crosses three hops (site → host → app → sidecar) — fine, because only reports and commands
-cross it, never pixels — but it is one more place for a message to be dropped, so the bridge's messages carry a
+**Cost.** Two renderers per person, so the "в‰¤ 300 MB with a page open" target now counts both, and it becomes a number
+to measure. Every command crosses three hops (site в†’ host в†’ app в†’ sidecar) вЂ” fine, because only reports and commands
+cross it, never pixels вЂ” but it is one more place for a message to be dropped, so the bridge's messages carry a
 sequence number. Two controls also mean focus, z-order and lifetime are now the host's problem in a way one control
 never was.
 
-**Amends.** ADR-034: "one WebView2 control filling it" becomes two. Its other rules stand unchanged — the split, the
+**Amends.** ADR-034: "one WebView2 control filling it" becomes two. Its other rules stand unchanged вЂ” the split, the
 relay and the fullscreen toggle are window mechanics, not product logic.
 
 ## ADR-039 - The room may sit a quarter of a second apart
 
-**Decision.** The correction ladder's deadband is **0.25 s**, not the 0.1 s borrowed from Syncplay (`spec.md` §6.3): a
+**Decision.** The correction ladder's deadband is **0.25 s**, not the 0.1 s borrowed from Syncplay (`spec.md` В§6.3): a
 window within a quarter of a second of `expected` is left alone, and the rate nudge runs from 0.25 s up to 4 s - the
 1.5-4 s band nudges too - and the nudge stops when the gap is back under 0.25 s. The four-second hard seek, the
 "more than 1.75 s behind" trigger, the two
@@ -1139,7 +1139,7 @@ whether WebView2 can be assumed - by measuring it on a machine that lacks it.
 
 **Rejected.** (a) Rewriting the room's logic in C# so the whole app is one .NET program: it would delete the constraint
 the user set (no rework), duplicate the timing maths that ADR-036 and `AGENTS.md` keep in one place, and buy nothing a
-bundled runtime does not. (b) Installer-only, as §13 previously assumed: it needs trust and a click, and it cannot be
+bundled runtime does not. (b) Installer-only, as В§13 previously assumed: it needs trust and a click, and it cannot be
 carried on a stick. (c) A single build either way: without the browser it fails on a stripped Windows install, and
 with it, every share is ~300 MB for a machine that already had the engine. (d) A folder of files (exe, Node, page):
 that is a portable install, not one file, and the user asked for one.
@@ -1291,7 +1291,7 @@ friend reported as eight silent seconds - the router was answering, and the app 
 **Rejected.** Patching or forking the dependency: its API exposes no port, so a patch pins us to a private copy of a
 library to change one line, and the next upstream release re-opens it. Relying on NAT-PMP alone: routers that offer
 only UPnP would never work, and NAT-PMP is absent on many. Leaving it and reporting "no router answered" for ever:
-dishonest, because the router does answer, and `spec.md` §14 asks for the true reason.
+dishonest, because the router does answer, and `spec.md` В§14 asks for the true reason.
 
 **Cost / risk.** A hundred and fifty lines or so against a protocol with real variants across vendors; SOAP faults have
 to be surfaced rather than swallowed; a mapping left behind must be removed when the room closes, or given a lease, so
@@ -1353,22 +1353,22 @@ owner's page also requests `/media/<id>?c=<code>` now - one URL shape for the ro
 **Decision.** The page shows exactly one of two screens, chosen by one predicate over room state and one flag the
 window owns:
 
-- **The first screen** — invite and join. It shows the host's room **in full**: the room code, the invite link and
+- **The first screen** вЂ” invite and join. It shows the host's room **in full**: the room code, the invite link and
   its Copy button, the raw address-and-code fallback, the same-network link, the router's state ("Asking your router
-  to open a port…"), and when no public link exists the failure card with **Try again** and the manual port-forward
-  instructions (`spec.md` §8, §14). Below them is the join box and the line a failed link leaves. It has no picture,
+  to open a portвЂ¦"), and when no public link exists the failure card with **Try again** and the manual port-forward
+  instructions (`spec.md` В§8, В§14). Below them is the join box and the line a failed link leaves. It has no picture,
   no chat and no file picker.
-- **The watching screen** — the room. Pressing **Start a room** switches to it at once (the user's answer,
+- **The watching screen** вЂ” the room. Pressing **Start a room** switches to it at once (the user's answer,
   2026-11-23), so a new room's link is in the invite bar from its first second. A guest who arrives by a link that
   connects lands on it; a link that fails leaves the first screen showing the reason.
 
 **The room is live before the first press.** The sidecar creates the room, its code and its invite when the app
 starts, and the page connects to it on its first `/discovery` answer; nothing the person presses creates a room. So
-**Start a room** is not creation — it is entering the room's own screen, and the first screen is that room's front
+**Start a room** is not creation вЂ” it is entering the room's own screen, and the first screen is that room's front
 door, already live and already joinable. While the host sits on it the room does nothing else: a friend who joins
 early lands on the watching screen and waits on an empty picture area with the roster, and the host's first screen
-still says the link is live. The predicate is therefore `first` until the window has **entered** its room — by
-**Start a room** for the host, or by a link or the join box for a guest — and `watching` after that; the flag resets
+still says the link is live. The predicate is therefore `first` until the window has **entered** its room вЂ” by
+**Start a room** for the host, or by a link or the join box for a guest вЂ” and `watching` after that; the flag resets
 when the room ends. The page never invents a second room, and a window that joined someone else's room never shows an
 invite payload of its own while it is in it.
 
@@ -1402,7 +1402,7 @@ number of its own for it. A page with no attribute (a browser, a test) is `wide`
 
 **One column width, owned by the host too.** The 380 px lives in the host's dock today; a file-mode page needs the same
 number and must not spell it a second time. The host sets `--chat-column: 380px` on the app view's root element beside
-the layout attribute, and the page's CSS uses `var(--chat-column, 380px)` — the fallback is for a browser or a test,
+the layout attribute, and the page's CSS uses `var(--chat-column, 380px)` вЂ” the fallback is for a browser or a test,
 not a second source of truth.
 
 **What can be watched is chosen on the watching screen.** The address bar and the file picker live there; an empty room
@@ -1413,7 +1413,7 @@ column's top row, above the invite bar (2026-11-24, ticket 125 - the shipped mar
 media from the first screen. Both routes are present at **every** moment on the watching screen **in the owner's window** (a guest has no
 file to serve, R11): a room playing a page still offers **Open a file**, and a room playing a file still offers the
 address bar (ADR-038's 2026-11-22 amendment already lets a file room take a page). The address bar's **Paste** button both fills the field
-and takes the room there in the same press — one press is a route, not half of one — and the button is drawn **inside**
+and takes the room there in the same press вЂ” one press is a route, not half of one вЂ” and the button is drawn **inside**
 the field's own box rather than beside it, so the bar costs no extra width. Enter and the address bar's right-click
 menu keep working as R29 says.
 
@@ -1439,9 +1439,9 @@ link is the host's to share.
 
 **Room end.** A guest whose room ends returns to the first screen with one line saying so; the dead room's code and
 link are cleared, and the window's **entered** flag is reset, so the first screen is that machine's own front door
-again — its own sidecar's room, its own code and link. A bare socket close is **not** a room end: it keeps the
+again вЂ” its own sidecar's room, its own code and link. A bare socket close is **not** a room end: it keeps the
 watching screen with one lost-connection line and no retry control, because a wifi blip must not cost the room and
-rejoining is M3's (`spec.md` §6's "connection drops", T17). Only a `roomOver` frame the room itself sent ends a room.
+rejoining is M3's (`spec.md` В§6's "connection drops", T17). Only a `roomOver` frame the room itself sent ends a room.
 The host's dead-sidecar page is unchanged: a sidecar that stops is a fault to report, not the end of a room.
 
 **Window size.** The first launch of a copy is maximised; after that the window reopens at the size and state it was
@@ -1460,7 +1460,7 @@ evening - share that column with the chat and the controls, and the room's end l
 user's six points (`.scratch/phase-5-layout/answers.md`) are the requirement. Three answers given while the plan was
 being repaired (2026-11-23) sharpened it: the address bar's Paste must **act**, not merely fill; its button belongs
 inside the field; and a room that is on a page must still be able to **open a file**, and a room on a file still able
-to take a page — "both any time seamlessly".
+to take a page вЂ” "both any time seamlessly".
 
 **Rejected.** (a) A top bar spanning the whole window for the invite - the site view is a native control filling the
 window, so the page cannot draw over it, and a WinForms-drawn bar would put product logic in the host (ADR-034,
@@ -1482,7 +1482,7 @@ a row on a 640 px-wide window, which is why the bar's controls are one row and c
 
 ## ADR-048 - The room follows the page's own navigation, not only the address bar
 
-> **Amends nothing.** It completes R21 and `spec.md` §1's second route ("or simply browses inside the app: search,
+> **Amends nothing.** It completes R21 and `spec.md` В§1's second route ("or simply browses inside the app: search,
 > pick a title, pick an episode"), which ADR-038's two views made possible but never wired. It lives beside ADR-032
 > (staged changes) and ADR-030 (personal choices stay in the window).
 
@@ -1493,14 +1493,14 @@ a row on a 640 px-wide window, which is why the bar's controls are one row and c
 typed into the address bar:
 
 - **The top document's address is what counts.** The bridge marks every message with `top` (`window === window.top`)
-  and posts one `pageAddress` message whenever the top document's address changes — after the document loads, and
+  and posts one `pageAddress` message whenever the top document's address changes вЂ” after the document loads, and
   after a same-document route change (`pushState`, `replaceState`, `popstate`), which is how most sites switch
   episodes without a reload. Same-document changes are why the host's `NavigationCompleted` alone is not enough.
 - **Only the top document may report it.** A player frame is often a different origin (E2: 6 of 11 sites), so a
   frame's address is its own and never the room's page. The host relays `pageAddress` only when the sender is the top
   document (`frame is null` in `RelaySiteEvent`); anything else is dropped like an unknown kind.
 - **A controller's navigation is staged, not adopted.** When a window that holds control sees the address change to
-  something other than the room's page and other than its own pending preview, it sends the ordinary `setPage` — the
+  something other than the room's page and other than its own pending preview, it sends the ordinary `setPage` вЂ” the
   same five-second window (two until 2026-11-24, ADR-032 as amended), Cancel and `pageCommitted` reset to position 0, paused that ADR-032 already defines. A
   mis-click on a thumbnail is therefore as cheap as a mis-typed address, and nothing about the room's protocol
   changes.
@@ -1512,7 +1512,7 @@ typed into the address bar:
   navigation the preview itself caused is ignored. The comparison uses `canonicalPage` (ADR-032's rule), so a
   trailing difference in case or a fragment never causes a second stage.
 - **What is shared is unchanged.** The room still stores `protocol//host/path`; the query string and fragment are
-  dropped (ADR-032, `spec.md` §10.3), and which mirror, quality or subtitles the page is showing stays in each window
+  dropped (ADR-032, `spec.md` В§10.3), and which mirror, quality or subtitles the page is showing stays in each window
   (ADR-030).
 
 **What this answers.** On 2026-11-23 the user reported switching episode inside `animex.one`'s own thumbnail list: the
@@ -1526,14 +1526,14 @@ The next live run of that site is the measurement that closes the assumption.
 
 **Why the host relays rather than reads.** The page cannot read the site view's address (different control, different
 origin). The host already has the top document's `Source`; the relay is one message per navigation, not per second,
-and the host still holds no room decision — it says where the site went, and the page decides what that means
+and the host still holds no room decision вЂ” it says where the site went, and the page decides what that means
 (ADR-034, ADR-038).
 
-**Rejected.** (a) Adopting every navigation automatically, with no stage — a thumbnail click would commit for five
-people with no undo, against ADR-032. (b) Letting a guest's navigation change the room — R21's "whoever holds
+**Rejected.** (a) Adopting every navigation automatically, with no stage вЂ” a thumbnail click would commit for five
+people with no undo, against ADR-032. (b) Letting a guest's navigation change the room вЂ” R21's "whoever holds
 control", and it would turn a stray ad click into a page change for everyone. (c) Comparing the elected player
-frame's URL instead of the top document's — the player is often a cross-origin iframe, so its URL is not the room's
-page. (d) Sharing the query string so `?ep=2` sites follow too — it reverses §10.3's "never store a tokenised link"
+frame's URL instead of the top document's вЂ” the player is often a cross-origin iframe, so its URL is not the room's
+page. (d) Sharing the query string so `?ep=2` sites follow too вЂ” it reverses В§10.3's "never store a tokenised link"
 for a convenience, and that is a separate ADR with the user's answer attached.
 
 **Cost.** One relayed message per navigation and per route change (a site that rewrites its address in a loop is
@@ -1541,16 +1541,16 @@ throttled by the bridge's change check, not by the room). A page whose episode l
 not followed; the address bar remains the way, and the limitation is written down rather than silently half-fixed. The
 bridge now carries one more responsibility, so every existing site test must still pass unchanged.
 
-**Amends.** Nothing. It adds the page half to `spec.md` §7.1's realignment sentence, which now lists four moments - the
+**Amends.** Nothing. It adds the page half to `spec.md` В§7.1's realignment sentence, which now lists four moments - the
 new one "when the site changes its own address without a reload (an episode picked inside the site's own page, ADR-048)"
-- and it completes R21, whose second route ("or by browsing inside the app") §1 described but nothing wired. The relay's
+- and it completes R21, whose second route ("or by browsing inside the app") В§1 described but nothing wired. The relay's
 whitelist and the bridge's message kinds gain `pageAddress`; nothing else about the two views changes.
 
 ---
 
 ## ADR-049 - The chat column is the room's log
 
-> **Amends nothing.** It gives `spec.md` §4.6 its display and its lifetime, and it is the interface half of phase 6
+> **Amends nothing.** It gives `spec.md` В§4.6 its display and its lifetime, and it is the interface half of phase 6
 > (R42, R43). It builds on ADR-038's chat column and ADR-047's layout; neither changes.
 
 **Decision.**
@@ -1558,7 +1558,7 @@ whitelist and the bridge's message kinds gain `pageAddress`; nothing else about 
 - **A page or file change is announced.** When a page change commits or a file is picked, the authority posts one
   **system line** in the chat - "Moved to <address>", "Opened <file>" - in the same list as the messages and dimmed.
   It is posted at the commit, never at the stage: a cancelled five-second preview posts nothing (the stage was two seconds until 2026-11-24, ADR-032 as amended).
-- **Every message carries a small time**, drawn beside the author from the `ts` already on the wire (§4.6). No new
+- **Every message carries a small time**, drawn beside the author from the `ts` already on the wire (В§4.6). No new
   field.
 - **A notice has an end.** The room's transient lines (mute for 10 s, "too many messages", "the player has not
   caught up", "put back") are notices, not chat: each is removed when its end arrives - a timer for the mute, the
@@ -1579,7 +1579,7 @@ whitelist and the bridge's message kinds gain `pageAddress`; nothing else about 
 - **The owner wears a crown** in the roster. Control may be granted (ADR-033), so the crown marks the room's owner,
   not whoever currently holds control.
 - **A member keeps one seat.** A reconnect reuses the stored member id (ADR-033 rule 1), and the roster shows only
-  members the authority has heard from: `offline` after 20 s of silence (§4.4). A rejoin replaces a row; it never
+  members the authority has heard from: `offline` after 20 s of silence (В§4.4). A rejoin replaces a row; it never
   adds one.
 
 **Why.** The chat is where the evening is remembered, and the roster is a fact ("five of us"), not a list to scroll
@@ -1594,7 +1594,7 @@ computer runs the room.
 
 **Cost.** A shared notice store with an end and a dismiss; one system line per commit; one `/name` parser shared by
 the page and its test; a presence sweep in the sidecar. No field is added to `chat`: `ts` and `kind: 'system'` already
-exist (§4.6). It does add `warning.retryAfterMs` (required) and `error.retryAfterMs` (optional), so a mute notice knows
+exist (В§4.6). It does add `warning.retryAfterMs` (required) and `error.retryAfterMs` (optional), so a mute notice knows
 its end; the seat's `hello.id` arrived with ADR-053, and `hello.proof` with `welcome.proof` with its 2026-11-25
 amendment.
 
@@ -1637,14 +1637,14 @@ from the last film applied to the new one.
 window to an ad. (c) Carry volume on the wire - R41 and ADR-030 say a personal choice stays in the window. (d) Trust
 the site's own position on a new episode - it is the site's memory, not the room's.
 
-**Cost.** Three reset points and one per-window latch; `§4.2` and `§5` gain the "a pick resets playback" line; the
+**Cost.** Three reset points and one per-window latch; `В§4.2` and `В§5` gain the "a pick resets playback" line; the
 bridge gains a volume store and a re-seek on metadata; ADR-048 gains its bound.
 
 ---
 
 ## ADR-051 - YouTube plays in a player the app owns
 
-> **Amends ADR-048** for one host (the put-back does not apply to the embed) and **§10.3** for one host (the video id
+> **Amends ADR-048** for one host (the put-back does not apply to the embed) and **В§10.3** for one host (the video id
 > is kept in the room's address). It is the user's answer on 2026-11-24 to "how do sites like sync-tube.de and
 > watch2gether do it?"; R46.
 
@@ -1653,7 +1653,7 @@ bridge gains a volume store and a re-seek on metadata; ADR-048 gains its bound.
 - A YouTube address (`youtube.com/watch?v=<id>`, `youtu.be/<id>`, `youtube.com/shorts/<id>`) becomes the room's page
   like any other, and the room stores it **normalised to `https://www.youtube.com/watch?v=<id>`** - one form for one
   film, so a share link with a tracking parameter and a typed link are the same page. This is the one exception to
-  §10.3's "never store a tokenised link": on YouTube the query **is** the film, not a session token. The address bar
+  В§10.3's "never store a tokenised link": on YouTube the query **is** the film, not a session token. The address bar
   shows what the room is on.
 - The picture for that page is **the sidecar's own embed page** (`/embed/youtube.html?id=<id>`), loaded in the site
   view and driven through the YouTube IFrame Player API: `playVideo()`, `pauseVideo()`, `seekTo(s, allowSeekAhead)`,
@@ -1684,7 +1684,7 @@ forbids embedding cannot be watched. No protocol change, no new dependency.
 
 ## ADR-052 - A pasted page keeps its query and its fragment
 
-> **Amends ADR-048's Rejected (d), and `spec.md` §4.3 invariant 5, §10.3 and R21.** The owner answered on 2026-11-24
+> **Amends ADR-048's Rejected (d), and `spec.md` В§4.3 invariant 5, В§10.3 and R21.** The owner answered on 2026-11-24
 > (phase 6, ticket 160): the whole pasted link is shared with the room.
 
 **Decision.** The page the room stores - the address every other window navigates to, and the address ADR-048's
@@ -1692,9 +1692,9 @@ put-back restores - carries the pasted address's **query string and fragment**, 
 still name the page; the query is part of what the sender meant by it. Two addresses that differ only in their query are
 two different pages, and a committed change to one of them is a change.
 
-**Why.** The previous rule (§10.3, invariant 5) stripped the query so a tokenised or private link was never copied into
-the room. Ticket 160 measured what that costs: a pasted `…/probe-2.html?x=1` reached the pasting window, the room's
-stored page, the guest's window and the put-back all as `…/probe-2.html`, and every streaming site whose episode lives
+**Why.** The previous rule (В§10.3, invariant 5) stripped the query so a tokenised or private link was never copied into
+the room. Ticket 160 measured what that costs: a pasted `вЂ¦/probe-2.html?x=1` reached the pasting window, the room's
+stored page, the guest's window and the put-back all as `вЂ¦/probe-2.html`, and every streaming site whose episode lives
 in the query lands five people on the front page. The owner's judgement is that a link shared with the four friends
 already in the room is a link they were meant to open; the "private" case the old rule guarded is the same case the
 evening's faults came from.
@@ -1704,7 +1704,7 @@ initiator's window - the guest and the put-back would still lose it, and ADR-048
 would disagree. (c) Share a whitelist of known episode parameters - a list to maintain forever, wrong for the next
 site.
 
-**Cost.** A tokenised link is now copied into the room's state and shown in the chat's `Moved to …` line to everyone
+**Cost.** A tokenised link is now copied into the room's state and shown in the chat's `Moved to вЂ¦` line to everyone
 present. A site that rewrites its own query in a loop can no longer be told apart from a person choosing an episode
 inside the page, so the loop's two protections stand instead: the put-back is bounded and keyed on **origin** (ticket 161,
 ADR-050) rather than on the whole address, and the one site measured doing it - YouTube - now plays in the
@@ -1890,3 +1890,32 @@ ever needed.
 
 **Cost.** The window's chrome carries one more control, and the two routes stay two decisions rather than one. If reuse
 proves impossible on the sites the group uses, the room says so plainly rather than quietly switching to capture.
+## ADR-059 - The chat panel is drawn where the film is fullscreen, and it steps back
+
+**Decision.** The add-on's one panel is drawn in **whichever document owns the fullscreen element**. When a site
+fullscreens a cross-origin player element, that is the player's own frame: the panel is built there, by the content
+script that already runs in every frame, and the room's chat reaches it over a port from the background worker. The
+panel in the top document is hidden while that lasts, and comes back with its state (position, unread count) on exit.
+**Exactly one panel renders at any moment.**
+
+The panel itself is **semi-transparent** and **steps back**: after about two seconds without interaction it fades to a
+minimal overlay in which only new messages appear; pointing at it brings the entry field back; a **toggle button** picks
+between "steps back" and "stays on screen" for the session. Chat is not a choice between the film and the conversation.
+
+**Why.** Measured on the owner's site, 2026-11-28: the site fullscreens the cross-origin `plyr.animex.one` **iframe** of
+1439 s. В§10.6's rule - re-parent the host into `document.fullscreenElement` - has nowhere to go there, because an
+`<iframe>` element renders none of its own DOM children; the panel stayed a child of `<html>` and the fullscreen picture
+had no panel in it at all (phase 8 ticket 221, read 3). The owner answered the same day: a translucent panel that goes
+minimal, with a pin. That is what makes fullscreen usable for a group that watches with the chat open.
+
+**Rejected.** (a) A separate always-on-top chat window during fullscreen - Chrome's fullscreen fills the screen, and
+whether an OS-topmost window actually shows over it is unmeasured; it also puts chat back outside the page, which the
+add-on exists to avoid. (b) Accept the fault and call chat "available in the tab" - the owner asked for chat while
+watching fullscreen, and the picture is where the group is. (c) One permanently opaque panel - it covers the film, which
+is the whole point of going fullscreen.
+
+**Cost.** One panel now has two possible homes, so the code must be able to build it in a frame's document with its own
+chat port, and hide the other. The rule that keeps it honest: one panel renders at a time, and the one that renders is
+the one in the fullscreen document. A fourth control joins the panel (the pin), so В§10.6's "keep it genuinely simple"
+still binds: no threads, no reactions, no typing indicators.
+

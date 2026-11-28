@@ -753,6 +753,10 @@ room, the member count and the chat all happen in it.
 Keep it genuinely simple: message list, input, member count, offset controls. No threads, no reactions, no
 attachments, no typing indicators.
 
+The panel is **semi-transparent and steps back** (ADR-059, the owner's answer of 2026-11-28): after about two seconds
+untouched it fades to a minimal overlay carrying only new messages, pointing at it brings the entry field back, and a
+**pin** toggle keeps it on screen instead.
+
 The app deletes most of this work: its chat is an ordinary panel next to its own browser window, so none of the
 following applies to it. Every item below is a cost the add-on pays for living inside someone else's page:
 
@@ -761,9 +765,13 @@ following applies to it. Every item below is a cost the add-on pays for living i
 - **`adoptedStyleSheets`, not `<style>`.** A strict page CSP can block inline styles; a constructed stylesheet
   attached to the shadow root is not subject to it. This is the single most common way overlays silently lose their
   styling.
-- **Fullscreen.** When a page goes fullscreen, only the fullscreen element and its descendants render. On
-  `fullscreenchange`, re-parent the host into `document.fullscreenElement` and put it back on exit. Skip the
-  picture-in-picture case — nothing overlays PiP; show a "chat available in the tab" note instead.
+- **Fullscreen.** When a page goes fullscreen, only the fullscreen element and its descendants render. On a
+  same-document fullscreen, re-parent the host into `document.fullscreenElement` and put it back on exit. When the
+  fullscreen element is a **cross-origin player iframe** - what the owner's site does (measured 2026-11-28, ticket 221:
+  the fullscreen element was `IFRAME`, and the panel stayed in `<html>` and vanished) - re-parenting has nowhere to go,
+  because an iframe renders none of its own DOM children: the panel is drawn in that frame's own document instead, and
+  exactly one panel renders at a time (**ADR-059**). Skip the picture-in-picture case — nothing overlays PiP; show a
+  "chat available in the tab" note instead.
 - **Keyboard isolation.** Typing in the panel must trigger no site hotkey (on a site where "a" seeks, typing "ar" must
   not seek). The guard is one capture-phase listener per key type on `window`, installed at `document_start`; the
   panel's own Enter and Escape are handled before the stop. Measured: at `document_idle` a page's own window-capture
