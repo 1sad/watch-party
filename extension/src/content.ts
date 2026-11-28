@@ -50,6 +50,14 @@
  * document named acts on them - the same signal that picks the one sender, so
  * one element is ever moved. A press the echo set does not claim is handed back
  * as one immediate `report` (a measurement, never a command: D1a).
+ *
+ * T211 keeps the panel where it can be seen and keeps its presses its own: on
+ * `fullscreenchange` the host moves into `document.fullscreenElement` and back
+ * home on exit (only the fullscreen element's subtree renders), and
+ * `pointerdown`/`mousedown`/`click`/`dblclick`/`wheel`/touch are stopped on the
+ * host as they leave it, so reading the chat cannot pause or seek the film
+ * (R19's other half). `dataset.wpAddonFullscreen` reads `off` | `in` |
+ * `unpainted` on the top document, so a check can see which of the three it got.
  */
 import { electFilm, type ElectedFilm, type FrameVideos, type FrameVideo } from './election.ts'
 import {
@@ -292,6 +300,51 @@ export const PANEL_HOST_TAG = 'watch-party-panel'
 
 /** How many messages the list keeps before the oldest leaves: a log, not an archive. */
 export const PANEL_LIST_MAX = 50
+
+/**
+ * The press and gesture types the panel keeps for itself (T211, R19's other
+ * half). A real press, a double press, a wheel turn and a touch inside the panel
+ * are the panel's: reading the chat must not pause the film, and scrolling the
+ * list must not seek it. `pointermove`/`pointerup` are left alone - the drag
+ * that follows its own `pointerdown` needs them, and a move alone acts on
+ * nothing in a player.
+ */
+export const SWALLOWED_INPUT_EVENTS: readonly string[] = [
+  'pointerdown',
+  'mousedown',
+  'click',
+  'dblclick',
+  'wheel',
+  'touchstart',
+  'touchmove',
+  'touchend',
+]
+
+/**
+ * The tags that paint no child even when they are the fullscreen element: each
+ * is a replaced element, so a panel appended to it is in the DOM and invisible
+ * (the same reason `<video>` ignores the fallback content it is given).
+ */
+export const UNPAINTED_TAGS: ReadonlySet<string> = new Set([
+  'AUDIO',
+  'CANVAS',
+  'EMBED',
+  'IFRAME',
+  'IMG',
+  'OBJECT',
+  'VIDEO',
+])
+
+/**
+ * Where a page's fullscreen state lets the panel be seen: only the fullscreen
+ * element and its descendants are rendered, so the panel has to be inside it.
+ * `null` when the fullscreen element is a replaced element - then the panel has
+ * nowhere visible to go and stays where it is, in the document, unseen.
+ */
+export function overlayParent(fullscreen: Element | null): Element | null {
+  if (fullscreen === null) return null
+  return UNPAINTED_TAGS.has(fullscreen.tagName) ? null : fullscreen
+}
 
 /**
  * The panel's whole look. One constructed stylesheet and nothing else: a
@@ -560,6 +613,11 @@ export class Panel {
   private joined = false
   private memberCount = 1
   private drag: { pointerId: number; dx: number; dy: number } | null = null
+  /** Where the panel goes back to when the page leaves fullscreen (T211). */
+  private home: Node = document.documentElement
+  private readonly onFullscreenChange = (): void => {
+    this.syncFullscreen()
+  }
 
   constructor(options: PanelOptions = {}) {
     this.origin = options.origin ?? location.origin
@@ -647,6 +705,7 @@ export class Panel {
     this.shadow.append(panel, bubble)
 
     this.swallowKeys(panel)
+    this.swallowPointer()
     this.makeDraggable()
 
     // Nothing is joined until the background says so: the join box is the face
@@ -656,6 +715,12 @@ export class Panel {
     // `documentElement`, not `body`: a site may replace its body (213 hardens
     // this), and the panel is the top document's, not the page's.
     document.documentElement.append(this.host)
+    this.home = document.documentElement
+    // T211: a page that goes fullscreen renders only that element and its
+    // descendants, so the panel follows the fullscreen element in and comes
+    // back out; `dataset.wpAddonFullscreen` is the read (a page's own element
+    // is not touched - only the host is moved).
+    document.addEventListener('fullscreenchange', this.onFullscreenChange)
 
     this.size = this.measure()
     this.place(defaultPosition(this.viewportOf(), this.size))
@@ -764,6 +829,7 @@ export class Panel {
 
   /** Take the panel out of the page; the page keeps everything else. */
   destroy(): void {
+    document.removeEventListener('fullscreenchange', this.onFullscreenChange)
     this.host.remove()
   }
 
@@ -807,6 +873,56 @@ export class Panel {
       root.addEventListener(type, swallow, true)
       this.input.addEventListener(type, swallow, true)
     }
+  }
+
+  /**
+   * The panel's presses are the panel's (R19's other half, T211). `pointerdown`,
+   * `mousedown`, `click`, `dblclick`, `wheel` and touch are stopped on the host
+   * **as they leave it**, so a page that pauses on a click or seeks on a wheel
+   * never hears the chat being read.
+   *
+   * Why the bubble phase and not the capture phase: the panel's own controls -
+   * the collapse button, Send, Join, the header's drag - are inside the shadow
+   * root, which is a *descendant* of the host. A capture listener on the host
+   * runs before them and would swallow the panel's own presses, leaving a panel
+   * nothing can operate. The stop here runs after every one of them and before
+   * `html`/`document`, which is where a site binds. A capture listener the page
+   * put on `window` or `document` itself runs first - the same limit
+   * `swallowKeys` records, and one no content script can lift.
+   */
+  private swallowPointer(): void {
+    const swallow = (event: Event): void => {
+      event.stopPropagation()
+    }
+    for (const type of SWALLOWED_INPUT_EVENTS) this.host.addEventListener(type, swallow, false)
+  }
+
+  /**
+   * Follow the page's fullscreen state (T211). On `fullscreenchange` the panel's
+   * host moves into `document.fullscreenElement` and, when the page leaves
+   * fullscreen, back to the parent it came from. The event fires after the
+   * change, so a frame in which the panel is hidden and then shown is possible
+   * and accepted (the ticket allows it).
+   *
+   * Only the add-on's own element moves: nothing in the page is wrapped,
+   * restyled or removed (the ticket's safety line). A replaced fullscreen
+   * element (a `<video>`, an `<img>`) paints no children, so the panel stays
+   * home and `dataset.wpAddonFullscreen` says `unpainted` rather than pretending.
+   */
+  private syncFullscreen(): void {
+    const fullscreen = document.fullscreenElement
+    if (fullscreen !== null) {
+      const target = overlayParent(fullscreen)
+      if (target !== null && this.host.parentNode !== target) {
+        if (this.host.parentNode !== null) this.home = this.host.parentNode
+        target.append(this.host)
+      }
+    } else if (this.host.parentNode !== this.home) {
+      this.home.append(this.host)
+    }
+    document.documentElement.dataset.wpAddonFullscreen = fullscreen === null
+      ? 'off'
+      : (this.host.parentNode === fullscreen ? 'in' : 'unpainted')
   }
 
   /** Drag the panel by its header; the place it is dropped is remembered. */
