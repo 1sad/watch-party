@@ -302,6 +302,18 @@ export function setMedia(
   // five seconds from now and wipe the file that was just picked. A pick replaces
   // the pending change, exactly as a second `setPage` replaces the first.
   room.pendingPage = null
+  // §4.5's scope, §7.2: file mode hands every window the same bytes, so there is
+  // nothing left for an offset to correct — and a value kept from the website
+  // room this pick replaces is not harmless: the panel is hidden in file mode, so
+  // its member cannot clear it, and every report then reads `drift = −offset`.
+  // A +5 offset is past §6.3's 1.75 s-behind bound, so the authority hard-seeks
+  // that member every 5 s for the rest of the film (ADR-039's 2026-11-28
+  // amendment closed the same chase from the other side). **A page commit is
+  // deliberately not this**: a new episode on the same site is still that
+  // person's own copy, and clearing there would undo a viewer's fix on every
+  // episode change — ADR-021's per-source memory (session 2) is what will decide
+  // that, so `commitDuePage()` leaves the rows alone.
+  for (const member of room.members.values()) member.timelineOffset = 0
   // ADR-050: a picked file is a new film, so the room resets here, before any
   // frame can seek the new film to the old film's position — the clamp to
   // `duration - 0.25` is what made a file open "at the end" after a longer one.

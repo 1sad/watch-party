@@ -859,6 +859,14 @@ export function attachRoomSocket(
           // own pick. It is the wire snapshot, so the path stays in this process.
           const mediaText = JSON.stringify({ type: 'media', media: snapshot(room).media } satisfies ServerFrame)
           for (const socket of sockets.keys()) socket.send(mediaText)
+          // T230b / §4.5's scope: the pick cleared every member's `timelineOffset`
+          // (§7.2 — one copy, so no offset has a meaning), and each window reads
+          // its own number off §5's `members`, so without this frame a page keeps
+          // applying the offset it was told about a moment ago and drifts its own
+          // picture away from the room the authority now says is in line. Sent
+          // before the reset's `state` below, so no window maps the new film's
+          // position through an offset the room has already dropped.
+          broadcastMembers()
           // T166 / R44, ADR-050 item 1: `setMedia()` has moved the room to
           // position 0, paused, and this is the authority publishing it - the
           // frame §5 already has, not a second reset. It follows the `media`
