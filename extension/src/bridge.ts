@@ -12,6 +12,7 @@
  *
  * This module has no DOM and no `chrome` call, so `node --test` imports it (D2).
  */
+import type { ReportFrame } from '../../src/shared/protocol.ts'
 import type { JoinTarget } from '../../src/ui/join.ts'
 
 /** The port the panel opens to the background. One name, both halves. */
@@ -64,10 +65,44 @@ export function isViewMessage(message: unknown): message is ViewMessage {
   return typeof view.joined === 'boolean' && Array.isArray(view.messages)
 }
 
-/** What the panel asks the background to do. Two verbs: join the room, say something. */
+/**
+ * What a page asks the background to do. Three verbs: join the room, say
+ * something, and (T209) hand over one `report` frame the page's own sender
+ * built. The report is a measurement - it cannot move the room - and the
+ * background copies its five numbers and nothing else (`sanitiseReport`).
+ */
 export type RoomRequest =
   | { type: 'join'; target: JoinTarget; name: string }
   | { type: 'chat'; text: string }
+  | { type: 'report'; frame: ReportFrame }
+
+/**
+ * What the background tells its pages about reports (T209): how many report
+ * frames it has put on the wire, and the clock's last `rtt`. One value, so the
+ * top document's `dataset.wpAddonSent` is a read and the sender's `rtt` is the
+ * background's own - never a second clock in the page (D1).
+ */
+export const REPORTS_KIND = 'wpAddonRoom:reports'
+
+export interface ReportsMessage {
+  kind: typeof REPORTS_KIND
+  /** Report frames sent since this room was joined. The clock's pings are not counted. */
+  sent: number
+  /** The last `pong`'s round trip in millis, or null before the first answer. */
+  rtt: number | null
+}
+
+export function reportsMessage(sent: number, rtt: number | null): ReportsMessage {
+  return { kind: REPORTS_KIND, sent, rtt }
+}
+
+export function isReportsMessage(message: unknown): message is ReportsMessage {
+  if (typeof message !== 'object' || message === null) return false
+  const frame = message as Partial<ReportsMessage>
+  if (frame.kind !== REPORTS_KIND) return false
+  if (typeof frame.sent !== 'number' || !Number.isFinite(frame.sent)) return false
+  return frame.rtt === null || (typeof frame.rtt === 'number' && Number.isFinite(frame.rtt))
+}
 
 /**
  * Whether a `JoinTarget` is the one the app's parser builds: the address and

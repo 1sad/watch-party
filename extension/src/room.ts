@@ -35,6 +35,7 @@ import {
   type ErrorCode,
   type HelloFrame,
   type PongFrame,
+  type ReportFrame,
   type ServerFrame,
   type WelcomeFrame,
   type WireMember,
@@ -196,6 +197,7 @@ export type RoomEvent =
   | { type: 'seated'; selfId: string; code: string; members: WireMember[]; chat: ChatMessage[] }
   | { type: 'members'; members: WireMember[] }
   | { type: 'chat'; message: ChatMessage }
+  | { type: 'clock'; rtt: number }
   | { type: 'refused'; code: ErrorCode; sentence: string }
   | { type: 'lost'; sentence: string }
 
@@ -264,6 +266,7 @@ export class RoomClient {
   private retry: unknown = null
   /** The one reconnect this ticket allows; a `welcome` earns it back. */
   private reconnects = 1
+  private reports = 0
   private stopped = false
 
   constructor(options: RoomClientOptions) {
@@ -297,6 +300,21 @@ export class RoomClient {
     return appAuthorityNow(this.now(), this.estimate)
   }
 
+  /** The clock's last answer, millis: what a `report` carries as its `rtt` (T209). */
+  get rtt(): number {
+    return this.estimate.rtt
+  }
+
+  /** Whether any `pong` has been accepted: a report before one carries no real round trip. */
+  get answered(): boolean {
+    return this.estimate.samples > 0
+  }
+
+  /** How many `report` frames this connection has sent. The clock's pings are not counted. */
+  get reportsSent(): number {
+    return this.reports
+  }
+
   /** Read the seat and the clock back, then dial the room's one listener. */
   async start(): Promise<void> {
     this.stopped = false
@@ -312,6 +330,19 @@ export class RoomClient {
     const trimmed = text.trim()
     if (trimmed === '' || this.seat === null) return false
     return this.send({ type: 'chat', text: trimmed })
+  }
+
+  /**
+   * §5's `report`, already built by the page's sender (`extension/src/report.ts`)
+   * and copied to its five numbers by the background. False when there is no
+   * seat to report as, or no socket to report on - a report is never buffered
+   * and replayed, because a stale position is worse than none.
+   */
+  sendReport(frame: ReportFrame): boolean {
+    if (this.seat === null) return false
+    if (!this.send(frame)) return false
+    this.reports += 1
+    return true
   }
 
   /** Leave: close the socket, clear the timers, and reconnect to nothing. */
@@ -436,6 +467,9 @@ export class RoomClient {
     if (sample === null) return
     this.estimate = estimateOffset(sample, this.estimate)
     void this.store.set(CLOCK_KEY, clockRecord(this.target.code, this.estimate))
+    // T209: the page's sender reads its `rtt` from here - one clock, in the
+    // background (D3), never a second one in the page.
+    this.emit({ type: 'clock', rtt: this.estimate.rtt })
   }
 
   /**

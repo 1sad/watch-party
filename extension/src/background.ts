@@ -7,14 +7,17 @@
  * keeps the one view they are painted from.
  *
  * The bridge is a long-lived `Port` per page (D3, `chrome.runtime.connect`),
- * carrying two verbs from the page - join, say something - and the whole
- * `RoomView` back on every change. A page that loads into a room already joined
- * is painted from that same view, which is what makes a reload keep the room.
+ * carrying three verbs from the page - join, say something, report (T209) - and
+ * the whole `RoomView` back on every change. A page that loads into a room
+ * already joined is painted from that same view, which is what makes a reload
+ * keep the room.
  *
  * The safety claim this ticket makes: the add-on dials only the address the
  * friend pasted (`isJoinTarget` refuses anything the parser would not build),
- * sends only `hello`, `ping` and `chat`, and stores the seat's four values plus
- * the clock's offset - nothing else leaves the machine.
+ * sends only `hello`, `ping`, `chat` and `report`, and stores the seat's four
+ * values plus the clock's offset - nothing else leaves the machine. A `report`
+ * is a measurement the sidecar cannot move the room with, and the five numbers
+ * are copied out of the page's frame one by one (`sanitiseReport`).
  */
 import {
   chromeStore,
@@ -26,6 +29,7 @@ import {
 import {
   emptyView,
   isJoinTarget,
+  reportsMessage,
   ROOM_PORT,
   VIEW_CHAT_MAX,
   viewMessage,
@@ -33,6 +37,7 @@ import {
   type RoomView,
   type RoomViewMessage,
 } from './bridge.ts'
+import { sanitiseReport } from './report.ts'
 import type { ChatMessage, WireMember } from '../../src/shared/protocol.ts'
 import type { JoinTarget } from '../../src/ui/join.ts'
 
@@ -75,7 +80,20 @@ export function viewForChat(message: ChatMessage): RoomViewMessage {
 
 /** Paint every page that is listening. One value, so no page can disagree. */
 function publish(): void {
-  const message = viewMessage(view)
+  sendToPorts(viewMessage(view))
+}
+
+/**
+ * T209's second value: how many report frames went on the wire, and the clock's
+ * last answer. The top document writes the first into
+ * `dataset.wpAddonSent` (a read, not an argument) and the elected frame's
+ * sender takes the second as its `rtt`.
+ */
+function publishReports(): void {
+  sendToPorts(reportsMessage(client?.reportsSent ?? 0, client !== null && client.answered ? client.rtt : null))
+}
+
+function sendToPorts(message: unknown): void {
   for (const port of ports) {
     try {
       port.postMessage(message)
@@ -113,6 +131,11 @@ export function applyRoomEvent(event: RoomEvent): void {
     case 'chat':
       view = { ...view, messages: [...view.messages, viewForChat(event.message)].slice(-VIEW_CHAT_MAX) }
       break
+    case 'clock':
+      // Not a change to the view: the page's sender needs the round trip, and
+      // nothing the panel shows depends on it.
+      publishReports()
+      return
     case 'refused':
       // A bad_room is not a member: nothing is seated, and the panel keeps the
       // app's own sentence beside the join box it came from.
@@ -138,10 +161,11 @@ export function joinRoom(target: JoinTarget, name: string): void {
   })
   view = { ...emptyView(), code: target.code }
   publish()
+  publishReports()
   void client.start()
 }
 
-/** The two things a page may ask for. Anything else is ignored, like an unknown frame. */
+/** What a page may ask for. Anything else is ignored, like an unknown frame. */
 function handleRequest(message: unknown): void {
   if (typeof message !== 'object' || message === null) return
   const request = message as RoomRequest
@@ -150,6 +174,13 @@ function handleRequest(message: unknown): void {
     return
   }
   if (request.type === 'chat' && typeof request.text === 'string') client?.sendChat(request.text)
+  if (request.type === 'report') {
+    // The five numbers and nothing else: a page cannot reach the room through
+    // this path with anything but a measurement (T209's Safety line).
+    const frame = sanitiseReport(request.frame)
+    if (frame === null) return
+    if (client?.sendReport(frame) === true) publishReports()
+  }
 }
 
 // Registered at the top level so a woken service worker answers a connecting
@@ -163,6 +194,7 @@ runtime?.onConnect.addListener((port: PortLike) => {
   port.onMessage.addListener(handleRequest)
   try {
     port.postMessage(viewMessage(view))
+    port.postMessage(reportsMessage(client?.reportsSent ?? 0, client !== null && client.answered ? client.rtt : null))
   } catch {
     ports.delete(port)
   }

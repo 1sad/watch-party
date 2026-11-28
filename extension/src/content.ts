@@ -34,8 +34,17 @@
  * painted from the whole `RoomView` the background answers with. A refusal is
  * printed from the app's own table - `ERROR_SENTENCES[error.code]` - so the
  * add-on never invents a sentence of its own.
+ *
+ * T209 adds the third verb, `report`: while the film plays, the frame that owns
+ * the elected element sends §5's measurement every `REPORT_INTERVAL_MS` (the
+ * app's own constant, imported by `report.ts`). The election is the top frame's,
+ * so it tells each frame whether the winner is its own (`ELECTED_KIND`), and
+ * exactly one sender on the page holds an element. `dataset.wpAddonSent` counts
+ * those report frames and nothing else - not the clock's pings - and is written
+ * on the top document from the background's own count, so the live check reads
+ * a value rather than believing one.
  */
-import { electFilm, type FrameVideos, type FrameVideo } from './election.ts'
+import { electFilm, type ElectedFilm, type FrameVideos, type FrameVideo } from './election.ts'
 import {
   clampPosition,
   defaultPosition,
@@ -49,7 +58,8 @@ import {
 } from './panel.ts'
 import { PLAYER_REPORT_TTL_MS } from '../../src/shared/player.ts'
 import { readJoinLink } from '../../src/ui/join.ts'
-import { isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
+import { isReportsMessage, isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
+import { ReportSender } from './report.ts'
 
 // Stamped in by `scripts/build-addon.mjs` from package.json, so the marker and
 // the manifest never carry two different versions.
@@ -64,8 +74,12 @@ export const version: string = typeof __WP_ADDON_VERSION__ === 'string' ? __WP_A
 /** The one message shape a frame posts to the top window (D4). */
 export const CANDIDATES_KIND = 'wpAddonFilm:candidates'
 
-/** How often a frame reports: section 10.1's "about 1 s", which is the poll. */
-export const REPORT_INTERVAL_MS = 1000
+/**
+ * How often a frame looks for the film and posts what it sees: section 10.1's
+ * "about 1 s", which is the poll. The room's own cadence is different and is the
+ * app's constant (`REPORT_INTERVAL_MS`, 3 s, imported by `report.ts`).
+ */
+export const POLL_INTERVAL_MS = 1000
 
 /** What a frame posts. Deliberately only what the election reads. */
 export interface CandidatesMessage {
@@ -121,9 +135,40 @@ export function boot(addonVersion: string = version): void {
 /**
  * The top document's memory of what each frame last said. `at` is this clock,
  * so a frame that stops reporting stops holding the election after
- * `PLAYER_REPORT_TTL_MS` - the same expiry the app's own election uses.
+ * `PLAYER_REPORT_TTL_MS` - the same expiry the app's own election uses. `source`
+ * is how the top frame answers that frame: a cross-origin frame can be posted
+ * to, even though its document cannot be read.
  */
-type FrameMemory = { frameHref: string; candidates: FrameVideo[]; at: number }
+type FrameMemory = { frameHref: string; candidates: FrameVideo[]; at: number; source: Window | null }
+
+/**
+ * The top frame's word to the frames (T209): which frame holds the elected film,
+ * and its source. A frame that is told its own href is the elected one reports;
+ * every other frame reports nothing. `frameHref` null means the page has no film
+ * at all, so a frame that was the winner lets go of it.
+ */
+export const ELECTED_KIND = 'wpAddonFilm:elected'
+
+export interface ElectedMessage {
+  kind: typeof ELECTED_KIND
+  frameHref: string | null
+  src: string | null
+}
+
+/** Shape check for what arrives on a frame's `message` event. */
+export function isElectedMessage(data: unknown): data is ElectedMessage {
+  if (typeof data !== 'object' || data === null) return false
+  const message = data as { kind?: unknown; frameHref?: unknown; src?: unknown }
+  if (message.kind !== ELECTED_KIND) return false
+  if (message.frameHref !== null && typeof message.frameHref !== 'string') return false
+  return message.src === null || typeof message.src === 'string'
+}
+
+/** The element in this document with this source, or null: what a report reads. */
+export function videoFor(src: string): HTMLVideoElement | null {
+  if (src === '') return null
+  return videosIn(document).find((video) => video.currentSrc === src || video.src === src) ?? null
+}
 
 /**
  * The top frame's side: records each frame's list, elects, and writes the one
@@ -135,6 +180,9 @@ export class FilmReporter {
   private own: FrameVideo[] = []
   private written: string | null = null
 
+  /** T209: told once per change of winner, so one frame's sender follows it. */
+  onWinner: ((winner: ElectedFilm | null) => void) | null = null
+
   /** Record the top document's own candidates: depth 0. */
   reportOwn(candidates: FrameVideo[]): void {
     this.own = candidates
@@ -142,12 +190,13 @@ export class FilmReporter {
   }
 
   /** Record a frame's report (`CandidatesMessage`), keyed by its own href. */
-  report(message: CandidatesMessage, now: number = Date.now()): void {
+  report(message: CandidatesMessage, source: Window | null = null, now: number = Date.now()): void {
     if (typeof message.frameHref !== 'string' || !Array.isArray(message.candidates)) return
     this.frames.set(message.frameHref, {
       frameHref: message.frameHref,
       candidates: message.candidates,
       at: now,
+      source,
     })
     this.elect(now)
   }
@@ -174,6 +223,25 @@ export class FilmReporter {
     if (next === this.written) return
     this.written = next
     document.documentElement.dataset.wpAddonFilm = next
+    this.onWinner?.(winner)
+    this.broadcast(winner)
+  }
+
+  /** Tell every frame that has spoken which film won, so one of them reports it. */
+  private broadcast(winner: ElectedFilm | null): void {
+    const message: ElectedMessage = {
+      kind: ELECTED_KIND,
+      frameHref: winner === null ? null : winner.frameHref,
+      src: winner === null ? null : winner.src,
+    }
+    for (const frame of this.frames.values()) {
+      if (frame.source === null) continue
+      try {
+        frame.source.postMessage(message, '*')
+      } catch (error) {
+        // A frame the page sandboxed away: it simply never reports.
+      }
+    }
   }
 }
 
@@ -788,8 +856,7 @@ export class Panel {
   }
 }
 
-/** Whether this document already carries a panel: it appears once. */
-export function existingPanel(root: Document = document): HTMLElement | null {
+/** Whether this document already carries a panel: it appears once. */export function existingPanel(root: Document = document): HTMLElement | null {
   return root.querySelector(PANEL_HOST_TAG)
 }
 
@@ -825,36 +892,70 @@ export function applyView(panel: Panel, view: RoomView): void {
 }
 
 /**
- * The bridge to the background (D3): one long-lived `Port`, two verbs out, the
- * room's view in. The address is read by the app's own parser here - the panel
- * hands over the text a person pasted, and a link the parser refuses never
- * reaches the background at all.
+ * The bridge to the background (D3): one long-lived `Port`, three verbs out
+ * (join, say something, and T209's `report`), the room's view and its report
+ * count in. The address is read by the app's own parser here - the panel hands
+ * over the text a person pasted, and a link the parser refuses never reaches
+ * the background at all.
+ *
+ * A frame without a panel (every frame that is not the top document) still
+ * connects, because the elected film may be in it and its report needs a way out.
  */
-export function connectRoom(panel: Panel, runtime: ChromeRuntime | null = chromeRuntime()): void {
+export interface RoomBridgeHost {
+  panel: Panel | null
+  sender: ReportSender | null
+}
+
+export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null = chromeRuntime()): void {
   if (runtime === null) return
   const port = runtime.connect({ name: ROOM_PORT })
+  const panel = host.panel
+  const sender = host.sender
 
-  panel.onJoin = (address: string, name: string): void => {
-    const reading = readJoinLink(address)
-    if (reading.kind === 'refused') {
-      panel.setSentence(reading.sentence)
-      return
+  if (panel !== null) {
+    panel.onJoin = (address: string, name: string): void => {
+      const reading = readJoinLink(address)
+      if (reading.kind === 'refused') {
+        panel.setSentence(reading.sentence)
+        return
+      }
+      panel.setSentence(null)
+      port.postMessage({ type: 'join', target: reading.target, name })
     }
-    panel.setSentence(null)
-    port.postMessage({ type: 'join', target: reading.target, name })
+    panel.onSend = (text: string): void => {
+      port.postMessage({ type: 'chat', text })
+    }
   }
-  panel.onSend = (text: string): void => {
-    port.postMessage({ type: 'chat', text })
+
+  if (sender !== null) {
+    sender.onSend = (frame): void => {
+      port.postMessage({ type: 'report', frame })
+    }
+    // The cadence runs in every frame; a frame that was never told the winner is
+    // its own has no film to read and sends nothing.
+    sender.start()
   }
 
   port.onMessage.addListener((message: unknown) => {
-    if (isViewMessage(message)) applyView(panel, message.view)
+    if (isViewMessage(message)) {
+      if (panel !== null) applyView(panel, message.view)
+      return
+    }
+    if (isReportsMessage(message)) {
+      // The clock's answer, for the one frame that reports; and the count the
+      // top document carries as `dataset.wpAddonSent` (T209).
+      sender?.setRtt(message.rtt)
+      if (isTopFrame()) document.documentElement.dataset.wpAddonSent = String(message.sent)
+    }
   })
   port.onDisconnect.addListener(() => {
     // The background went away (a worker restart is session 2's, D9). The
     // panel keeps what it shows and stops answering; nothing is invented here.
-    panel.onJoin = null
-    panel.onSend = null
+    if (panel !== null) {
+      panel.onJoin = null
+      panel.onSend = null
+    }
+    if (sender !== null) sender.onSend = null
   })
 }
 
@@ -866,20 +967,43 @@ export function run(): void {
   boot()
   const top = isTopFrame()
   const reporter = top ? new FilmReporter() : null
+  // Every frame has one: the elected film is only ever in one of them, and the
+  // top frame is what says which (`ELECTED_KIND`).
+  const sender = new ReportSender({ find: videoFor })
+
+  if (top) {
+    // Nothing has been sent yet; a read before the first report says 0 rather
+    // than undefined (T209's live check reads this twice).
+    document.documentElement.dataset.wpAddonSent = '0'
+  }
+
+  window.addEventListener('message', (event: MessageEvent) => {
+    if (reporter !== null && isCandidatesMessage(event.data)) {
+      reporter.report(event.data, event.source === null ? null : (event.source as Window))
+      return
+    }
+    if (isElectedMessage(event.data) && event.data.frameHref === location.href) {
+      sender.setFilm(event.data.src === null ? null : { src: event.data.src })
+    }
+  })
 
   if (reporter !== null) {
-    window.addEventListener('message', (event: MessageEvent) => {
-      if (isCandidatesMessage(event.data)) reporter.report(event.data)
-    })
+    // The top document's own winner never takes the postMessage route.
+    reporter.onWinner = (winner: ElectedFilm | null): void => {
+      sender.setFilm(winner !== null && winner.frameHref === location.href ? { src: winner.src } : null)
+    }
     if (existingPanel() === null) {
       currentPanel = new Panel()
       // The panel is the way in (D5), so the room's own bridge comes with it.
-      connectRoom(currentPanel)
+      connectRoom({ panel: currentPanel, sender })
     }
     // A window that grew or shrank keeps the panel on the screen (the ticket's "clamped").
     window.addEventListener('resize', () => {
       if (currentPanel !== null) currentPanel.place(currentPanel.positionNow)
     })
+  } else {
+    // A subframe: no panel, but its film may be the one the room hears about.
+    connectRoom({ panel: null, sender })
   }
 
   const tick = (): void => {
@@ -891,7 +1015,7 @@ export function run(): void {
   }
 
   tick()
-  setInterval(tick, REPORT_INTERVAL_MS)
+  setInterval(tick, POLL_INTERVAL_MS)
 }
 
 // A content script runs as soon as it is injected; the guard is only so that
