@@ -327,6 +327,24 @@ export function shouldStepBack(facts: StepBackFacts, delayMs: number = STEP_BACK
 }
 
 /**
+ * Whether `focused` is the entry field (T224c).
+ *
+ * The step-back's "focused" fact is **the entry field's** focus and nothing
+ * else: that is what 224's rule says ("while the entry field has focus or text
+ * in it"), and what the person's typing is in. Asking "is anything focused in
+ * the panel's shadow root" instead was the live fault (224c, found in the phase
+ * review): Chrome leaves a pressed button focused, so after one Pin or Send
+ * every idle tick read focused and re-armed, and the panel never stepped back
+ * again for the session - which also made unpinning unable to let it step back.
+ *
+ * `active` is `shadowRoot.activeElement` (null when nothing in the panel has
+ * focus); `entry` is the panel's own input.
+ */
+export function entryFocused(active: Element | null | undefined, entry: Element): boolean {
+  return active === entry
+}
+
+/**
  * What the minimal overlay shows when a whole list arrives (T224): only the
  * messages that are new since the panel last painted, capped at `MINIMAL_MAX`.
  *

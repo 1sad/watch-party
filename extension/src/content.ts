@@ -93,6 +93,7 @@ import {
   defaultPosition,
   drawsPanel,
   ensureHostHome,
+  entryFocused,
   FALLBACK_SIZE,
   hostHomeOf,
   minimalMessages,
@@ -113,6 +114,7 @@ import { PLAYER_REPORT_TTL_MS, reportIsNewer, type FrameReport } from '../../src
 import { readJoinLink, UNREACHABLE_ROOM } from '../../src/ui/join.ts'
 import {
   isPanelHomeMessage,
+  isPinMessage,
   isReportsMessage,
   isRoomFrameMessage,
   isSnapshotMessage,
@@ -882,6 +884,13 @@ export class Panel {
   onJoin: ((address: string, name: string) => void) | null = null
   /** What Send does with the typed message. Set by the bridge. */
   onSend: ((text: string) => void) | null = null
+  /**
+   * What the pin press does beyond this panel (T224c). One pressed pin is the
+   * session's, and the other document cannot hear this one (D3), so the bridge
+   * carries it to the background and the answer comes back to every document.
+   * Absent (a bare `Panel` in a test) the pin is still this panel's own.
+   */
+  onPin: ((pinned: boolean) => void) | null = null
 
   private readonly shadow: ShadowRoot
   private readonly log: HTMLOListElement
@@ -971,7 +980,12 @@ export class Panel {
     this.pin = element('button', 'wp-pin', 'Pin')
     this.pin.type = 'button'
     this.pin.title = 'Keep the chat on screen'
-    this.pin.addEventListener('click', () => this.setPinned(!this.pinned))
+    this.pin.addEventListener('click', () => {
+      this.setPinned(!this.pinned)
+      // T224c: the press is the session's, not this document's - the bridge
+      // sends it to the background, which answers every document (ADR-059).
+      this.onPin?.(this.pinned)
+    })
     const collapse = element('button', 'wp-collapse', '-')
     collapse.type = 'button'
     collapse.setAttribute('aria-label', 'Hide the chat')
@@ -1295,14 +1309,16 @@ export class Panel {
    */
   private stepBackNow(): void {
     this.stepTimer = null
-    const active = this.shadow.activeElement
-    const focused = active !== null && active !== undefined
+    // The fact is the **entry field's** focus, not "anything focused here"
+    // (T224c): Chrome leaves a pressed button focused, and asking the wider
+    // question let one Pin or Send hold the panel whole for the session.
+    const focused = entryFocused(this.shadow.activeElement, this.input)
     // The ticket's rule is the entry field: focus blocks a step back, and so does
-    // text in it (a person who typed half a message has not finished). The join
-    // box is covered by focus while it is being filled; its values are not read
-    // here, because a prefilled address or one left behind by a join is text
-    // nobody is typing and must not hold the panel open for the session (found
-    // live, ticket 224).
+    // text in it (a person who typed half a message has not finished). Typing in
+    // the join box counts too, but as interaction (`watchActivity` restarts the
+    // clock on `focusin`/`input`), not as the focus fact: a prefilled address or
+    // one left behind by a join is text nobody is typing and must not hold the
+    // panel open for the session (found live, ticket 224).
     const typed = this.input.value.trim() !== ''
     if (!shouldStepBack({ pinned: this.pinned, pointer: this.pointer, focused, typed, idleMs: this.idleMs }, this.idleMs)) {
       // Still busy: ask again in one idle period rather than on every event.
@@ -1656,6 +1672,28 @@ export class Panel {
 let framePanel: Panel | null = null
 
 /**
+ * The session's pin as this document last heard it (T224c, ADR-059).
+ *
+ * The top document and the fullscreen frame cannot reach each other (D3), so the
+ * one value lives in the background and arrives here on the port. It is kept
+ * even while no panel is drawn, because a frame's panel is built when the frame
+ * is named the home - which can be after the press - and it must come up
+ * obeying the session rather than guessing "not pinned" (the fault 224c fixes).
+ */
+let sessionPin = false
+
+/**
+ * Take the background's word on the session's pin (T224c): whichever panel this
+ * document draws obeys it. A message, not a press, so nothing is sent back out
+ * (`Panel.onPin` is what a press does).
+ */
+export function applyPin(pinned: boolean): void {
+  sessionPin = pinned
+  currentPanel?.setPinned(pinned)
+  framePanel?.setPinned(pinned)
+}
+
+/**
  * This frame's way out to the background, while its port is open (T223). Set by
  * `connectRoom`, cleared when the worker goes away - a claim that could not be
  * sent is simply sent again on the next tick (`reportPanelHome`).
@@ -1740,6 +1778,9 @@ export function applyPanelHome(home: string | null): void {
 function showFramePanel(): void {
   if (framePanel !== null) return
   framePanel = new Panel({ store: null })
+  // T224c: the panel built in the fullscreen frame obeys the session's pin, not
+  // a fresh `false` - a pin pressed in the top document is the same session.
+  framePanel.setPinned(sessionPin)
   // The guard installed at `document_start` answers for this panel from now on
   // (T211b, reused - not a second guard: `keys.ts` owns the one listener).
   guardPanel = framePanel
@@ -1909,6 +1950,12 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
       panel.onSend = (text: string): void => {
         openPort()?.postMessage({ type: 'chat', text })
       }
+      // T224c: a pressed pin is the session's. The panel has already shown it in
+      // this document; the background is how the other document hears it, and
+      // its answer is what every document - this one included - then obeys.
+      panel.onPin = (pinned: boolean): void => {
+        openPort()?.postMessage({ type: 'pin', pinned })
+      }
     }
     return panel
   }
@@ -1932,6 +1979,11 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
         applyPanelHome(message.home)
         const built = panelNow()
         if (built !== null && lastView !== null) applyView(built, lastView)
+        return
+      }
+      if (isPinMessage(message)) {
+        // T224c / ADR-059: the session's pin, whichever document pressed it.
+        applyPin(message.pinned)
         return
       }
       if (isReportsMessage(message)) {

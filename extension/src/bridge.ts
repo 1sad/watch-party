@@ -82,7 +82,8 @@ export function isViewMessage(message: unknown): message is ViewMessage {
  * T223 adds the fourth, which is not a room verb at all: one frame's word on
  * whether this document owns the fullscreen element, and (in the top document)
  * whether that element is a frame - so the background can name the one document
- * that draws the panel (ADR-059).
+ * that draws the panel (ADR-059). T224c adds the fifth with the same shape: the
+ * panel's pin, which is the session's rather than one document's.
  */
 export type RoomRequest =
   | { type: 'join'; target: JoinTarget; name: string }
@@ -99,6 +100,13 @@ export type RoomRequest =
     /** The address of the frame the fullscreen element is; the top document only. */
     frame: string | null
   }
+  /**
+   * T224c: the pin, as one document pressed it. ADR-059 says the toggle chooses
+   * for **the session**, and the top document and a fullscreen frame cannot talk
+   * to each other (D3), so the press travels here and the background answers
+   * every document with one value (`PIN_KIND` below).
+   */
+  | { type: 'pin'; pinned: boolean }
 
 /**
  * What the background tells its pages about reports (T209): how many report
@@ -151,6 +159,35 @@ export function isPanelHomeMessage(message: unknown): message is PanelHomeMessag
   const frame = message as { kind?: unknown; home?: unknown }
   if (frame.kind !== PANEL_HOME_KIND) return false
   return frame.home === null || typeof frame.home === 'string'
+}
+
+/**
+ * The session's pin (T224c, ADR-059): one value, held by the background and sent
+ * to every frame of every page, so the document that draws the panel obeys the
+ * press whether it was made in the top document or in the fullscreen frame.
+ *
+ * It lives beside the panel-home message because it is the same kind of fact:
+ * the two documents cannot reach each other (D3), so the worker is where their
+ * one shared answer lives. It is not stored (215's storage holds the seat, not
+ * the panel): a reload is a fresh session, as ADR-059's "for the session" says.
+ */
+export const PIN_KIND = 'wpAddonRoom:pin'
+
+export interface PinMessage {
+  kind: typeof PIN_KIND
+  /** Whether the panel stays on screen for the rest of the session. */
+  pinned: boolean
+}
+
+export function pinMessage(pinned: boolean): PinMessage {
+  return { kind: PIN_KIND, pinned }
+}
+
+export function isPinMessage(message: unknown): message is PinMessage {
+  if (typeof message !== 'object' || message === null) return false
+  const frame = message as { kind?: unknown; pinned?: unknown }
+  if (frame.kind !== PIN_KIND) return false
+  return typeof frame.pinned === 'boolean'
 }
 
 /**

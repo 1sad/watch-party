@@ -55,6 +55,7 @@ import {
   emptyView,
   isJoinTarget,
   panelHomeMessage,
+  pinMessage,
   reportsMessage,
   roomFrameMessage,
   snapshotMessage,
@@ -140,6 +141,16 @@ let store: AddonStore | null = null
  */
 let panelHome: string | null = null
 
+/**
+ * The session's pin (T224c, ADR-059): whether the panel stays on screen instead
+ * of stepping back. One value for the page, not one per document - the top
+ * document and the fullscreen frame cannot talk to each other (D3), so a pin
+ * pressed in either has to be carried here for the other to obey. It is the same
+ * place and the same shape as `panelHome`, and like it, in memory only: a reload
+ * is a fresh session ("for the session", ADR-059), so nothing is stored.
+ */
+let panelPinned = false
+
 /** One document's own word on where it is (T223): the token, and the address it claimed. */
 export interface DocumentClaim {
   token: string
@@ -220,6 +231,19 @@ function settlePanelHome(): void {
 /** Tell every page of every frame which document draws the panel (T223). */
 function publishPanelHome(): void {
   sendToPorts(panelHomeMessage(panelHome))
+}
+
+/** Tell every page of every frame whether the panel is pinned (T224c). */
+function publishPin(): void {
+  sendToPorts(pinMessage(panelPinned))
+}
+
+/**
+ * The pin the whole page obeys (T224c), for the test that says it is one value
+ * and for nothing else: the documents learn it from `PIN_KIND`, not from here.
+ */
+export function panelPin(): boolean {
+  return panelPinned
 }
 
 function addonStore(): AddonStore {
@@ -542,6 +566,16 @@ export function handleRequest(message: unknown, from: PortLike | null = null): R
     settlePanelHome()
     return null
   }
+  if (request.type === 'pin' && typeof request.pinned === 'boolean') {
+    // T224c / ADR-059: the pin is the session's, not one document's - whichever
+    // panel renders obeys this one value. Only a change is published, so a
+    // document that pressed the same button twice costs nothing.
+    if (request.pinned !== panelPinned) {
+      panelPinned = request.pinned
+      publishPin()
+    }
+    return null
+  }
   if (request.type === 'chat' && typeof request.text === 'string') client?.sendChat(request.text)
   if (request.type === 'report') {
     // The five numbers and nothing else: a page cannot reach the room through
@@ -587,6 +621,10 @@ runtime?.onConnect.addListener((port: PortLike) => {
     // T223: a frame that connects into a page that is already fullscreen is told
     // which document draws the panel, exactly as a newly woken worker tells it.
     port.postMessage(panelHomeMessage(panelHome))
+    // T224c: and whether the panel is pinned - a frame that becomes the panel's
+    // home after the press (or after a worker woke up) gets the session's pin on
+    // the way in, so it does not have to guess.
+    port.postMessage(pinMessage(panelPinned))
     // 220: a page that connects into a room this worker already holds gets the
     // room's playback with it. 218's navigation is the case that needs it: the
     // new document was not there for the `welcome`, so without this it would sit

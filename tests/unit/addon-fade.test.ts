@@ -12,6 +12,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  entryFocused,
   MINIMAL_MAX,
   minimalMessages,
   shouldStepBack,
@@ -49,6 +50,36 @@ test('a pointer over the panel keeps it whole', () => {
 
 test('the entry field having focus keeps it whole', () => {
   assert.equal(shouldStepBack({ ...IDLE, focused: true }), false)
+})
+
+/**
+ * T224c: the focused fact is **the entry field's** focus, nothing else.
+ *
+ * The live fault (224c, found in the phase review): a press in the panel leaves
+ * its button focused in Chrome, and the panel asked "is anything focused in the
+ * shadow root". So after one Pin (or Send) every idle tick read `focused: true`
+ * and re-armed - the panel never stepped back again for the session, which made
+ * 224's "unpinning lets it step back" impossible. `entryFocused` is the one
+ * reading; these two cases are the two sides of it.
+ */
+const BUTTON = { tagName: 'BUTTON' } as unknown as Element
+const ENTRY = { tagName: 'INPUT' } as unknown as Element
+
+test('a pressed button is not the entry field, so the panel steps back (T224c)', () => {
+  const focused = entryFocused(BUTTON, ENTRY)
+  assert.equal(focused, false)
+  assert.equal(shouldStepBack({ ...IDLE, focused }), true)
+})
+
+test('the entry field itself, and text left in it, hold the panel (T224c)', () => {
+  assert.equal(entryFocused(ENTRY, ENTRY), true)
+  assert.equal(shouldStepBack({ ...IDLE, focused: entryFocused(ENTRY, ENTRY) }), false)
+  assert.equal(shouldStepBack({ ...IDLE, focused: false, typed: true }), false)
+})
+
+test('nothing focused in the panel is not the entry field (T224c)', () => {
+  assert.equal(entryFocused(null, ENTRY), false)
+  assert.equal(entryFocused(undefined, ENTRY), false)
 })
 
 test('text in a field keeps it whole even after the field lost focus', () => {
