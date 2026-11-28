@@ -66,7 +66,7 @@ test('the add-on asks for <all_urls> and storage and nothing else', () => {
   assert.deepEqual(chrome.host_permissions, ['<all_urls>'], 'host_permissions must be exactly ["<all_urls>"]')
 })
 
-test('the content script runs in every frame, idle, on every page', () => {
+test('the content script runs in every frame, at document_start, on every page', () => {
   for (const [which, manifest] of [['Chrome', chrome], ['Firefox', firefox]] as const) {
     const script = manifest.content_scripts?.[0]
     assert.ok(script, `${which} must carry one content_scripts entry`)
@@ -74,7 +74,12 @@ test('the content script runs in every frame, idle, on every page', () => {
     assert.deepEqual(script.js, ['content.js'], `${which}'s content script must be content.js`)
     // D4: every frame runs the bridge, so a film inside an iframe is reachable.
     assert.equal(script.all_frames, true, `${which}'s content script must run in all frames`)
-    assert.equal(script.run_at, 'document_idle', `${which}'s content script must run at document_idle`)
+    // T211b: `document_start` is what puts the panel's window-capture key guard
+    // ahead of the page's own window-capture shortcut listener. Listener order
+    // within one target is registration order, so an idle script would be
+    // second and the fixture's window-capture row would fill with the panel's
+    // typing. The panel itself still waits for `documentElement`.
+    assert.equal(script.run_at, 'document_start', `${which}'s content script must run at document_start`)
     // Deliberately absent (spec section 10's sketch still lists it): an
     // about:blank frame has no film, so injecting into one gains nothing.
     assert.equal(

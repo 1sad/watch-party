@@ -21,10 +21,11 @@
  * T207 adds the panel: one host element in the top document, one shadow root,
  * one constructed stylesheet (never a `<style>` element - a strict page CSP
  * blocks inline styles without saying so), the room's chat as a list, an input
- * and a Send button. It keeps its own keyboard: the input's `keydown`/`keyup`/
- * `keypress` are stopped in the capture phase, so a page that binds space or a
- * letter on `document` never sees a message being typed (R19). The panel takes
- * no focus on load; a click is what focuses the input.
+ * and a Send button. It keeps its own keyboard: one capture listener per key
+ * event on `window` (T211b - `keys.ts`), so a page that binds a letter, space or
+ * an arrow on `window` or `document` in either phase never sees a message being
+ * typed (R19). The panel takes no focus on load; a click is what focuses the
+ * input.
  *
  * T208 makes the panel the way into a room (D5: no toolbar popup, the panel is
  * the door). It gains a join box - paste the room's link, type a name, press
@@ -58,6 +59,12 @@
  * host as they leave it, so reading the chat cannot pause or seek the film
  * (R19's other half). `dataset.wpAddonFullscreen` reads `off` | `in` |
  * `unpainted` on the top document, so a check can see which of the three it got.
+ *
+ * T211b closes the hole T207 left in the keyboard guard: the stop moved from the
+ * shadow container and the input to one capture listener per key type on
+ * `window` (`keys.ts`), which is first on a key event's path. Enter-to-send and
+ * Escape-to-collapse live in that same listener, before the stop, because a stop
+ * at `window` runs before any handler on the input itself.
  */
 import { electFilm, type ElectedFilm, type FrameVideos, type FrameVideo } from './election.ts'
 import {
@@ -76,6 +83,7 @@ import { readJoinLink } from '../../src/ui/join.ts'
 import { isReportsMessage, isRoomFrameMessage, isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
 import { ReportSender } from './report.ts'
 import { ObeyPlayer } from './obey.ts'
+import { installKeyGuard, pathHasHost } from './keys.ts'
 
 // Stamped in by `scripts/build-addon.mjs` from package.json, so the marker and
 // the manifest never carry two different versions.
@@ -704,7 +712,6 @@ export class Panel {
     panel.append(this.head, body)
     this.shadow.append(panel, bubble)
 
-    this.swallowKeys(panel)
     this.swallowPointer()
     this.makeDraggable()
 
@@ -830,6 +837,7 @@ export class Panel {
   /** Take the panel out of the page; the page keeps everything else. */
   destroy(): void {
     document.removeEventListener('fullscreenchange', this.onFullscreenChange)
+    if (guardPanel === this) guardPanel = null
     this.host.remove()
   }
 
@@ -853,26 +861,31 @@ export class Panel {
   }
 
   /**
-   * The panel's keyboard is the panel's (R19). `keydown`, `keyup` and `keypress`
-   * are stopped in the **capture** phase, on the shadow's own container first and
-   * on the input itself as the second line, so the event never leaves the shadow
-   * root and a site that binds space, an arrow or a letter on `document` or on
-   * an ancestor sees nothing. The default action is untouched: the character
-   * still goes into the input.
+   * The keys the panel acts on, before the guard stops the event (T211b). `true`
+   * means the panel took the key and the default action is cancelled; `false`
+   * leaves the browser to do what a text field or a button does with it.
    *
-   * A capture listener the *page* put on `window` or `document` runs before any
-   * listener of ours can - the event path starts there - and no add-on can
-   * change that; the fixture's listener, like a site's keyboard handler, is on
-   * `document` in the bubble phase, which is what this stops.
+   * A stop at `window` runs before any handler below it - the input's own
+   * `keydown`, or the form's Enter - so Enter-to-send and Escape-to-collapse are
+   * answered here instead. The guard in `keys.ts` calls this only for the
+   * panel's own events, in the capture phase at `window`, before it stops them.
    */
-  private swallowKeys(root: HTMLElement): void {
-    const swallow = (event: Event): void => {
-      event.stopImmediatePropagation()
+  handleKey(event: Event): boolean {
+    if (event.type !== 'keydown') return false
+    const key = (event as KeyboardEvent).key
+    const target = event.target
+    // A focused button is the button's: Enter activates it as it always would.
+    if (target instanceof Element && target.closest('button') !== null) return false
+    if (key === 'Enter') {
+      if (target instanceof Node && this.joinBox.contains(target)) this.join()
+      else this.send()
+      return true
     }
-    for (const type of ['keydown', 'keyup', 'keypress']) {
-      root.addEventListener(type, swallow, true)
-      this.input.addEventListener(type, swallow, true)
+    if (key === 'Escape' || key === 'Esc') {
+      this.collapse()
+      return true
     }
+    return false
   }
 
   /**
@@ -887,8 +900,9 @@ export class Panel {
    * runs before them and would swallow the panel's own presses, leaving a panel
    * nothing can operate. The stop here runs after every one of them and before
    * `html`/`document`, which is where a site binds. A capture listener the page
-   * put on `window` or `document` itself runs first - the same limit
-   * `swallowKeys` records, and one no content script can lift.
+   * put on `window` or `document` itself runs first - the key guard (T211b)
+   * escapes that by sitting on `window`, which a press cannot do because the
+   * panel's own controls are below it.
    */
   private swallowPointer(): void {
     const swallow = (event: Event): void => {
@@ -1106,11 +1120,64 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
   })
 }
 
-/** The panel this page's script made, for the resize clamp. */
+/** The panel this page's script made, for the resize clamp and the key guard. */
 let currentPanel: Panel | null = null
+
+/**
+ * The panel the window's key guard answers for (T211b). Null until the panel is
+ * built; the guard itself is installed before the page's own scripts run, so it
+ * cannot be second on the path (`installKeyGuard`).
+ */
+let guardPanel: Panel | null = null
+
+let keyGuardInstalled = false
+
+/**
+ * Install the panel's key guard as early as this script runs (T211b). The
+ * content script runs at `document_start` (both manifests), which is before any
+ * page script, so the window-capture listener is registered before a site's own
+ * window-capture shortcut handler - dispatch order within one target is
+ * registration order, and this is the only order that closes the hole.
+ *
+ * It is installed in the top frame only: the panel is the top document's (D4).
+ * The panel does not exist yet; the guard asks for it at event time and does
+ * nothing while it is absent.
+ */
+function installPanelKeyGuard(): void {
+  if (keyGuardInstalled) return
+  keyGuardInstalled = true
+  installKeyGuard(window, {
+    isPanelEvent: (event: Event): boolean => guardPanel !== null && pathHasHost(event, guardPanel.host),
+    onPanelKey: (event: Event): boolean => guardPanel !== null && guardPanel.handleKey(event),
+  })
+}
+
+/**
+ * Run `start` once the document element exists. `document_start` is before the
+ * parser has made any element, and the panel is appended to `documentElement`
+ * (a site may replace `body`; T213 hardens that), so the panel waits for it -
+ * the guard, which needs no DOM, does not.
+ */
+function whenDocumentElement(start: () => void): void {
+  if (document.documentElement !== null) {
+    start()
+    return
+  }
+  const ready = (): void => {
+    if (document.documentElement === null) return
+    document.removeEventListener('readystatechange', ready)
+    start()
+  }
+  document.addEventListener('readystatechange', ready)
+}
 
 /** Where this script does its work, when it is running in a page. */
 export function run(): void {
+  if (isTopFrame()) installPanelKeyGuard()
+  whenDocumentElement(start)
+}
+
+function start(): void {
   boot()
   const top = isTopFrame()
   const reporter = top ? new FilmReporter() : null
@@ -1147,6 +1214,8 @@ export function run(): void {
     reporter.onWinner = follow
     if (existingPanel() === null) {
       currentPanel = new Panel()
+      // T211b: the guard installed at document_start answers for this panel now.
+      guardPanel = currentPanel
       // The panel is the way in (D5), so the room's own bridge comes with it.
       connectRoom({ panel: currentPanel, sender, obey })
     }
