@@ -133,8 +133,13 @@ timing maths lives **only** in `src/shared/` — if one of its numbers appears t
 
 The docs are honest about where they are thin:
 
-- Whether the group's home connections can accept visitors at all is **unmeasured** (E1, ADR-023). This is the
-  single largest assumption in the project.
+- Whether the group's home connections can accept visitors at all is **answered per member, not in general** (E1,
+  ADR-023, `open-questions.md` A1): the owner's own line **cannot** host (the provider NATs the whole line - UPnP works,
+  there is no public address), and a member's line **can** - the owner joined another member's room from outside that
+  host's network through the host's `watchparty://` invite, with the app, and reported it worked (2026-11-25). So the
+  host role belongs to whichever member has a normal connection, which is what the design already says. Still unrecorded:
+  whether that host's route was a router mapping or a hand-forwarded port - which decides how much work the app's own
+  reachability test (`spec.md` §14) has to do.
 - Whether an embedded browser can play these sites, with ads blocked, is **unmeasured** (E2, ADR-022).
 - The 4-second hard-seek threshold is borrowed from Syncplay, not measured for this app (`spec.md §6.3`).
 - "No interruption" when authority moves is a design argument, not a measurement (E7, R22).
