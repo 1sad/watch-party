@@ -282,6 +282,55 @@ test('a refused dial ends the retries with one line and leaves no timer', () => 
   assert.match(APP_GONE_SENTENCE, /app/)
 })
 
+test('a browser guest whose app was killed stops, and a dropped network still climbs', () => {
+  // T06a2: the case `w-t06a` measured, at the ladder's own level. A browser guest
+  // is served from the address it dials, so its refusal comes over that address
+  // and not over loopback: Chrome closed a refused dial to the machine's LAN
+  // address after 2033 ms and 2046 ms (measured on the w-t06a rig), while an
+  // address that never answers was still hanging at 8001 ms.
+  for (const elapsedMs of [2033, 2046]) {
+    assert.equal(dialFailure({ elapsedMs, online: true }), 'refused')
+  }
+
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  // The live socket closed - kill the hosting app's sidecar and this is the page's
+  // only event - so the first re-dial is armed.
+  reconnect.afterClose()
+  clock.run()
+  assert.equal(dialled, 1)
+  // The dial never landed and closed at the measured refusal latency: the app is
+  // gone, so one sentence and no timer - exactly what the guest's screen did not
+  // do at +26 s and +60 s.
+  assert.equal(reconnect.failedDial({ elapsedMs: 2046, online: true }), 'refused')
+  assert.equal(reconnect.stoppedBy(), 'app-gone')
+  assert.equal(clock.pending(), 0)
+  assert.deepEqual(clock.waits, [FIRST_RETRY_MS])
+  // Later closes find the ladder ended: no climb, no dial.
+  reconnect.afterClose()
+  assert.equal(clock.pending(), 0)
+  assert.equal(dialled, 1)
+  assert.match(APP_GONE_SENTENCE, /app/)
+
+  // M3's ladder must not regress: a dial that hung - measured at 8001 ms and still
+  // open, so a dropped link rather than a refusal - keeps climbing.
+  const blink = fakeClock()
+  let blinkDials = 0
+  const reconnecting = createReconnect(() => {
+    blinkDials += 1
+  }, blink)
+  reconnecting.afterClose()
+  blink.run()
+  assert.equal(reconnecting.failedDial({ elapsedMs: 8001, online: true }), 'timed-out')
+  assert.equal(reconnecting.stoppedBy(), null)
+  assert.equal(blink.pending(), 1)
+  assert.deepEqual(blink.waits, [500, 1000])
+})
+
 test('a timed-out dial keeps the ladder going, so a blink costs no seat', () => {
   const clock = fakeClock()
   let dialled = 0

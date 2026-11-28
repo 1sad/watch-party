@@ -75,18 +75,28 @@ export const APP_GONE_SENTENCE =
 
 /**
  * T05 / ADR-061: how a dial that never got a connection is read. A **refused**
- * dial is the app being gone: its listener closed, so the connection is refused
- * in one round trip. A **timed-out** dial is a blink - the network dropped the
- * packets and the dial hangs - and M3's ladder must keep re-dialling it (R8,
- * ticket 228), or a seat is lost to a momentary drop.
+ * dial is the app being gone: its listener closed, so the dial is answered with a
+ * refusal rather than with silence. A **timed-out** dial is a blink - the network
+ * dropped the packets and the dial hangs - and M3's ladder must keep re-dialling
+ * it (R8, ticket 228), or a seat is lost to a momentary drop.
  *
- * A thousand milliseconds is one round trip of a home line with room to spare,
- * and far short of the first retransmission of a dial that is being ignored. The
- * threshold is deliberately low: reading a slow refusal as a timeout costs one
- * more rung, while reading a timeout as a refusal would end a room that is still
- * there.
+ * A refusal is **not** instant, and how long it takes depends on the address. T06a2
+ * measured it on the `w-t06a` rig in the browser guest that showed the fault
+ * (Chrome driven by `scripts/browser-open.ps1`, 2026-11-29): a dial to a closed
+ * port on `127.0.0.1` closed after **2 ms**, the same machine's LAN address -
+ * which is the address a browser guest dials, because its page was served from
+ * there - closed after **2033 ms** and **2046 ms** on two dials, and an address
+ * that never answers at all was still hanging at **8001 ms**. The thousand
+ * milliseconds this constant held before that measurement read every guest's
+ * refusal as a timeout, so the ladder climbed for ever: that was `w-t06a`'s
+ * "Reconnecting…" at +26 s and +60 s.
+ *
+ * Four seconds is the band between them: twice the measured refusal, half the
+ * measured hang. The asymmetry still points the way it did - a refusal read as a
+ * timeout costs one more rung, while a timeout read as a refusal would end a room
+ * that is still there - so the number is kept as low as the refusal allows.
  */
-export const REFUSED_DIAL_MS = 1000
+export const REFUSED_DIAL_MS = 4000
 
 /** What one dial that never landed says (`dialFailure()`). */
 export type DialFailure = 'refused' | 'timed-out'
