@@ -13,12 +13,14 @@ and Open a file at every moment, and the room following a page's own navigation.
 its YouTube video inside the page, and the page's own narrow layout below 900 px - and its two-browser gate **passed on
 2026-11-28** (two real browsers and the owner's Android phone in one room; the two faults it found are fixed), so phase
 7 is closed;
-**M5 "Add-on" is being built** (the Chrome/Firefox extension from GitHub, no store, ADR-057) — **sessions 1 and 2 are
-done**: the rig, the build, the panel, the room and the keyboard guard (204-211), then the worker that survives going to
-sleep, page following, the panel repairing itself and the mid-film join (215-220); the two-browser gate passes three of
-its four reads on the owner's site and its fullscreen read is open, because the site fullscreens the player's
-cross-origin iframe (**ADR-059** - the panel is drawn there and steps back to new messages). The release and the docs
-pass (222, 225) come next;
+**M5 "Add-on" is built** (the Chrome/Firefox extension from GitHub, no store, ADR-057) - all four of its two-browser
+gate's reads **pass on the owner's site**: sync inside 0.118 s, typing in the panel reaching no hotkey, the panel drawn
+inside the element a cross-origin player frame fullscreens (ADR-059 - it steps back to new messages with a pin), and a
+browser without the add-on reading R54's invitation sentence. The rig, the build, the panel and the keyboard guard came
+first (204-211), then the worker that survives going to sleep, page following, the panel repairing itself and the
+mid-film join (215-220). `npm run addon:package` writes both zips beside `docs/install-addon.md` and its pictures (222);
+nothing is signed, uploaded or on a store - Firefox is unit-checked only and its signed `.xpi` needs the owner's Mozilla
+account (ADR-057);
 **M3 "the room obeys"** (ready gate, buffering, reconnects, cinema mode - 7-9 tickets) follows it. 51 and 52 are `blocked` on
 the M3 plan (the phase record the owner keeps on their machine).
 **0.5.0 is the shipped build** — its portable files are attached

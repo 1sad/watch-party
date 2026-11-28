@@ -531,7 +531,10 @@ This one function is why late joiners and stalling clients recover without extra
 | paused | snap directly |
 
 Rules: two consecutive bad reports before correcting; never correct more than once per 5 s per client; always
-restore `playbackRate = 1` afterwards.
+restore `playbackRate = 1` afterwards. **At the media's own end there is no correction**: the comparison target is
+bounded by the duration rather than by §4.5's seek bound (`duration - 0.25`), because a member standing correctly on
+the end of the film otherwise reads exactly the deadband and is snapped every few seconds for ever (ticket 221b2,
+ADR-039 amended).
 
 ### 6.4 Scheduled start
 

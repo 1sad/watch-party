@@ -318,9 +318,10 @@ fullscreen picture (read 3, after 223-224b), and a browser without the add-on st
 221b's three two-browser reads ran too, and the two correctors **did not fight** across 64 s of playing (0 seeks, 0 rate
 changes either side). `npm run addon:package` (222) builds `release/watchparty-addon-<version>-chrome.zip` and
 `-firefox.zip` beside a copy of `docs/install-addon.md` and its four pictures. **Still open:** Firefox is unit-checked
-only and its signed `.xpi` needs the owner's Mozilla account (ADR-057, D8, D14); and the one fault the reads found is the
-**app's** - at the film's end the room's expected position sits 0.25 s under the media, so the sidecar snaps that member
-every ~5.4 s (filed as 221b2, not run).
+only and its signed `.xpi` needs the owner's Mozilla account (ADR-057, D8, D14); and the one fault the reads found was the
+**app's** - at the film's end the room's comparison target sat 0.25 s under the media, so the sidecar snapped that member
+every ~5.4 s - which is **fixed and proven** in the same phase (221b2: no correction at the media's own end, BEFORE 5
+snaps / AFTER 0 over 30 s; ADR-039 amended, `spec.md` §6.3).
 
 ### M6 — Rescue and Linux
 

@@ -1,4 +1,4 @@
-﻿# Decisions
+# Decisions
 
 Each entry: what we chose, why, what we rejected, what it costs us. Numbered so later sessions can cite them
 ("per ADR-005вЂ¦"). Anything marked **unverified** is a grill target in `open-questions.md`.
@@ -1074,6 +1074,15 @@ jitter alone puts it over the line and it is rate-nudged while nothing is wrong 
 reason a person asked for. Asked how far apart two windows may be, the user answered a quarter of a second is fine.
 A quarter covers the jitter and still corrects what a real stall needs.
 
+**Amended 2026-11-28 (ticket 221b2).** The deadband has one place it must not be applied: the end of the film. The
+comparison target was clamped by §4.5's seek bound (`duration - 0.25`), so a member standing correctly on the media's
+own end read a drift of exactly 0.250 s - never inside the deadband - and the sidecar snapped it every ~5.4 s for as
+long as the room lasted (31 snaps, strikes to 104, measured on the owner's site). The rule is now: the target is bounded
+by the duration itself, and a report whose target has reached the media's end is not corrected at all. Seeking toward
+`duration - 0.25` was rejected: it is a write the page cannot make stick while its element stands on `duration`, so the
+loop would return. The deadband, the ladder's bands and every other constant are unchanged; the arithmetic lives in
+`src/shared/timing.ts` (`driftTarget`, `decideCorrection`).
+
 **Rejected.** (a) Keep 0.1 s - it is Syncplay's number, tuned for a different client measuring a different delta; here
 it fires on jitter, which costs more than the few milliseconds of accuracy it buys. (b) 0.5 s or a full second - the
 user allowed it ("it doesn't have to be perfect"), but the room then sits that far apart in normal running, and the
@@ -1913,6 +1922,15 @@ whether an OS-topmost window actually shows over it is unmeasured; it also puts 
 add-on exists to avoid. (b) Accept the fault and call chat "available in the tab" - the owner asked for chat while
 watching fullscreen, and the picture is where the group is. (c) One permanently opaque panel - it covers the film, which
 is the whole point of going fullscreen.
+
+**Amended 2026-11-28 (ticket 221b3).** "For the session" means **for as long as the worker lives**, and that is now
+written down rather than assumed: the pin is one value in the background worker's memory, so a worker the engine idles
+and a page that wakes it later come back **unpinned** - the panel steps back as it would for anyone who never pressed the
+toggle, and the press restores it. The film's own reporting keeps the worker awake while anything is playing, so what a
+person sees is a pinned panel that stays pinned through a normal evening and comes back unpinned only on a page that was
+left idle or paused. Storing the pin beside the seat was rejected: the seat stores the room's address (ticket 215) and
+is about being in a room, while the toggle is one person's view preference on one page - and D11's "never hold state only
+in memory" is about the room's state, not about a button's.
 
 **Cost.** One panel now has two possible homes, so the code must be able to build it in a frame's document with its own
 chat port, and hide the other. The rule that keeps it honest: one panel renders at a time, and the one that renders is
