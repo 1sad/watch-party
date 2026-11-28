@@ -43,6 +43,13 @@
  * those report frames and nothing else - not the clock's pings - and is written
  * on the top document from the background's own count, so the live check reads
  * a value rather than believing one.
+ *
+ * T210 adds the other direction: the frame that holds the elected element obeys
+ * the room (`obey.ts`). The background relays the room's `state` and `nudge`
+ * frames to every page with the clock estimate, and only the frame the top
+ * document named acts on them - the same signal that picks the one sender, so
+ * one element is ever moved. A press the echo set does not claim is handed back
+ * as one immediate `report` (a measurement, never a command: D1a).
  */
 import { electFilm, type ElectedFilm, type FrameVideos, type FrameVideo } from './election.ts'
 import {
@@ -58,8 +65,9 @@ import {
 } from './panel.ts'
 import { PLAYER_REPORT_TTL_MS } from '../../src/shared/player.ts'
 import { readJoinLink } from '../../src/ui/join.ts'
-import { isReportsMessage, isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
+import { isReportsMessage, isRoomFrameMessage, isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
 import { ReportSender } from './report.ts'
+import { ObeyPlayer } from './obey.ts'
 
 // Stamped in by `scripts/build-addon.mjs` from package.json, so the marker and
 // the manifest never carry two different versions.
@@ -904,6 +912,8 @@ export function applyView(panel: Panel, view: RoomView): void {
 export interface RoomBridgeHost {
   panel: Panel | null
   sender: ReportSender | null
+  /** T210: the elected frame's obeying half, or null in a frame that has none. */
+  obey: ObeyPlayer | null
 }
 
 export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null = chromeRuntime()): void {
@@ -911,6 +921,7 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
   const port = runtime.connect({ name: ROOM_PORT })
   const panel = host.panel
   const sender = host.sender
+  const obey = host.obey
 
   if (panel !== null) {
     panel.onJoin = (address: string, name: string): void => {
@@ -936,6 +947,16 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
     sender.start()
   }
 
+  if (obey !== null) {
+    // §6.6's other half: a press that is not ours is a measurement the room may
+    // want now rather than at the next beat. One report, built by the sender, so
+    // the add-on still has exactly one verb on this channel (D1a).
+    obey.onPersonEvent = (): void => {
+      sender?.tick()
+    }
+    obey.start()
+  }
+
   port.onMessage.addListener((message: unknown) => {
     if (isViewMessage(message)) {
       if (panel !== null) applyView(panel, message.view)
@@ -946,6 +967,12 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
       // top document carries as `dataset.wpAddonSent` (T209).
       sender?.setRtt(message.rtt)
       if (isTopFrame()) document.documentElement.dataset.wpAddonSent = String(message.sent)
+      return
+    }
+    if (isRoomFrameMessage(message)) {
+      // T210: the room's decision, and the estimate it is read against. A frame
+      // that is not holding the elected film has no element and does nothing.
+      obey?.onFrame(message.frame, message.estimate)
     }
   })
   port.onDisconnect.addListener(() => {
@@ -956,6 +983,10 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
       panel.onSend = null
     }
     if (sender !== null) sender.onSend = null
+    if (obey !== null) {
+      obey.onPersonEvent = null
+      obey.stop()
+    }
   })
 }
 
@@ -970,6 +1001,14 @@ export function run(): void {
   // Every frame has one: the elected film is only ever in one of them, and the
   // top frame is what says which (`ELECTED_KIND`).
   const sender = new ReportSender({ find: videoFor })
+  // T210's half, following the same signal: whichever frame holds the elected
+  // element is the one that obeys the room.
+  const obey = new ObeyPlayer({ find: videoFor })
+  const follow = (film: { src: string; frameHref: string } | null): void => {
+    const mine = film !== null && film.frameHref === location.href ? { src: film.src } : null
+    sender.setFilm(mine)
+    obey.setFilm(mine)
+  }
 
   if (top) {
     // Nothing has been sent yet; a read before the first report says 0 rather
@@ -983,19 +1022,17 @@ export function run(): void {
       return
     }
     if (isElectedMessage(event.data) && event.data.frameHref === location.href) {
-      sender.setFilm(event.data.src === null ? null : { src: event.data.src })
+      follow(event.data.src === null ? null : { src: event.data.src, frameHref: location.href })
     }
   })
 
   if (reporter !== null) {
     // The top document's own winner never takes the postMessage route.
-    reporter.onWinner = (winner: ElectedFilm | null): void => {
-      sender.setFilm(winner !== null && winner.frameHref === location.href ? { src: winner.src } : null)
-    }
+    reporter.onWinner = follow
     if (existingPanel() === null) {
       currentPanel = new Panel()
       // The panel is the way in (D5), so the room's own bridge comes with it.
-      connectRoom({ panel: currentPanel, sender })
+      connectRoom({ panel: currentPanel, sender, obey })
     }
     // A window that grew or shrank keeps the panel on the screen (the ticket's "clamped").
     window.addEventListener('resize', () => {
@@ -1003,7 +1040,7 @@ export function run(): void {
     })
   } else {
     // A subframe: no panel, but its film may be the one the room hears about.
-    connectRoom({ panel: null, sender })
+    connectRoom({ panel: null, sender, obey })
   }
 
   const tick = (): void => {

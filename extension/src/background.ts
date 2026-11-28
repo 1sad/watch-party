@@ -30,6 +30,7 @@ import {
   emptyView,
   isJoinTarget,
   reportsMessage,
+  roomFrameMessage,
   ROOM_PORT,
   VIEW_CHAT_MAX,
   viewMessage,
@@ -39,6 +40,7 @@ import {
 } from './bridge.ts'
 import { sanitiseReport } from './report.ts'
 import type { ChatMessage, WireMember } from '../../src/shared/protocol.ts'
+import { emptyEstimate } from '../../src/shared/timing.ts'
 import type { JoinTarget } from '../../src/ui/join.ts'
 
 /** The bits of a `chrome.runtime.Port` this file uses. */
@@ -135,6 +137,14 @@ export function applyRoomEvent(event: RoomEvent): void {
       // Not a change to the view: the page's sender needs the round trip, and
       // nothing the panel shows depends on it.
       publishReports()
+      return
+    case 'state':
+    case 'nudge':
+      // 210: the room's decision goes to the pages untouched, with the clock
+      // estimate it must be read against. Every frame of every page hears it and
+      // only the one holding the elected film acts (`content.ts`), so the relay
+      // needs no idea which frame that is.
+      sendToPorts(roomFrameMessage(event.frame, client?.clock ?? emptyEstimate()))
       return
     case 'refused':
       // A bad_room is not a member: nothing is seated, and the panel keeps the

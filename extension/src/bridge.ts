@@ -5,14 +5,21 @@
  * the panel. What crosses between them is here and nowhere else, so the page's
  * bundle never carries the socket code and the background never needs the panel.
  *
- * A page opens one long-lived `Port` named `ROOM_PORT`, sends two verbs - join,
- * say something - and receives the whole `RoomView` on every change. One view
- * rather than a diff: a page that has just loaded into a room and a page that
- * has been in it for an hour are painted from the same value.
+ * A page opens one long-lived `Port` named `ROOM_PORT`, sends three verbs - join,
+ * say something, hand over a report - and receives the whole `RoomView` on every
+ * change, the report count, and (T210) the room's own `state`/`nudge` frames to
+ * obey. One view rather than a diff: a page that has just loaded into a room and
+ * a page that has been in it for an hour are painted from the same value.
  *
  * This module has no DOM and no `chrome` call, so `node --test` imports it (D2).
  */
-import type { ReportFrame } from '../../src/shared/protocol.ts'
+import type {
+  NudgeFrame,
+  Playback,
+  ReportFrame,
+  StateFrame,
+} from '../../src/shared/protocol.ts'
+import type { OffsetEstimate } from '../../src/shared/timing.ts'
 import type { JoinTarget } from '../../src/ui/join.ts'
 
 /** The port the panel opens to the background. One name, both halves. */
@@ -83,7 +90,6 @@ export type RoomRequest =
  * background's own - never a second clock in the page (D1).
  */
 export const REPORTS_KIND = 'wpAddonRoom:reports'
-
 export interface ReportsMessage {
   kind: typeof REPORTS_KIND
   /** Report frames sent since this room was joined. The clock's pings are not counted. */
@@ -102,6 +108,74 @@ export function isReportsMessage(message: unknown): message is ReportsMessage {
   if (frame.kind !== REPORTS_KIND) return false
   if (typeof frame.sent !== 'number' || !Number.isFinite(frame.sent)) return false
   return frame.rtt === null || (typeof frame.rtt === 'number' && Number.isFinite(frame.rtt))
+}
+
+/**
+ * What the background relays of the room itself (T210): a `state` or a `nudge`,
+ * exactly as the sidecar sent it, with the clock estimate it must be read
+ * against. The frame is not rewritten - the page's obeying half is the one that
+ * knows what a playhead is - but it is checked, so a page cannot be told to obey
+ * something the room never said, and `untilAuthorityMs`/`updatedAt` are read on
+ * the background's clock rather than one invented in the page (D1, D3).
+ */
+export const ROOM_FRAME_KIND = 'wpAddonRoom:frame'
+
+export interface RoomFrameMessage {
+  kind: typeof ROOM_FRAME_KIND
+  frame: StateFrame | NudgeFrame
+  /** The background's clock estimate: `authorityNow()`'s input, not a second clock. */
+  estimate: OffsetEstimate
+}
+
+export function roomFrameMessage(
+  frame: StateFrame | NudgeFrame,
+  estimate: OffsetEstimate,
+): RoomFrameMessage {
+  return { kind: ROOM_FRAME_KIND, frame, estimate }
+}
+
+/** Whether a value is the estimate a position may be read against. */
+function isEstimate(value: unknown): value is OffsetEstimate {
+  if (typeof value !== 'object' || value === null) return false
+  const estimate = value as Partial<OffsetEstimate>
+  return (
+    typeof estimate.offset === 'number' &&
+    Number.isFinite(estimate.offset) &&
+    typeof estimate.rtt === 'number' &&
+    Number.isFinite(estimate.rtt)
+  )
+}
+
+/** Whether a value is one of the two frames a page may be asked to obey. */
+function isRoomFrame(value: unknown): value is StateFrame | NudgeFrame {
+  if (typeof value !== 'object' || value === null) return false
+  const frame = value as { type?: unknown }
+  if (frame.type === 'nudge') {
+    const nudge = value as Partial<NudgeFrame>
+    return (
+      typeof nudge.rate === 'number' &&
+      typeof nudge.untilAuthorityMs === 'number' &&
+      Number.isFinite(nudge.untilAuthorityMs)
+    )
+  }
+  if (frame.type !== 'state') return false
+  const state = value as Partial<StateFrame>
+  const playback = state.playback as Partial<Playback> | undefined
+  return (
+    typeof playback === 'object' &&
+    playback !== null &&
+    typeof playback.playing === 'boolean' &&
+    typeof playback.position === 'number' &&
+    typeof playback.updatedAt === 'number' &&
+    typeof playback.rate === 'number'
+  )
+}
+
+export function isRoomFrameMessage(message: unknown): message is RoomFrameMessage {
+  if (typeof message !== 'object' || message === null) return false
+  const carried = message as Partial<RoomFrameMessage>
+  if (carried.kind !== ROOM_FRAME_KIND) return false
+  return isRoomFrame(carried.frame) && isEstimate(carried.estimate)
 }
 
 /**

@@ -34,9 +34,11 @@ import {
   type ClientFrame,
   type ErrorCode,
   type HelloFrame,
+  type NudgeFrame,
   type PongFrame,
   type ReportFrame,
   type ServerFrame,
+  type StateFrame,
   type WelcomeFrame,
   type WireMember,
 } from '../../src/shared/protocol.ts'
@@ -198,6 +200,11 @@ export type RoomEvent =
   | { type: 'members'; members: WireMember[] }
   | { type: 'chat'; message: ChatMessage }
   | { type: 'clock'; rtt: number }
+  // 210: the room's own decision, and §6.3's one correction for this member.
+  // Both are relayed to the page untouched - the background has no opinion
+  // about a playhead, and the page's obeying half is where the DOM is (D3).
+  | { type: 'state'; frame: StateFrame }
+  | { type: 'nudge'; frame: NudgeFrame }
   | { type: 'refused'; code: ErrorCode; sentence: string }
   | { type: 'lost'; sentence: string }
 
@@ -303,6 +310,15 @@ export class RoomClient {
   /** The clock's last answer, millis: what a `report` carries as its `rtt` (T209). */
   get rtt(): number {
     return this.estimate.rtt
+  }
+
+  /**
+   * The estimate itself, not a second copy of it: 210's obeying half needs
+   * `authorityNow()`'s input to read a `state`'s `updatedAt` and a `nudge`'s
+   * `untilAuthorityMs`, and the background is where the one clock lives (D1, D3).
+   */
+  get clock(): OffsetEstimate {
+    return this.estimate
   }
 
   /** Whether any `pong` has been accepted: a report before one carries no real round trip. */
@@ -433,6 +449,14 @@ export class RoomClient {
         return
       case 'pong':
         this.takePong(frame)
+        return
+      case 'state':
+        // §5's one state frame: the room's decision, for the page to obey (210).
+        this.emit({ type: 'state', frame })
+        return
+      case 'nudge':
+        // a->m, this member only: §6.3's rate and its authority bound.
+        this.emit({ type: 'nudge', frame })
         return
       case 'error':
         this.refused(frame.code)
