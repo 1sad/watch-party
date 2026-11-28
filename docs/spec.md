@@ -334,8 +334,9 @@ Setting it:
   `origin`; nothing is asked of the viewer. The first report of a duration sets the room's canonical
   `timelineDuration`; later reports that disagree are flagged, never overwritten. This is what makes mismatch
   detection free.
-- **Align here** (primary): while paused, sets `timelineOffset = room.position − my.position`. The sign falls out
-  of the arithmetic, so nobody has to reason about it.
+- **Align here** (primary): while paused, sets `timelineOffset = my.position − room.position` — how far my copy runs
+  ahead, so `expectedFor` leaves the picture exactly where it is (ADR-060). The sign falls out of the arithmetic
+  above, so nobody has to reason about it.
 - **Nudge**: −5 / −1 / +1 / +5 s. Deliberately signed both ways — which direction is "wrong" depends on whose copy
   the room is using.
 - **Suggested**: whichever app holds authority offers the value when the difference has been stable (§ worked

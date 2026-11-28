@@ -1937,3 +1937,32 @@ chat port, and hide the other. The rule that keeps it honest: one panel renders 
 the one in the fullscreen document. A fourth control joins the panel (the pin), so В§10.6's "keep it genuinely simple"
 still binds: no threads, no reactions, no typing indicators.
 
+## ADR-060 - "Align here" subtracts the room from my copy, and the offset has one home
+
+**Decision.** A member's `timelineOffset` is **how far that member's copy runs ahead of the room's**, and "Align here"
+sets it to `my.position - room.position`. §4.5 is amended to say so; its own `expectedFor = expected(room) + offset`,
+its sign table and §6.7's `target = expected + offset` are unchanged, and the derivation is the test: after a press,
+`targetFor(room, {timelineOffset}) === my.position` — the picture does not move. `targetFor`, `reportFrom` and the align
+arithmetic live in `src/shared/timing.ts` and nowhere else: neither the page nor the authority re-derives the sign.
+
+**Why.** §4.5's setting line said `room.position - my.position`, which is the opposite of the offset its own formula,
+its worked example ("a viewer whose copy runs 6 s ahead simply has `timelineOffset = +6`") and its sign table all
+describe. Ticket 230's worker implemented the surrounding arithmetic rather than the sentence, and its live read said
+why the code is right: with the prose's subtraction, a member on a dub with a 5 s front logo, aligned at 15 s against a
+room at 10 s, gets `-5`, so its new target is 5 s against a playhead at 15 s — a 10 s jump, twice the gap, on a press
+whose whole purpose is to leave the picture alone. The same phase's review found the drift ladder applying the offset
+twice (`reportFrom(position) - target` = `position - expected - 2 x offset`), which seeked a member standing exactly on
+its own target every few seconds; the ladder now computes `position - target` in one place. One home for the sign is
+what makes either fault visible: with the subtraction written three times, a stale copy is indistinguishable from a
+correct one.
+
+**Rejected.** (a) Revert the code to the prose's subtraction — it makes every press jump the picture by twice the gap,
+which the phase's live read measures. (b) Leave both spellings and document the trap in a comment — the review found
+three copies already, and AGENTS.md's "the timing maths lives only in `src/shared/`" exists precisely because a second
+copy is wrong. (c) Make the offset's sign a member's choice ("did I mean ahead or behind") — it is a fact about two
+copies, not a preference, and a wrong choice would be chased for ever.
+
+**Cost.** One press is silent by construction, which means the ladder must not treat the member's own offset as drift:
+the report side subtracts nothing now, and the target side adds the offset once. The add-on's panel has no offset
+controls yet, so an add-on member cannot align itself (§4.5's scope reaches it in session 2 of M3).
+

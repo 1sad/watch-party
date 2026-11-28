@@ -29,7 +29,8 @@ read it before believing any claim about what works. **The working record -
 specs, tickets, session notes, costs - is kept on the owner's machine and is not in this public repo**, so a fresh
 clone has the code and `docs/` only.
 
-**Rebuilt on 2026-11-16** around ADR-022 … ADR-027. **ADR-059** (the add-on's one panel is drawn in whichever document
+**Rebuilt on 2026-11-16** around ADR-022 … ADR-027. **ADR-060** ("Align here" subtracts the room from my copy - the
+offset is how far that copy runs ahead - and the arithmetic has one home in `src/shared/timing.ts`), **ADR-059** (the add-on's one panel is drawn in whichever document
 owns the fullscreen element - a site can fullscreen the player's cross-origin iframe - and it steps back to new messages
 with a pin), **ADR-058** (the relay is a visible on/off toggle in the window's
 chrome; capturing the host's picture is not a fallback), **ADR-057** (every site in a browser: an add-on for Chrome and
@@ -51,7 +52,7 @@ the document is stale.
 1. `README.md` — one screen of orientation.
 2. `docs/open-questions.md` §A — the four blockers that change the architecture. Read before believing the spec.
 3. `docs/spec.md` — requirements (R1–R59), model, protocol, sync, modes, milestones.
-4. `docs/decisions.md` — ADR-001…059, each with the alternatives rejected and why. ADR-022 onward is current;
+4. `docs/decisions.md` — ADR-001…060, each with the alternatives rejected and why. ADR-022 onward is current;
    **ADR-030…033 supersede earlier answers** and are the ones to read first.
 5. `docs/handoff.md` — experiments, tickets, test recipes, risks.
 6. `docs/research.md` — **reference, not required reading.** §25 is the link index (repos, libraries, licences);
