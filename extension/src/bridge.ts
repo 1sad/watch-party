@@ -1,0 +1,88 @@
+/**
+ * The page-to-background vocabulary (T208).
+ *
+ * D3 splits the add-on in two: the background holds the room, the page holds
+ * the panel. What crosses between them is here and nowhere else, so the page's
+ * bundle never carries the socket code and the background never needs the panel.
+ *
+ * A page opens one long-lived `Port` named `ROOM_PORT`, sends two verbs - join,
+ * say something - and receives the whole `RoomView` on every change. One view
+ * rather than a diff: a page that has just loaded into a room and a page that
+ * has been in it for an hour are painted from the same value.
+ *
+ * This module has no DOM and no `chrome` call, so `node --test` imports it (D2).
+ */
+import type { JoinTarget } from '../../src/ui/join.ts'
+
+/** The port the panel opens to the background. One name, both halves. */
+export const ROOM_PORT = 'wpAddonRoom'
+
+/** How many messages the background hands the panel. The panel keeps 50 too. */
+export const VIEW_CHAT_MAX = 50
+
+/** One message in the panel's list: who said it, and what. */
+export interface RoomViewMessage {
+  who: string
+  text: string
+}
+
+/**
+ * What the background knows, as the panel shows it: whether there is a room,
+ * which one, how many are in it, its messages, and the last refusal in the
+ * app's own sentence.
+ */
+export interface RoomView {
+  joined: boolean
+  code: string | null
+  memberCount: number
+  messages: RoomViewMessage[]
+  sentence: string | null
+}
+
+/** Nothing joined, nothing shown. */
+export function emptyView(): RoomView {
+  return { joined: false, code: null, memberCount: 0, messages: [], sentence: null }
+}
+
+/** The one shape a view travels in, so the page can tell it from a stranger's message. */
+export const VIEW_KIND = 'wpAddonRoom:view'
+
+export interface ViewMessage {
+  kind: typeof VIEW_KIND
+  view: RoomView
+}
+
+export function viewMessage(view: RoomView): ViewMessage {
+  return { kind: VIEW_KIND, view }
+}
+
+export function isViewMessage(message: unknown): message is ViewMessage {
+  if (typeof message !== 'object' || message === null) return false
+  const frame = message as { kind?: unknown; view?: unknown }
+  if (frame.kind !== VIEW_KIND || typeof frame.view !== 'object' || frame.view === null) return false
+  const view = frame.view as Partial<RoomView>
+  return typeof view.joined === 'boolean' && Array.isArray(view.messages)
+}
+
+/** What the panel asks the background to do. Two verbs: join the room, say something. */
+export type RoomRequest =
+  | { type: 'join'; target: JoinTarget; name: string }
+  | { type: 'chat'; text: string }
+
+/**
+ * Whether a `JoinTarget` is the one the app's parser builds: the address and
+ * the socket agree. It is the safety line made mechanical - the add-on dials
+ * the address the friend pasted and nothing else - so a hand-typed port message
+ * cannot point it somewhere the parser never would.
+ */
+export function isJoinTarget(value: unknown): value is JoinTarget {
+  if (typeof value !== 'object' || value === null) return false
+  const target = value as Partial<JoinTarget>
+  if (typeof target.host !== 'string' || target.host === '') return false
+  if (typeof target.port !== 'number' || !Number.isInteger(target.port)) return false
+  if (target.port < 1 || target.port > 65_535) return false
+  if (typeof target.code !== 'string' || target.code === '') return false
+  if (typeof target.socketUrl !== 'string') return false
+  // `src/ui/join.ts` is the one builder: `ws://<host>:<port>/`, nothing after it.
+  return target.socketUrl === `ws://${target.host}:${target.port}/`
+}

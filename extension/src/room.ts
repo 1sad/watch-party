@@ -1,0 +1,514 @@
+/**
+ * The add-on's room client (T208).
+ *
+ * D1: the add-on is a fourth client of the room's existing protocol, not a
+ * second implementation. It dials the sidecar's one listener -
+ * `ws://<host>:<port>/`, no query string - and the room code rides in the
+ * `hello` frame and nowhere else (`src/server/socket.ts` line 236, ADR-044).
+ * The frames are the app's own (`src/shared/protocol.ts`), and the timing maths
+ * is the app's own too (`estimateOffset`/`authorityNow` in
+ * `src/shared/timing.ts`), never a copy - AGENTS.md's one-copy rule.
+ *
+ * D3: this module is the **background's** - the socket and the stored seat live
+ * in the service worker, because the tab navigates and a page's own lifecycle
+ * must not take the room away. Nothing here touches the DOM, so `node --test`
+ * imports it directly (D2) and a fake socket stands in for the browser's.
+ *
+ * D6: identity is the add-on's own seat. The app's `wp_member` cookie is
+ * per-origin, so the add-on cannot read it from a site's origin; instead a
+ * `welcome` fills `{ id, proof, code, name }` in the add-on's own storage and
+ * every later `hello` presents that id and proof, which is what makes a reload
+ * the same person rather than a second one. A refused `hello` fills nothing.
+ *
+ * The clock (nothing else in the phase owns it, and 209's `rtt` and 210's
+ * `nudge` both need it): a `ping` every `PING_INTERVAL_MS`, the offset from the
+ * app's estimator, and the offset kept beside the seat so a worker restart
+ * starts from the last answer rather than from zero. The same beat is what
+ * keeps the member present - the room forgets a member it has not heard from in
+ * 20 s (`src/server/socket.ts:273-302`).
+ */
+import {
+  ERROR_SENTENCES,
+  ROOM_OVER_SENTENCE,
+  type ChatMessage,
+  type ClientFrame,
+  type ErrorCode,
+  type HelloFrame,
+  type PongFrame,
+  type ServerFrame,
+  type WelcomeFrame,
+  type WireMember,
+} from '../../src/shared/protocol.ts'
+import {
+  authorityNow as appAuthorityNow,
+  emptyEstimate,
+  estimateOffset,
+  PING_INTERVAL_MS,
+  sampleFrom,
+  type OffsetEstimate,
+} from '../../src/shared/timing.ts'
+import { UNREACHABLE_ROOM, type JoinTarget } from '../../src/ui/join.ts'
+
+/** The two keys this add-on keeps in its own storage. One seat, one clock. */
+export const SEAT_KEY = 'wpAddonSeat'
+export const CLOCK_KEY = 'wpAddonClock'
+
+/** How long the one reconnect waits before dialling again. */
+export const RECONNECT_DELAY_MS = 1000
+
+/**
+ * The seat, exactly the four values the ticket names. `proof` is `''` when the
+ * room issued none (an older room); a hello then presents only the id, which is
+ * also what the app's page does when it has no cookie yet.
+ */
+export interface Seat {
+  id: string
+  proof: string
+  code: string
+  name: string | null
+}
+
+/**
+ * The add-on's own storage, in the two calls a test can stand in. Behind it is
+ * `chrome.storage.local`; a page's storage is a page's, and a site that clears
+ * its own must not take the add-on's seat with it.
+ */
+export interface AddonStore {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+  remove(key: string): Promise<void>
+}
+
+/** A store for a session without `chrome.storage`: the seat lasts while it runs. */
+export function memoryStore(): AddonStore {
+  const data = new Map<string, unknown>()
+  return {
+    get: async (key: string): Promise<unknown> => data.get(key),
+    set: async (key: string, value: unknown): Promise<void> => {
+      data.set(key, value)
+    },
+    remove: async (key: string): Promise<void> => {
+      data.delete(key)
+    },
+  }
+}
+
+/** The bits of `chrome.storage.local` this file uses. */
+type ChromeStorageLocal = {
+  get(key: string): Promise<Record<string, unknown>>
+  set(items: Record<string, unknown>): Promise<void>
+  remove(key: string): Promise<void>
+}
+
+/**
+ * The add-on's own storage, or null outside an extension (a unit test, or a
+ * page that somehow ran this module). `chrome.storage.local` works from a
+ * service worker and from a content script with the manifest's `storage`
+ * permission; both are the add-on's, never the page's.
+ */
+export function chromeStore(): AddonStore | null {
+  const api = (globalThis as { chrome?: { storage?: { local?: Partial<ChromeStorageLocal> } } }).chrome
+  const local = api?.storage?.local
+  if (local === undefined) return null
+  if (typeof local.get !== 'function' || typeof local.set !== 'function' || typeof local.remove !== 'function') {
+    return null
+  }
+  const get = local.get.bind(local)
+  const set = local.set.bind(local)
+  const remove = local.remove.bind(local)
+  return {
+    get: async (key: string): Promise<unknown> => {
+      const found = await get(key)
+      return found?.[key]
+    },
+    set: async (key: string, value: unknown): Promise<void> => {
+      await set({ [key]: value })
+    },
+    remove: async (key: string): Promise<void> => {
+      await remove(key)
+    },
+  }
+}
+
+/**
+ * The stored seat for **this** room, or null. Storage is data from another day
+ * - a hand-edited value, an older build's shape, a seat for another room - and
+ * each of those reads as "no seat", so a stale proof is never presented to a
+ * room that never issued it.
+ */
+export function parseSeat(stored: unknown, code: string): Seat | null {
+  if (typeof stored !== 'object' || stored === null) return null
+  const record = stored as Partial<Seat>
+  if (record.code !== code) return null
+  if (typeof record.id !== 'string' || record.id.trim() === '') return null
+  return {
+    id: record.id,
+    proof: typeof record.proof === 'string' ? record.proof : '',
+    code,
+    name: typeof record.name === 'string' ? record.name : null,
+  }
+}
+
+/**
+ * The seat a `welcome` fills. `selfId` is the room's answer for this
+ * connection; `proof` is this connection's alone (ADR-053) and goes to nobody
+ * else's screen or storage.
+ */
+export function seatFromWelcome(welcome: WelcomeFrame, code: string, name: string | null): Seat | null {
+  const id = typeof welcome.selfId === 'string' ? welcome.selfId.trim() : ''
+  if (id === '') return null
+  return { id, proof: typeof welcome.proof === 'string' ? welcome.proof : '', code, name }
+}
+
+/** The clock record, kept beside the seat: the last answer, and which room's. */
+export interface ClockRecord {
+  code: string
+  offset: number
+  rtt: number
+}
+
+/** The stored clock for this room, or null. A clock for another room is not ours. */
+export function parseClock(stored: unknown, code: string): ClockRecord | null {
+  if (typeof stored !== 'object' || stored === null) return null
+  const record = stored as Partial<ClockRecord>
+  if (record.code !== code) return null
+  if (typeof record.offset !== 'number' || !Number.isFinite(record.offset)) return null
+  const rtt = typeof record.rtt === 'number' && Number.isFinite(record.rtt) ? record.rtt : 0
+  return { code, offset: record.offset, rtt }
+}
+
+/** The record to store after a `pong`. */
+export function clockRecord(code: string, estimate: OffsetEstimate): ClockRecord {
+  return { code, offset: estimate.offset, rtt: estimate.rtt }
+}
+
+/**
+ * The estimator a stored clock implies: one sample's worth of memory, through
+ * the app's own filter, so a restart resumes the same arithmetic rather than
+ * inventing a second one.
+ */
+export function estimateFromClock(record: ClockRecord): OffsetEstimate {
+  return estimateOffset({ offset: record.offset, rtt: record.rtt }, emptyEstimate())
+}
+
+/** What the room client tells its owner. The background turns these into a view. */
+export type RoomEvent =
+  | { type: 'seated'; selfId: string; code: string; members: WireMember[]; chat: ChatMessage[] }
+  | { type: 'members'; members: WireMember[] }
+  | { type: 'chat'; message: ChatMessage }
+  | { type: 'refused'; code: ErrorCode; sentence: string }
+  | { type: 'lost'; sentence: string }
+
+/**
+ * The browser's `WebSocket`, as much of it as this module uses. Narrow on
+ * purpose: a unit test's fake is a real stand-in, not a subclass of anything.
+ */
+export interface SocketLike {
+  send(data: string): void
+  close(): void
+  onopen: ((event: unknown) => void) | null
+  onmessage: ((event: { data: unknown }) => void) | null
+  onclose: ((event: unknown) => void) | null
+  onerror: ((event: unknown) => void) | null
+}
+
+/** The timer calls the client needs, so a test can hold them still. */
+export interface Timers {
+  every(run: () => void, ms: number): unknown
+  after(run: () => void, ms: number): unknown
+  cancel(handle: unknown): void
+}
+
+/** The browser's timers. One `cancel` for both kinds: `clearTimeout` and `clearInterval` agree in practice. */
+export const liveTimers: Timers = {
+  every: (run: () => void, ms: number): unknown => setInterval(run, ms),
+  after: (run: () => void, ms: number): unknown => setTimeout(run, ms),
+  cancel: (handle: unknown): void => {
+    clearTimeout(handle as ReturnType<typeof setTimeout>)
+    clearInterval(handle as ReturnType<typeof setInterval>)
+  },
+}
+
+export interface RoomClientOptions {
+  /** Where the friend's pasted address points: the app's parser's own answer. */
+  target: JoinTarget
+  /** The name the room shows for this member. */
+  name?: string | null
+  store: AddonStore
+  onEvent?: (event: RoomEvent) => void
+  now?: () => number
+  /** Dialling is injected so a test needs no network: the default is the browser's. */
+  open?: (url: string) => SocketLike
+  timers?: Timers
+  reconnectDelayMs?: number
+}
+
+/**
+ * One room, one socket, one seat. `start()` reads the seat and the clock back
+ * out of storage and dials; everything after that is frames.
+ */
+export class RoomClient {
+  private readonly target: JoinTarget
+  private readonly name: string | null
+  private readonly store: AddonStore
+  private readonly emit: (event: RoomEvent) => void
+  private readonly now: () => number
+  private readonly open: (url: string) => SocketLike
+  private readonly timers: Timers
+  private readonly reconnectDelayMs: number
+
+  private socket: SocketLike | null = null
+  private seat: Seat | null = null
+  private estimate: OffsetEstimate = emptyEstimate()
+  private beat: unknown = null
+  private retry: unknown = null
+  /** The one reconnect this ticket allows; a `welcome` earns it back. */
+  private reconnects = 1
+  private stopped = false
+
+  constructor(options: RoomClientOptions) {
+    this.target = options.target
+    this.name = options.name ?? null
+    this.store = options.store
+    this.emit = options.onEvent ?? (() => {})
+    this.now = options.now ?? (() => Date.now())
+    this.open = options.open ?? ((url: string): SocketLike => new WebSocket(url) as unknown as SocketLike)
+    this.timers = options.timers ?? liveTimers
+    this.reconnectDelayMs = options.reconnectDelayMs ?? RECONNECT_DELAY_MS
+  }
+
+  /** The room this client is for. */
+  get code(): string {
+    return this.target.code
+  }
+
+  /** Whether the room has answered with a seat. */
+  get seated(): boolean {
+    return this.seat !== null
+  }
+
+  /** Millis to add to this clock: the authority's time minus ours. */
+  get offset(): number {
+    return this.estimate.offset
+  }
+
+  /** §6.1's `authorityNow()`: this instant, on the room's clock. */
+  get authorityNow(): number {
+    return appAuthorityNow(this.now(), this.estimate)
+  }
+
+  /** Read the seat and the clock back, then dial the room's one listener. */
+  async start(): Promise<void> {
+    this.stopped = false
+    this.seat = parseSeat(await this.store.get(SEAT_KEY), this.target.code)
+    const clock = parseClock(await this.store.get(CLOCK_KEY), this.target.code)
+    this.estimate = clock === null ? emptyEstimate() : estimateFromClock(clock)
+    if (this.stopped) return
+    this.dial()
+  }
+
+  /** Say something. False when there is no room to say it to, or nothing to say. */
+  sendChat(text: string): boolean {
+    const trimmed = text.trim()
+    if (trimmed === '' || this.seat === null) return false
+    return this.send({ type: 'chat', text: trimmed })
+  }
+
+  /** Leave: close the socket, clear the timers, and reconnect to nothing. */
+  stop(): void {
+    this.stopped = true
+    this.clearTimers()
+    const socket = this.socket
+    this.socket = null
+    if (socket !== null) {
+      try {
+        socket.close()
+      } catch {
+        // Already gone: closing twice is not an error worth reporting.
+      }
+    }
+  }
+
+  private dial(): void {
+    let socket: SocketLike
+    try {
+      socket = this.open(this.target.socketUrl)
+    } catch {
+      this.emit({ type: 'lost', sentence: UNREACHABLE_ROOM })
+      return
+    }
+    this.socket = socket
+    socket.onopen = () => {
+      if (this.socket !== socket) return
+      this.send(this.hello())
+      // §6.1: one loop with two jobs - the clock sample and the presence beat.
+      this.beat = this.timers.every(() => this.send({ type: 'ping', t0: this.now() }), PING_INTERVAL_MS)
+    }
+    socket.onmessage = (event) => {
+      if (this.socket !== socket) return
+      this.receive(event?.data)
+    }
+    // The close that follows is the signal; an error frame of the browser's own
+    // is not the room's `error` frame and carries no sentence of ours.
+    socket.onerror = () => {}
+    socket.onclose = () => {
+      if (this.socket !== socket) return
+      this.dropped()
+    }
+  }
+
+  /** §5's join: the code, the name, and the stored seat when there is one. */
+  private hello(): HelloFrame {
+    const frame: HelloFrame = { type: 'hello', code: this.target.code }
+    if (this.name !== null && this.name !== '') frame.name = this.name
+    if (this.seat !== null) {
+      frame.id = this.seat.id
+      if (this.seat.proof !== '') frame.proof = this.seat.proof
+    }
+    return frame
+  }
+
+  private receive(raw: unknown): void {
+    let frame: ServerFrame
+    try {
+      frame = JSON.parse(String(raw)) as ServerFrame
+    } catch {
+      return
+    }
+    if (typeof frame !== 'object' || frame === null) return
+
+    switch (frame.type) {
+      case 'welcome': {
+        // D6: the room's answer is the seat; nothing else fills it.
+        const seat = seatFromWelcome(frame, this.target.code, this.name)
+        if (seat === null) return
+        this.seat = seat
+        this.reconnects = 1
+        void this.rememberSeat(seat)
+        this.emit({
+          type: 'seated',
+          selfId: seat.id,
+          code: this.target.code,
+          members: Array.isArray(frame.members) ? frame.members : [],
+          chat: Array.isArray(frame.chatTail) ? frame.chatTail : [],
+        })
+        return
+      }
+      case 'members':
+        this.emit({ type: 'members', members: Array.isArray(frame.members) ? frame.members : [] })
+        return
+      case 'chat':
+        this.emit({ type: 'chat', message: frame })
+        return
+      case 'pong':
+        this.takePong(frame)
+        return
+      case 'error':
+        this.refused(frame.code)
+        return
+      case 'warning':
+        // §4.6's soft half: one sentence, already the app's own.
+        this.emit({
+          type: 'refused',
+          code: frame.code,
+          sentence: typeof frame.message === 'string' ? frame.message : ERROR_SENTENCES[frame.code],
+        })
+        return
+      case 'roomOver':
+        // §14: the room is over, so there is nothing to reconnect to and no
+        // word of ours to add - the app's own sentence says it.
+        this.stop()
+        this.emit({ type: 'lost', sentence: ROOM_OVER_SENTENCE })
+        return
+      default:
+        // §5: an unknown frame is ignored, so a newer room never breaks this one.
+        return
+    }
+  }
+
+  /**
+   * §6.1's four instants: `t0` ours (echoed untouched), `t1`/`t2` the room's,
+   * `t3` this instant. The estimate, the jump reset and the sign are the app's
+   * own arithmetic.
+   */
+  private takePong(frame: PongFrame): void {
+    const sample = sampleFrom(frame.t0, frame.t1, frame.t2, this.now())
+    if (sample === null) return
+    this.estimate = estimateOffset(sample, this.estimate)
+    void this.store.set(CLOCK_KEY, clockRecord(this.target.code, this.estimate))
+  }
+
+  /**
+   * One sentence per code, from the app's own table - never a new sentence
+   * written here. A refused `hello` is not a seat: nothing stays stored for this
+   * room, and the client stops rather than knocking again.
+   */
+  private refused(code: ErrorCode): void {
+    this.emit({ type: 'refused', code, sentence: ERROR_SENTENCES[code] })
+    if (code !== 'bad_room') return
+    this.stopped = true
+    this.forgetSeat()
+    this.stop()
+  }
+
+  private async rememberSeat(seat: Seat): Promise<void> {
+    try {
+      await this.store.set(SEAT_KEY, seat)
+    } catch {
+      // A seat that cannot be written is still a seat for this connection; the
+      // next load simply arrives as a new member.
+    }
+  }
+
+  private forgetSeat(): void {
+    if (this.seat === null) return
+    this.seat = null
+    this.estimate = emptyEstimate()
+    void this.store.remove(SEAT_KEY)
+    void this.store.remove(CLOCK_KEY)
+  }
+
+  /**
+   * The socket dropped. One reconnect, with backoff - the worker's own
+   * lifetime is session 2's problem, and a room that stays unreachable has to
+   * say so rather than dial forever.
+   */
+  private dropped(): void {
+    this.socket = null
+    this.clearTimers()
+    if (this.stopped) return
+    if (this.reconnects > 0) {
+      const attempt = this.reconnects
+      this.reconnects -= 1
+      const delay = this.reconnectDelayMs * 2 ** (attempt - 1)
+      this.retry = this.timers.after(() => {
+        this.retry = null
+        if (!this.stopped) this.dial()
+      }, delay)
+      return
+    }
+    this.emit({ type: 'lost', sentence: UNREACHABLE_ROOM })
+  }
+
+  private send(frame: ClientFrame): boolean {
+    if (this.socket === null) return false
+    try {
+      this.socket.send(JSON.stringify(frame))
+      return true
+    } catch {
+      // A socket that is closing throws here; the close handler is the signal.
+      return false
+    }
+  }
+
+  private clearTimers(): void {
+    if (this.beat !== null) {
+      this.timers.cancel(this.beat)
+      this.beat = null
+    }
+    if (this.retry !== null) {
+      this.timers.cancel(this.retry)
+      this.retry = null
+    }
+  }
+}

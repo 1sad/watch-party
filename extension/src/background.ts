@@ -1,16 +1,169 @@
 /**
- * The add-on's background (T205).
+ * The add-on's background (T205, T208).
  *
- * Nothing runs here yet. D3 says the background owns the room - the socket and
- * the stored seat - because the tab navigates and a page's own lifecycle must
- * not take the room away; that socket arrives in ticket 208. This file exists
- * now so both manifests have a background to load and the build has two entries
- * to produce.
+ * D3: the background owns the room - the socket and the stored seat - because
+ * the tab navigates and a page's own lifecycle must not take the room away. The
+ * socket itself is `room.ts`; this file is the half that talks to pages and
+ * keeps the one view they are painted from.
  *
- * The safety claim this ticket makes is about what is *not* here: no
- * `WebSocket`, no request of any kind. The add-on asks for `<all_urls>` and
- * `storage` because later tickets need them, and sends nothing until 208.
+ * The bridge is a long-lived `Port` per page (D3, `chrome.runtime.connect`),
+ * carrying two verbs from the page - join, say something - and the whole
+ * `RoomView` back on every change. A page that loads into a room already joined
+ * is painted from that same view, which is what makes a reload keep the room.
+ *
+ * The safety claim this ticket makes: the add-on dials only the address the
+ * friend pasted (`isJoinTarget` refuses anything the parser would not build),
+ * sends only `hello`, `ping` and `chat`, and stores the seat's four values plus
+ * the clock's offset - nothing else leaves the machine.
  */
-export function boot(): void {
-  // The socket, the seat and the room's messages land here in 208.
+import {
+  chromeStore,
+  memoryStore,
+  RoomClient,
+  type AddonStore,
+  type RoomEvent,
+} from './room.ts'
+import {
+  emptyView,
+  isJoinTarget,
+  ROOM_PORT,
+  VIEW_CHAT_MAX,
+  viewMessage,
+  type RoomRequest,
+  type RoomView,
+  type RoomViewMessage,
+} from './bridge.ts'
+import type { ChatMessage, WireMember } from '../../src/shared/protocol.ts'
+import type { JoinTarget } from '../../src/ui/join.ts'
+
+/** The bits of a `chrome.runtime.Port` this file uses. */
+interface PortLike {
+  name: string
+  postMessage(message: unknown): void
+  onMessage: { addListener(listener: (message: unknown) => void): void }
+  onDisconnect: { addListener(listener: () => void): void }
 }
+
+/** The bits of `chrome.runtime` this file uses. */
+interface RuntimeLike {
+  onConnect: { addListener(listener: (port: PortLike) => void): void }
+}
+
+const runtime = (globalThis as { chrome?: { runtime?: Partial<RuntimeLike> } }).chrome?.runtime ?? null
+
+/** The one room this background holds, and the one view its pages are painted from. */
+let client: RoomClient | null = null
+let view: RoomView = emptyView()
+const ports = new Set<PortLike>()
+
+/** The add-on's own storage; a session without it keeps the seat while it runs. */
+let store: AddonStore | null = null
+
+function addonStore(): AddonStore {
+  if (store === null) store = chromeStore() ?? memoryStore()
+  return store
+}
+
+/**
+ * One message as the panel's list shows it. A system line names no one - it is
+ * one sentence about the room - so its `who` is empty and the sentence is the
+ * whole line, exactly as the app's own log reads.
+ */
+export function viewForChat(message: ChatMessage): RoomViewMessage {
+  return { who: message.kind === 'user' ? message.name : '', text: message.text }
+}
+
+/** Paint every page that is listening. One value, so no page can disagree. */
+function publish(): void {
+  const message = viewMessage(view)
+  for (const port of ports) {
+    try {
+      port.postMessage(message)
+    } catch {
+      // A page that went away mid-write: its own disconnect listener removes it.
+      ports.delete(port)
+    }
+  }
+}
+
+/**
+ * How many people the room shows as here: the same reading the app's own chat
+ * heading shows (`present` in `src/ui/App.svelte` filters `offline`), so the
+ * panel's number and the app's cannot disagree about the evening.
+ */
+export function presentCount(members: WireMember[]): number {
+  return members.filter((member) => member.status !== 'offline').length
+}
+
+/** Fold one room event into the view and send it out. */
+export function applyRoomEvent(event: RoomEvent): void {
+  switch (event.type) {
+    case 'seated':
+      view = {
+        joined: true,
+        code: event.code,
+        memberCount: presentCount(event.members),
+        messages: event.chat.map(viewForChat).slice(-VIEW_CHAT_MAX),
+        sentence: null,
+      }
+      break
+    case 'members':
+      view = { ...view, memberCount: presentCount(event.members) }
+      break
+    case 'chat':
+      view = { ...view, messages: [...view.messages, viewForChat(event.message)].slice(-VIEW_CHAT_MAX) }
+      break
+    case 'refused':
+      // A bad_room is not a member: nothing is seated, and the panel keeps the
+      // app's own sentence beside the join box it came from.
+      view = event.code === 'bad_room'
+        ? { ...view, joined: false, memberCount: 0, sentence: event.sentence }
+        : { ...view, sentence: event.sentence }
+      break
+    case 'lost':
+      view = { ...view, joined: false, memberCount: 0, sentence: event.sentence }
+      break
+  }
+  publish()
+}
+
+/** Join a room, replacing whatever this background held before. */
+export function joinRoom(target: JoinTarget, name: string): void {
+  client?.stop()
+  client = new RoomClient({
+    target,
+    name: name.trim() === '' ? null : name.trim(),
+    store: addonStore(),
+    onEvent: applyRoomEvent,
+  })
+  view = { ...emptyView(), code: target.code }
+  publish()
+  void client.start()
+}
+
+/** The two things a page may ask for. Anything else is ignored, like an unknown frame. */
+function handleRequest(message: unknown): void {
+  if (typeof message !== 'object' || message === null) return
+  const request = message as RoomRequest
+  if (request.type === 'join' && isJoinTarget(request.target)) {
+    joinRoom(request.target, typeof request.name === 'string' ? request.name : '')
+    return
+  }
+  if (request.type === 'chat' && typeof request.text === 'string') client?.sendChat(request.text)
+}
+
+// Registered at the top level so a woken service worker answers a connecting
+// page in the same tick; the worker's own lifetime is session 2's (D9).
+runtime?.onConnect.addListener((port: PortLike) => {
+  if (port.name !== ROOM_PORT) return
+  ports.add(port)
+  port.onDisconnect.addListener(() => {
+    ports.delete(port)
+  })
+  port.onMessage.addListener(handleRequest)
+  try {
+    port.postMessage(viewMessage(view))
+  } catch {
+    ports.delete(port)
+  }
+})

@@ -26,8 +26,14 @@
  * letter on `document` never sees a message being typed (R19). The panel takes
  * no focus on load; a click is what focuses the input.
  *
- * The socket arrives in 208: the messages here are local, and Send appends to
- * the list, so the panel can be judged on its own.
+ * T208 makes the panel the way into a room (D5: no toolbar popup, the panel is
+ * the door). It gains a join box - paste the room's link, type a name, press
+ * Join - and the link is read by the app's own parser, `src/ui/join.ts`, never a
+ * copy of it. The panel itself still holds no socket: it opens one long-lived
+ * `Port` to the background (D3), sends two verbs (join, say something) and is
+ * painted from the whole `RoomView` the background answers with. A refusal is
+ * printed from the app's own table - `ERROR_SENTENCES[error.code]` - so the
+ * add-on never invents a sentence of its own.
  */
 import { electFilm, type FrameVideos, type FrameVideo } from './election.ts'
 import {
@@ -42,6 +48,8 @@ import {
   type Viewport,
 } from './panel.ts'
 import { PLAYER_REPORT_TTL_MS } from '../../src/shared/player.ts'
+import { readJoinLink } from '../../src/ui/join.ts'
+import { isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
 
 // Stamped in by `scripts/build-addon.mjs` from package.json, so the marker and
 // the manifest never carry two different versions.
@@ -325,6 +333,38 @@ const PANEL_CSS = `
   cursor: pointer;
 }
 .wp-sendbutton:hover { background: #4a7eea; }
+.wp-join {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid #3b3f48;
+  background: #22252c;
+}
+.wp-join .wp-input { flex: none; width: 100%; }
+/* The hidden attribute alone is not enough: the rules above set display, which
+   beats the user agent's own [hidden] rule. These two put it back. */
+.wp-join[hidden], .wp-send[hidden] { display: none; }
+.wp-joinbutton {
+  appearance: none;
+  border: 1px solid #5a8dee;
+  background: #3b6fd4;
+  color: #ffffff;
+  font: inherit;
+  padding: 6px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.wp-joinbutton:hover { background: #4a7eea; }
+.wp-error {
+  display: block;
+  margin: 0;
+  padding: 8px 10px 0;
+  color: #ff9d9d;
+  font-size: 12px;
+  word-break: break-word;
+}
+.wp-error:empty { display: none; }
 .wp-bubble {
   display: none;
   appearance: none;
@@ -409,10 +449,20 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: strin
  * The panel on the page: one host element in the top document, one open shadow
  * root, one adopted constructed stylesheet. Nothing here writes outside the
  * shadow root except the position record (the ticket's safety line).
+ *
+ * The room arrives through two callbacks the bridge sets - `onJoin` and
+ * `onSend` - and leaves as a `RoomView` (`setJoined`, `setRoom`, `setMessages`,
+ * `setSentence`). With no bridge (a test, or a browser without `chrome.runtime`)
+ * Send appends locally, so the panel can still be judged on its own.
  */
 export class Panel {
   /** The one element in the page's own DOM. */
   readonly host: HTMLElement
+
+  /** What Join does with the box's two values. Set by the bridge. */
+  onJoin: ((address: string, name: string) => void) | null = null
+  /** What Send does with the typed message. Set by the bridge. */
+  onSend: ((text: string) => void) | null = null
 
   private readonly shadow: ShadowRoot
   private readonly log: HTMLOListElement
@@ -420,6 +470,10 @@ export class Panel {
   private readonly members: HTMLElement
   private readonly input: HTMLInputElement
   private readonly form: HTMLFormElement
+  private readonly joinBox: HTMLFormElement
+  private readonly joinInput: HTMLInputElement
+  private readonly joinName: HTMLInputElement
+  private readonly error: HTMLParagraphElement
   private readonly head: HTMLElement
   private readonly origin: string
   private readonly viewportOf: () => Viewport
@@ -427,6 +481,8 @@ export class Panel {
   private position: PanelPosition
   private size: PanelSize = FALLBACK_SIZE
   private unread = 0
+  private joined = false
+  private memberCount = 1
   private drag: { pointerId: number; dx: number; dy: number } | null = null
 
   constructor(options: PanelOptions = {}) {
@@ -457,6 +513,33 @@ export class Panel {
     this.log = document.createElement('ol')
     this.log.className = 'wp-log'
 
+    // A refusal, in the app's own sentence, above the box it came from.
+    this.error = element('p', 'wp-error')
+
+    // The join box (T208): the room's link and this person's name. Parsed by
+    // `src/ui/join.ts` in the bridge, never here - one parser, both surfaces.
+    this.joinBox = document.createElement('form')
+    this.joinBox.className = 'wp-join'
+    this.joinInput = element('input', 'wp-input wp-join-link')
+    this.joinInput.type = 'text'
+    this.joinInput.autocomplete = 'off'
+    this.joinInput.placeholder = "Paste the room's link"
+    this.joinInput.setAttribute('aria-label', "The room's link")
+    this.joinName = element('input', 'wp-input wp-join-name')
+    this.joinName.type = 'text'
+    this.joinName.autocomplete = 'off'
+    this.joinName.placeholder = 'Your name'
+    this.joinName.setAttribute('aria-label', 'Your name')
+    const joinButton = element('button', 'wp-joinbutton', 'Join')
+    joinButton.type = 'submit'
+    this.joinBox.append(this.joinInput, this.joinName, joinButton)
+    this.joinBox.addEventListener('submit', (event: Event) => {
+      // The browser's own Enter-in-a-field default action lands here too, so
+      // the box needs no `keydown` listener of its own.
+      event.preventDefault()
+      this.join()
+    })
+
     // The input and Send.
     this.form = document.createElement('form')
     this.form.className = 'wp-send'
@@ -474,7 +557,7 @@ export class Panel {
     })
 
     const body = element('div', 'wp-body')
-    body.append(this.log, this.form)
+    body.append(this.error, this.log, this.joinBox, this.form)
 
     // The unread bubble the collapse control leaves behind: the panel's place,
     // shrunk to a circle, with how many messages arrived while it was hidden.
@@ -489,6 +572,10 @@ export class Panel {
 
     this.swallowKeys(panel)
     this.makeDraggable()
+
+    // Nothing is joined until the background says so: the join box is the face
+    // of a panel that has no room (D5: the panel is the way in).
+    this.setJoined(false)
 
     // `documentElement`, not `body`: a site may replace its body (213 hardens
     // this), and the panel is the top document's, not the page's.
@@ -524,13 +611,19 @@ export class Panel {
 
   /** Put a message in the list. `who` is the name the room shows. */
   append(message: PanelMessage): void {
-    const item = document.createElement('li')
-    item.className = 'wp-msg'
-    item.append(element('span', 'wp-who', message.who), element('span', 'wp-what', message.text))
-    this.log.append(item)
-    while (this.log.childElementCount > PANEL_LIST_MAX) this.log.firstElementChild?.remove()
-    this.log.scrollTop = this.log.scrollHeight
+    this.addMessage(message)
     if (this.host.hasAttribute('collapsed')) this.setUnread(this.unread + 1)
+  }
+
+  /** Repaint the list from the room's view: one value in, one list out. */
+  setMessages(messages: PanelMessage[]): void {
+    this.log.replaceChildren()
+    for (const message of messages.slice(-PANEL_LIST_MAX)) this.addMessage(message)
+  }
+
+  /** Show a refusal in the app's own sentence, or clear the line with null. */
+  setSentence(sentence: string | null): void {
+    this.error.textContent = sentence ?? ''
   }
 
   /** The messages in the list, oldest first: what the panel shows, as data. */
@@ -541,13 +634,25 @@ export class Panel {
     }))
   }
 
-  /** Send what is typed: local in this ticket, the room's in 208. */
+  /**
+   * Send what is typed. With a bridge it becomes a `chat` frame and the room
+   * echoes it back (§5 sends chat to its sender too), so the list is filled by
+   * one path rather than two; without one it is appended locally.
+   */
   send(): void {
     const text = this.input.value.trim()
     if (text === '') return
     this.input.value = ''
-    this.append({ who: 'You', text })
+    if (this.onSend !== null) this.onSend(text)
+    else this.append({ who: 'You', text })
     this.input.focus()
+  }
+
+  /** Take the join box's two values out to whoever parses them. */
+  join(): void {
+    const address = this.joinInput.value.trim()
+    if (address === '' || this.onJoin === null) return
+    this.onJoin(address, this.joinName.value.trim())
   }
 
   /** Hide the panel, leaving the bubble. The input is left, so the page gets its keys back. */
@@ -563,15 +668,36 @@ export class Panel {
     this.setUnread(0)
   }
 
-  /** Room name and member count come from the room in 208; set them here. */
+  /** Room name and member count come from the room; one call paints both. */
   setRoom(roomName: string, members: number): void {
     this.name.textContent = roomName
-    this.members.textContent = this.memberText(members)
+    this.memberCount = Math.max(0, members)
+    this.members.textContent = this.joined ? this.memberText(this.memberCount) : ''
+  }
+
+  /**
+   * Whether there is a room behind the panel. Before one: the join box and no
+   * count. After one: the messages, the input, and how many are here.
+   */
+  setJoined(joined: boolean): void {
+    this.joined = joined
+    this.joinBox.hidden = joined
+    this.form.hidden = !joined
+    this.members.textContent = joined ? this.memberText(this.memberCount) : ''
   }
 
   /** Take the panel out of the page; the page keeps everything else. */
   destroy(): void {
     this.host.remove()
+  }
+
+  private addMessage(message: PanelMessage): void {
+    const item = document.createElement('li')
+    item.className = 'wp-msg'
+    item.append(element('span', 'wp-who', message.who), element('span', 'wp-what', message.text))
+    this.log.append(item)
+    while (this.log.childElementCount > PANEL_LIST_MAX) this.log.firstElementChild?.remove()
+    this.log.scrollTop = this.log.scrollHeight
   }
 
   private memberText(members: number): string {
@@ -667,6 +793,71 @@ export function existingPanel(root: Document = document): HTMLElement | null {
   return root.querySelector(PANEL_HOST_TAG)
 }
 
+/** The bits of a `chrome.runtime.Port` this file uses. */
+type ChromePort = {
+  postMessage(message: unknown): void
+  onMessage: { addListener(listener: (message: unknown) => void): void }
+  onDisconnect: { addListener(listener: () => void): void }
+}
+
+/** The bits of `chrome.runtime` this file uses. */
+export type ChromeRuntime = {
+  connect(info: { name: string }): ChromePort
+}
+
+/** The add-on's `chrome.runtime`, or null outside an extension (a test, a plain page). */
+export function chromeRuntime(): ChromeRuntime | null {
+  const runtime = (globalThis as { chrome?: { runtime?: Partial<ChromeRuntime> } }).chrome?.runtime
+  return runtime !== undefined && typeof runtime.connect === 'function' ? (runtime as ChromeRuntime) : null
+}
+
+/**
+ * Paint the panel from the room's one view: whether there is a room, its name
+ * and size, its messages, and the last refusal. Idempotent - the background
+ * sends the whole thing on every change, so the same call serves a page that
+ * has just loaded into a room and one that has been in it for an hour.
+ */
+export function applyView(panel: Panel, view: RoomView): void {
+  panel.setJoined(view.joined)
+  panel.setRoom(view.code === null ? 'Watch Party' : `Room ${view.code}`, view.memberCount)
+  panel.setMessages(view.messages)
+  panel.setSentence(view.sentence)
+}
+
+/**
+ * The bridge to the background (D3): one long-lived `Port`, two verbs out, the
+ * room's view in. The address is read by the app's own parser here - the panel
+ * hands over the text a person pasted, and a link the parser refuses never
+ * reaches the background at all.
+ */
+export function connectRoom(panel: Panel, runtime: ChromeRuntime | null = chromeRuntime()): void {
+  if (runtime === null) return
+  const port = runtime.connect({ name: ROOM_PORT })
+
+  panel.onJoin = (address: string, name: string): void => {
+    const reading = readJoinLink(address)
+    if (reading.kind === 'refused') {
+      panel.setSentence(reading.sentence)
+      return
+    }
+    panel.setSentence(null)
+    port.postMessage({ type: 'join', target: reading.target, name })
+  }
+  panel.onSend = (text: string): void => {
+    port.postMessage({ type: 'chat', text })
+  }
+
+  port.onMessage.addListener((message: unknown) => {
+    if (isViewMessage(message)) applyView(panel, message.view)
+  })
+  port.onDisconnect.addListener(() => {
+    // The background went away (a worker restart is session 2's, D9). The
+    // panel keeps what it shows and stops answering; nothing is invented here.
+    panel.onJoin = null
+    panel.onSend = null
+  })
+}
+
 /** The panel this page's script made, for the resize clamp. */
 let currentPanel: Panel | null = null
 
@@ -680,7 +871,11 @@ export function run(): void {
     window.addEventListener('message', (event: MessageEvent) => {
       if (isCandidatesMessage(event.data)) reporter.report(event.data)
     })
-    if (existingPanel() === null) currentPanel = new Panel()
+    if (existingPanel() === null) {
+      currentPanel = new Panel()
+      // The panel is the way in (D5), so the room's own bridge comes with it.
+      connectRoom(currentPanel)
+    }
     // A window that grew or shrank keeps the panel on the screen (the ticket's "clamped").
     window.addEventListener('resize', () => {
       if (currentPanel !== null) currentPanel.place(currentPanel.positionNow)

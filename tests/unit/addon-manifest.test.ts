@@ -122,13 +122,38 @@ test('only Firefox carries the Gecko id', () => {
   )
 })
 
-test('the background sends nothing yet', () => {
-  // The ticket's safety claim, as a check: the socket arrives in 208, so no
-  // WebSocket may appear here before the ticket that argues for it. Comments
-  // are stripped first, so this reads the code a browser would run rather than
-  // the prose that explains it.
-  const source = readFileSync(new URL('../../extension/src/background.ts', import.meta.url), 'utf8')
-  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
-  assert.equal(/WebSocket/.test(code), false, 'the background must not open a socket before 208')
-  assert.equal(/\bfetch\(/.test(code), false, 'the background must send no request before 208')
+/**
+ * The code a browser would run, from one add-on source file: comments stripped,
+ * so this reads the code rather than the prose that explains it.
+ */
+function addonCode(name: string): string {
+  const source = readFileSync(new URL(`../../extension/src/${name}`, import.meta.url), 'utf8')
+  return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+}
+
+test('the add-on dials the pasted room and fetches nothing else', () => {
+  // T208 supersedes 205's "sends nothing yet": the socket is now the ticket.
+  // The safety line is narrower and still a check - the add-on asks for no
+  // request of any kind, and it carries no host of its own to dial, so the one
+  // address it opens is the one the friend pasted.
+  for (const file of ['background.ts', 'content.ts', 'room.ts', 'bridge.ts']) {
+    const code = addonCode(file)
+    assert.equal(/\bfetch\(/.test(code), false, `${file} must send no request`)
+    assert.equal(/XMLHttpRequest/.test(code), false, `${file} must send no XHR`)
+    assert.equal(/https?:\/\//.test(code), false, `${file} must carry no http(s) address`)
+    assert.equal(/wss?:\/\/(?!\$\{)/.test(code), false, `${file} must carry no ws address literal`)
+  }
+
+  // The address is the app's own parser's answer, called where the link is read...
+  assert.match(
+    addonCode('content.ts'),
+    /from '\.\.\/\.\.\/src\/ui\/join\.ts'/,
+    "content.ts must read the pasted link with the app's parser (src/ui/join.ts)",
+  )
+  // ...and the one place a socket is made takes that URL as an argument (D3:
+  // the background owns it), so nothing in the add-on invents a second one.
+  assert.match(addonCode('room.ts'), /new WebSocket\(url\)/, 'room.ts must dial the address it was handed')
+  assert.equal(/new WebSocket\(/.test(addonCode('background.ts')), false, 'background.ts dials through room.ts')
+  assert.equal(/new WebSocket\(/.test(addonCode('content.ts')), false, 'content.ts holds no socket')
 })
+

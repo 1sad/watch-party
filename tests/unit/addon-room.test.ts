@@ -1,0 +1,312 @@
+/**
+ * Ticket 208: the add-on's seat, and the clock beside it.
+ *
+ * `extension/src/room.ts` is the socket client the **background** owns (D3), so
+ * it is the half a test can cover without a browser: the socket is injected,
+ * the timers are held still, and the storage is a map (D2: tests import
+ * `extension/src/*.ts` directly through `node --test`).
+ *
+ * The three cases the ticket names are "a welcome fills it", "a second connect
+ * presents the same id and proof" and "a refused hello leaves nothing stored".
+ * Beside them: the address is the app's parser's own, the offset a `pong`
+ * produces is kept, and the bridge's view shape is one shape on both sides.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  CLOCK_KEY,
+  RECONNECT_DELAY_MS,
+  RoomClient,
+  SEAT_KEY,
+  type AddonStore,
+  type RoomEvent,
+  type SocketLike,
+  type Timers,
+} from '../../extension/src/room.ts'
+import { emptyView, isJoinTarget, isViewMessage, viewMessage } from '../../extension/src/bridge.ts'
+import { ERROR_SENTENCES } from '../../src/shared/protocol.ts'
+import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
+
+/** A room address in the app's plain form; the parser turns it into a socket. */
+const LINK = 'http://10.0.0.9:8123/join?c=ABC234'
+const CODE = 'ABC234'
+
+function targetFor(link: string = LINK): JoinTarget {
+  const reading = readJoinLink(link)
+  assert.equal(reading.kind, 'target', `${link} must parse as a room address`)
+  return reading.kind === 'target' ? reading.target : ({} as JoinTarget)
+}
+
+/** The browser's `WebSocket`, as the client uses it, with the wire kept as data. */
+class FakeSocket implements SocketLike {
+  readonly url: string
+  readonly sent: Array<Record<string, unknown>> = []
+  closed = false
+  onopen: SocketLike['onopen'] = null
+  onmessage: SocketLike['onmessage'] = null
+  onclose: SocketLike['onclose'] = null
+  onerror: SocketLike['onerror'] = null
+
+  constructor(url: string) {
+    this.url = url
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>)
+  }
+
+  close(): void {
+    this.closed = true
+  }
+
+  open(): void {
+    this.onopen?.({})
+  }
+
+  deliver(frame: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(frame) })
+  }
+
+  drop(): void {
+    this.onclose?.({})
+  }
+
+  frames(type: string): Array<Record<string, unknown>> {
+    return this.sent.filter((frame) => frame.type === type)
+  }
+}
+
+/** One client with its socket, storage, timers and events all visible to a test. */
+class Harness {
+  readonly data = new Map<string, unknown>()
+  readonly sockets: FakeSocket[] = []
+  readonly events: RoomEvent[] = []
+  readonly beats: Array<() => void> = []
+  readonly later: Array<{ run: () => void; ms: number }> = []
+  readonly store: AddonStore
+  now = 5000
+  client: RoomClient
+
+  constructor(name: string | null = 'Ana') {
+    this.store = {
+      get: async (key: string): Promise<unknown> => this.data.get(key),
+      set: async (key: string, value: unknown): Promise<void> => {
+        this.data.set(key, value)
+      },
+      remove: async (key: string): Promise<void> => {
+        this.data.delete(key)
+      },
+    }
+    const timers: Timers = {
+      every: (run: () => void): unknown => {
+        this.beats.push(run)
+        return this.beats.length
+      },
+      after: (run: () => void, ms: number): unknown => {
+        this.later.push({ run, ms })
+        return this.later.length
+      },
+      cancel: (): void => {},
+    }
+    this.client = new RoomClient({
+      target: targetFor(),
+      name,
+      store: this.store,
+      onEvent: (event: RoomEvent): void => {
+        this.events.push(event)
+      },
+      now: (): number => this.now,
+      open: (url: string): SocketLike => {
+        const socket = new FakeSocket(url)
+        this.sockets.push(socket)
+        return socket
+      },
+      timers,
+    })
+  }
+
+  /** Read the seat back and dial, then settle the storage microtasks. */
+  async start(): Promise<void> {
+    await this.client.start()
+    await settle()
+  }
+
+  /** The socket the client dialled, opened, as the browser would. */
+  open(): FakeSocket {
+    const socket = this.sockets.at(-1)
+    assert.ok(socket, 'the client must have dialled a socket')
+    socket.open()
+    return socket
+  }
+
+  /** What the client last heard. */
+  last(): RoomEvent | undefined {
+    return this.events.at(-1)
+  }
+}
+
+/** Let the storage writes the client fires without awaiting run. */
+async function settle(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+/** A `welcome` for this room: one member, so the view has a count to show. */
+function welcome(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    type: 'welcome',
+    selfId: 'm1',
+    room: { code: CODE },
+    members: [{ id: 'm1' }, { id: 'owner' }],
+    chatTail: [],
+    epoch: 1,
+    proof: 'p1',
+    ...overrides,
+  }
+}
+
+test('the socket it dials is the app parser\'s: one listener, no query string', () => {
+  const target = targetFor()
+
+  assert.equal(target.host, '10.0.0.9')
+  assert.equal(target.port, 8123)
+  assert.equal(target.code, CODE)
+  assert.equal(target.socketUrl, 'ws://10.0.0.9:8123/')
+  assert.equal(isJoinTarget(target), true)
+
+  // The safety line, as a check: anything but `ws://<host>:<port>/` is refused,
+  // so a doctored request cannot point the add-on at another host or path.
+  assert.equal(isJoinTarget({ ...target, socketUrl: 'ws://evil.example:8123/' }), false)
+  assert.equal(isJoinTarget({ ...target, socketUrl: 'ws://10.0.0.9:8123/?c=ABC234' }), false)
+  assert.equal(isJoinTarget({ ...target, port: 0 }), false)
+  assert.equal(isJoinTarget('ws://10.0.0.9:8123/'), false)
+})
+
+test('a welcome fills the seat', async () => {
+  const harness = new Harness()
+  await harness.start()
+  const socket = harness.open()
+
+  // §5's join: the code, the name, and no id yet - there is no seat to present.
+  const hello = socket.frames('hello')
+  assert.equal(hello.length, 1, 'one hello per connection')
+  assert.deepEqual(hello[0], { type: 'hello', code: CODE, name: 'Ana' })
+
+  socket.deliver(welcome())
+  await settle()
+
+  assert.deepEqual(harness.data.get(SEAT_KEY), { id: 'm1', proof: 'p1', code: CODE, name: 'Ana' })
+  assert.equal(harness.client.seated, true)
+  assert.equal(harness.last()?.type, 'seated')
+})
+
+test('a second connect presents the same id and proof', async () => {
+  const first = new Harness()
+  await first.start()
+  first.open().deliver(welcome())
+  await settle()
+
+  // A new client over the same storage: a reload, or a worker that woke up.
+  const second = new Harness()
+  second.data.set(SEAT_KEY, first.data.get(SEAT_KEY))
+  await second.start()
+  const hello = second.open().frames('hello')
+
+  assert.equal(hello.length, 1)
+  assert.equal(hello[0].id, 'm1', 'the second hello must present the stored id')
+  assert.equal(hello[0].proof, 'p1', 'the second hello must present the stored proof')
+  assert.equal(hello[0].code, CODE)
+})
+
+test('a refused hello leaves nothing stored', async () => {
+  const harness = new Harness()
+  await harness.start()
+  const socket = harness.open()
+
+  socket.deliver({ type: 'error', code: 'bad_room', message: ERROR_SENTENCES.bad_room })
+  await settle()
+
+  assert.equal(harness.data.has(SEAT_KEY), false, 'a refused hello must store no seat')
+  assert.equal(harness.data.has(CLOCK_KEY), false, 'and no clock either')
+  assert.equal(harness.client.seated, false)
+
+  // The sentence is the app's own, not one written in the add-on.
+  const refused = harness.last()
+  assert.equal(refused?.type, 'refused')
+  assert.equal(refused?.type === 'refused' ? refused.sentence : null, ERROR_SENTENCES.bad_room)
+  // And it stops rather than knocking again on a room that said no.
+  assert.equal(socket.closed, true)
+  assert.equal(harness.sockets.length, 1)
+})
+
+test('a stored seat the room refuses is dropped', async () => {
+  const harness = new Harness()
+  harness.data.set(SEAT_KEY, { id: 'm1', proof: 'p0', code: CODE, name: 'Ana' })
+  harness.data.set(CLOCK_KEY, { code: CODE, offset: 12, rtt: 4 })
+  await harness.start()
+
+  assert.equal(harness.open().frames('hello')[0].id, 'm1')
+  harness.sockets[0].deliver({ type: 'error', code: 'bad_room', message: ERROR_SENTENCES.bad_room })
+  await settle()
+
+  assert.equal(harness.data.has(SEAT_KEY), false, 'a seat the room refused is not kept')
+  assert.equal(harness.data.has(CLOCK_KEY), false)
+})
+
+test('the clock: a ping every beat, and a pong\'s offset kept beside the seat', async () => {
+  const harness = new Harness()
+  await harness.start()
+  const socket = harness.open()
+  socket.deliver(welcome())
+  await settle()
+
+  // §6.1: the same frame is the presence beat and the sample.
+  assert.equal(harness.beats.length, 1, 'one beat per connection')
+  harness.beats[0]()
+  const pings = socket.frames('ping')
+  assert.equal(pings.length, 1)
+  assert.equal(pings[0].t0, 5000)
+
+  // t0 ours (5000), t1/t2 the room's, t3 this instant - the app's own arithmetic.
+  harness.now = 6000
+  socket.deliver({ type: 'pong', t0: 5000, t1: 5100, t2: 5101 })
+  await settle()
+
+  const rtt = 6000 - 5000 - (5101 - 5100)
+  const offset = ((5100 - 5000) + (5101 - 6000)) / 2
+  assert.deepEqual(harness.data.get(CLOCK_KEY), { code: CODE, offset, rtt })
+  assert.equal(harness.client.offset, offset)
+  assert.equal(harness.client.authorityNow, 6000 + offset)
+})
+
+test('a dropped socket reconnects once, presenting the same seat', async () => {
+  const harness = new Harness()
+  await harness.start()
+  const first = harness.open()
+  first.deliver(welcome())
+  await settle()
+
+  first.drop()
+  assert.equal(harness.later.length, 1, 'one reconnect is scheduled, not a loop')
+  assert.equal(harness.later[0].ms, RECONNECT_DELAY_MS)
+
+  harness.later[0].run()
+  assert.equal(harness.sockets.length, 2, 'the reconnect dialled a second socket')
+  assert.equal(harness.open().frames('hello')[0].id, 'm1', 'and it presents the stored seat')
+
+  // A second drop with no welcome in between is the end of this client: the
+  // card says the room is unreachable rather than dialling forever.
+  harness.sockets[1].drop()
+  await settle()
+  assert.equal(harness.sockets.length, 2)
+  assert.equal(harness.last()?.type, 'lost')
+})
+
+test('the view the background sends is the one shape the page accepts', () => {
+  const message = viewMessage(emptyView())
+
+  assert.equal(isViewMessage(message), true)
+  assert.equal(isViewMessage({ type: 'chat', text: 'hi' }), false)
+  assert.equal(isViewMessage({ kind: message.kind, view: { joined: true } }), false)
+  assert.equal(isViewMessage(null), false)
+})
