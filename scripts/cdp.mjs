@@ -17,6 +17,7 @@
 //   node scripts/cdp.mjs visible <target-id|index> [--port 9222]
 //   node scripts/cdp.mjs reveal <target-id|index> [--port 9222]
 //   node scripts/cdp.mjs load-unpacked <folder> [--port 9222]
+//   node scripts/cdp.mjs worker-stop [--port 9222]
 //
 // stdout carries the answer and nothing else: JSON for `targets`, the
 // expression's value for `eval`, the file's path for `shot`, one line naming
@@ -71,6 +72,15 @@
 // `--load-extension` stopped working in Chrome 137: 158 ignores it in silence
 // (T204). `scripts/browser-open.ps1 -Extension <folder>` calls this after the
 // launch, so a worker never has to know how an add-on gets loaded.
+//
+// `worker-stop` puts the add-on's MV3 service worker to sleep on demand, which
+// the engine does by itself only after 30 s to 3 minutes of no events
+// (`docs/spec.md` §10.2) - too slow to build a check on (T216). It lists the
+// browser's targets, keeps the `service_worker` ones under a
+// `chrome-extension://` origin whose manifest names the add-on, and ends each
+// of them, then prints what the listing still holds, so a caller reads the
+// worker gone rather than trusting the exit code. No worker running is one line
+// on stderr and exit 1; a mistyped argument is exit 2.
 import { mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 
@@ -85,6 +95,28 @@ const FRAME_BUDGET_MS = 500
 const FRAME_ANSWER_TIMEOUT_MS = 3_000
 /** How long a restored window may take to report itself visible again. */
 const REVEAL_SETTLE_MS = 250
+/**
+ * The add-on this tool drives, by the name its manifest carries
+ * (`extension/manifest.chrome.json`). A `service_worker` target says nothing
+ * about which extension it belongs to - the browser's own component extensions
+ * run workers of their own - so the manifest read inside the worker is what
+ * tells the add-on's apart from theirs (T216).
+ */
+const ADDON_NAME = 'Watch Party'
+/**
+ * How long `ServiceWorker.enable`'s version list may take to arrive. Its
+ * `workerVersionUpdated` events follow the command asynchronously, so this is a
+ * bounded wait rather than an answer.
+ */
+const WORKER_VERSIONS_WAIT_MS = 600
+/**
+ * How long a stopped worker may still be listed before it is called gone. The
+ * engine tears it down asynchronously, so the instant after the stop answers
+ * the target can still be in the list - the same stop, read a moment later, is
+ * not (measured on Chrome 158, T216).
+ */
+const WORKER_SETTLE_MS = 1_000
+const WORKER_SETTLE_POLL_MS = 100
 
 const USAGE = [
   'usage:',
@@ -97,6 +129,7 @@ const USAGE = [
   '  node scripts/cdp.mjs visible <target-id|index> [--port 9222]',
   '  node scripts/cdp.mjs reveal <target-id|index> [--port 9222]',
   '  node scripts/cdp.mjs load-unpacked <folder> [--port 9222]',
+  '  node scripts/cdp.mjs worker-stop [--port 9222]',
 ].join('\n')
 
 /** A problem worth one line on stderr. `usage` separates a typo from a failure. */
@@ -161,8 +194,8 @@ function parseArgs(argv) {
   return { port, positional, double, at }
 }
 
-/** The page targets of the window on `port`, or one clear line saying there is none. */
-async function pageTargets(port) {
+/** Every target the window's endpoint lists, of any type, or one clear line saying there is none. */
+async function listTargets(port) {
   const url = `http://127.0.0.1:${port}/json/list`
   let response
   try {
@@ -177,10 +210,27 @@ async function pageTargets(port) {
     throw new CliError(`no DevTools endpoint on 127.0.0.1:${port} - it answered HTTP ${response.status}`)
   }
 
-  const list = await response.json()
+  return response.json()
+}
+
+/** The page targets of the window on `port`, or one clear line saying there is none. */
+async function pageTargets(port) {
+  const list = await listTargets(port)
   return list
     .filter((target) => target.type === 'page' && target.webSocketDebuggerUrl)
     .map((target) => ({ id: target.id, title: target.title, url: target.url, webSocketDebuggerUrl: target.webSocketDebuggerUrl }))
+}
+
+/** The `service_worker` targets of an add-on: an extension origin, and a socket of its own to read it over. */
+function extensionWorkers(list) {
+  return list.filter(
+    (target) =>
+      target.type === 'service_worker' &&
+      typeof target.url === 'string' &&
+      target.url.startsWith('chrome-extension://') &&
+      typeof target.webSocketDebuggerUrl === 'string' &&
+      target.webSocketDebuggerUrl !== '',
+  )
 }
 
 /**
@@ -510,16 +560,210 @@ function keySteps(definition) {
   ]
 }
 
+/**
+ * The manifest a running service worker carries: its name and version, read
+ * inside the worker. It is how a worker is known to be the add-on's rather than
+ * one of the browser's own component extensions, which no field of the target
+ * list distinguishes. `null` when the worker holds no answer - it went away
+ * between the listing and this read, or is no extension's.
+ */
+const READ_WORKER_MANIFEST = `(() => {
+  try {
+    const manifest = chrome.runtime.getManifest()
+    return { name: manifest.name, version: manifest.version }
+  } catch {
+    return null
+  }
+})()`
+
+async function readWorkerManifest(webSocketUrl) {
+  let answer
+  try {
+    answer = await send(webSocketUrl, 'Runtime.evaluate', { expression: READ_WORKER_MANIFEST, returnByValue: true })
+  } catch {
+    return null
+  }
+  const manifest = answer?.result?.value
+  return typeof manifest?.name === 'string' ? manifest : null
+}
+
+/**
+ * Ends the workers it is given over the browser's socket and says how, one line
+ * each. Both routes are real. `ServiceWorker.stopWorker` is the domain that owns
+ * a worker's lifetime, but it belongs to a *page's* session and needs a
+ * `versionId`, which only `ServiceWorker.enable`'s asynchronous
+ * `workerVersionUpdated` events carry - so this listens while it asks. When no
+ * page session, no version or a refusal gets in the way, `Target.closeTarget` on
+ * the worker's own target ends it instead: measured on Chrome 158, either route
+ * leaves the target list without it (T216).
+ */
+function stopWorkers(browserUrl, pageTargetId, workers) {
+  return new Promise((settle, reject) => {
+    const socket = new WebSocket(browserUrl)
+    const waiting = new Map()
+    const versions = []
+    let next = 0
+
+    const close = () => {
+      try {
+        socket.close()
+      } catch {
+        // The answer is already read, or the socket is already gone.
+      }
+    }
+    const fail = (error) => {
+      close()
+      reject(error instanceof CliError ? error : new CliError(`${error?.message ?? error}`))
+    }
+    const ask = (method, params = {}, sessionId) =>
+      new Promise((answer, refused) => {
+        const id = ++next
+        const timer = setTimeout(() => {
+          waiting.delete(id)
+          refused(new CliError(`${method} got no answer within ${ANSWER_TIMEOUT_MS / 1000} s`))
+        }, ANSWER_TIMEOUT_MS)
+        waiting.set(id, {
+          method,
+          answer: (value) => {
+            clearTimeout(timer)
+            answer(value)
+          },
+          refused: (error) => {
+            clearTimeout(timer)
+            refused(error)
+          },
+        })
+        socket.send(JSON.stringify({ id, sessionId, method, params }))
+      })
+
+    socket.onerror = () => fail(new CliError(`could not open the browser's DevTools socket at ${browserUrl}`))
+    socket.onmessage = (event) => {
+      let message
+      try {
+        message = JSON.parse(event.data)
+      } catch {
+        return
+      }
+      if (message.method === 'ServiceWorker.workerVersionUpdated') {
+        versions.push(...(message.params?.versions ?? []))
+      }
+      const waiter = waiting.get(message.id)
+      if (!waiter) return
+      waiting.delete(message.id)
+      if (message.error) waiter.refused(new CliError(`${waiter.method} refused: ${message.error.message}`))
+      else waiter.answer(message.result)
+    }
+
+    socket.onopen = async () => {
+      const stopped = []
+      // The ServiceWorker domain lives on a page's session, so any page hosts it.
+      let sessionId = null
+      if (pageTargetId !== null) {
+        try {
+          sessionId = (await ask('Target.attachToTarget', { targetId: pageTargetId, flatten: true })).sessionId
+          await ask('ServiceWorker.enable', {}, sessionId)
+          await sleep(WORKER_VERSIONS_WAIT_MS)
+        } catch {
+          // No page session to reach the versions through: closeTarget it is.
+          sessionId = null
+        }
+      }
+
+      try {
+        for (const worker of workers) {
+          const version = versions.filter((candidate) => candidate.scriptURL === worker.url).at(-1)
+          let route = null
+          if (sessionId !== null && version) {
+            try {
+              await ask('ServiceWorker.stopWorker', { versionId: version.versionId }, sessionId)
+              route = 'ServiceWorker.stopWorker'
+            } catch {
+              route = null
+            }
+          }
+          if (route === null) {
+            const answer = await ask('Target.closeTarget', { targetId: worker.id })
+            if (answer?.success === false) {
+              throw new CliError(`stopping ${worker.url} failed: Target.closeTarget answered success: false`)
+            }
+            route = 'Target.closeTarget'
+          }
+          stopped.push(`stopped ${worker.id} ${worker.url} (${route})`)
+        }
+      } catch (error) {
+        return fail(error)
+      }
+
+      close()
+      settle(stopped)
+    }
+  })
+}
+
+/**
+ * The extension workers the listing still holds once the stopped ones have had
+ * `WORKER_SETTLE_MS` to leave it. A stopped worker is torn down asynchronously,
+ * so asking once, the instant the stop answers, can report a worker that is on
+ * its way out.
+ */
+async function workersAfterStop(port, stoppedIds) {
+  const deadline = Date.now() + WORKER_SETTLE_MS
+  let remaining = extensionWorkers(await listTargets(port))
+  while (Date.now() < deadline && remaining.some((target) => stoppedIds.has(target.id))) {
+    await sleep(WORKER_SETTLE_POLL_MS)
+    remaining = extensionWorkers(await listTargets(port))
+  }
+  return remaining
+}
+
 async function run(command, rest, port, double, at) {
   // Checked before the endpoint is dialled: a typo is not a missing window.
-  if (command !== 'targets' && command !== 'eval' && command !== 'shot' && command !== 'click' && command !== 'type' && command !== 'key' && command !== 'visible' && command !== 'reveal' && command !== 'load-unpacked') {
+  if (command !== 'targets' && command !== 'eval' && command !== 'shot' && command !== 'click' && command !== 'type' && command !== 'key' && command !== 'visible' && command !== 'reveal' && command !== 'load-unpacked' && command !== 'worker-stop') {
     throw new CliError(`"${command ?? ''}" is not a subcommand.\n${USAGE}`, true)
   }
 
   const press = command === 'key' ? pressTarget(rest) : null
 
+  // A worker belongs to the browser, not to a page, so this reads the whole
+  // target list from the browser's own endpoint (T216).
+  if (command === 'worker-stop') {
+    // Checked before the endpoint is dialled, like `key`'s name: the shape of
+    // the command is a typo's business, not a missing window's.
+    if (rest.length > 0) {
+      throw new CliError(`worker-stop takes no arguments, got "${rest.join(' ')}"`, true)
+    }
+
+    const list = await listTargets(port)
+    const addons = []
+    for (const worker of extensionWorkers(list)) {
+      const manifest = await readWorkerManifest(worker.webSocketDebuggerUrl)
+      if (manifest === null || manifest.name !== ADDON_NAME) continue
+      addons.push({ id: worker.id, url: worker.url })
+    }
+    if (addons.length === 0) {
+      throw new CliError(`no ${ADDON_NAME} service worker is running - nothing to stop (a page reload wakes it)`)
+    }
+
+    const page = list.find((target) => target.type === 'page' && target.webSocketDebuggerUrl)
+    const browser = await browserSocketUrl(port)
+    for (const line of await stopWorkers(browser, page?.id ?? null, addons)) {
+      process.stdout.write(`${line}\n`)
+    }
+
+    // What the listing still holds, so a caller sees the worker gone instead of
+    // trusting the exit code - and sees it woken again when a page keeps
+    // messaging a worker that was only just stopped.
+    const remaining = await workersAfterStop(port, new Set(addons.map((addon) => addon.id)))
+    process.stdout.write(
+      remaining.length === 0
+        ? 'extension worker targets left: none\n'
+        : `extension worker targets left: ${remaining.length} - ${remaining.map((target) => `${target.id} ${target.url}`).join(', ')}\n`,
+    )
+    return
+  }
+
   // The browser's own socket, not a page's: loading an add-on belongs to the
-  // browser, so this is the one command that never lists the pages (T204).
+  // browser, so this command never lists the pages (T204).
   if (command === 'load-unpacked') {
     const [folder, ...extra] = rest
     if (folder === undefined || extra.length > 0) {
