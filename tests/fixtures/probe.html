@@ -110,20 +110,36 @@
   const frameUrl = 'http://' + otherHost + (location.port ? ':' + location.port : '')
     + '/probe.html?player=1'
 
+  // T223b: `?playerFrame=rewrite` puts the player on the page at load and has it
+  // rewrite its own address before any fullscreen - the owner's site's shape,
+  // where the player's query is not the one the site first gave the `<iframe>`.
+  // Without the flag nothing about this page changes: the frame is made by the
+  // press, as ticket 223's check made it.
+  const rewrites = new URLSearchParams(location.search).get('playerFrame') === 'rewrite'
+
+  function playerFrame() {
+    let player = document.getElementById('player')
+    if (player !== null) return player
+    player = document.createElement('iframe')
+    player.id = 'player'
+    player.src = frameUrl + (rewrites ? '&rewrite=1' : '')
+    player.style.width = '960px'
+    player.style.height = '540px'
+    player.style.border = '1px solid #3b3f48'
+    player.style.background = '#000'
+    // Ticket 223b: the player frame fullscreens its own document in one of the
+    // cases below, and a frame may do that only when it is allowed to.
+    player.setAttribute('allow', 'fullscreen')
+    player.setAttribute('allowfullscreen', '')
+    document.getElementById('stage').append(player)
+    return player
+  }
+
+  if (rewrites) playerFrame()
+
   document.getElementById('frame-fullscreen').addEventListener('click', () => {
     // Reached by a real press only: the same call from eval is refused.
-    let player = document.getElementById('player')
-    if (player === null) {
-      player = document.createElement('iframe')
-      player.id = 'player'
-      player.src = frameUrl
-      player.style.width = '960px'
-      player.style.height = '540px'
-      player.style.border = '1px solid #3b3f48'
-      player.style.background = '#000'
-      document.getElementById('stage').append(player)
-    }
-    player.requestFullscreen().catch((error) => { fs.textContent = 'player fullscreen refused ' + error.name })
+    playerFrame().requestFullscreen().catch((error) => { fs.textContent = 'player fullscreen refused ' + error.name })
   })
 
   document.getElementById('playpause').addEventListener('click', () => {
@@ -152,28 +168,56 @@
   // It says out loud what its own document knows about fullscreen, so a
   // photograph of the fullscreen picture is evidence rather than a claim, and it
   // marks its own document element for anything that can reach it.
-  if (new URLSearchParams(location.search).get('player') === '1') {
-    document.title = 'probe player frame'
-    document.documentElement.dataset.wpProbeFrame = '1'
-    const film = document.createElement('video')
-    film.src = 'fixture.mp4'
-    film.controls = true
-    film.muted = true
-    film.loop = true
-    film.setAttribute('playsinline', '')
-    film.style.cssText = 'display:block;width:100vw;height:100vh;background:#000'
-    const readout = document.createElement('p')
-    readout.id = 'frame-fs'
-    readout.style.cssText = 'position:fixed;left:8px;top:8px;margin:0;color:#8fd;'
-      + 'font:14px ui-monospace,monospace;z-index:5'
-    const showFrameFullscreen = () => {
-      const element = document.fullscreenElement
-      readout.textContent = 'frame fullscreen ' + (element === null ? 'none' : element.tagName)
+  //
+  // T223b: `?rewrite=1` is the site's player rewriting its own address - the
+  // query gains the player's own parameters (`lang`, `autoplay`, `t`). It
+  // navigates to the rewritten address rather than calling `history.replaceState`
+  // because the address this document's content script claims has to be the
+  // rewritten one: a history change leaves the claim that was sent before it, and
+  // the old matching would then have matched by accident. One navigation, before
+  // any fullscreen, so a check presses fullscreen on the frame the top document
+  // named by its *first* address.
+  const playerSearch = new URLSearchParams(location.search)
+  if (playerSearch.get('player') === '1') {
+    if (playerSearch.get('rewrite') === '1' && !playerSearch.has('lang')) {
+      location.replace('?player=1&rewrite=1&lang=sub&autoplay=1&t=0')
+    } else {
+      document.title = 'probe player frame'
+      document.documentElement.dataset.wpProbeFrame = '1'
+      const film = document.createElement('video')
+      film.src = 'fixture.mp4'
+      film.controls = true
+      film.muted = true
+      film.loop = true
+      film.setAttribute('playsinline', '')
+      film.style.cssText = 'display:block;width:100vw;height:100vh;background:#000'
+      const readout = document.createElement('p')
+      readout.id = 'frame-fs'
+      readout.style.cssText = 'position:fixed;left:8px;top:8px;margin:0;color:#8fd;'
+        + 'font:14px ui-monospace,monospace;z-index:5'
+      const showFrameFullscreen = () => {
+        const element = document.fullscreenElement
+        readout.textContent = 'frame fullscreen ' + (element === null ? 'none' : element.tagName)
+      }
+      document.addEventListener('fullscreenchange', showFrameFullscreen)
+      // Ticket 223b's other case: a frame that fullscreens its own document claims
+      // directly, and nothing about the address matching is involved in it.
+      const own = document.createElement('button')
+      own.id = 'frame-fullscreen-own'
+      own.type = 'button'
+      own.textContent = 'Fullscreen this document'
+      own.style.cssText = 'position:fixed;left:8px;top:32px;z-index:6;'
+        + 'font:14px ui-monospace,monospace;padding:4px 8px'
+      own.addEventListener('click', () => {
+        // Reached by a real press only: the same call from eval is refused.
+        document.documentElement.requestFullscreen().catch((error) => {
+          readout.textContent = 'frame fullscreen refused ' + error.name
+        })
+      })
+      document.body.replaceChildren(film, readout, own)
+      showFrameFullscreen()
+      film.play().catch(() => {})
     }
-    document.addEventListener('fullscreenchange', showFrameFullscreen)
-    document.body.replaceChildren(film, readout)
-    showFrameFullscreen()
-    film.play().catch(() => {})
   }
 </script>
 </body>

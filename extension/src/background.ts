@@ -133,11 +133,21 @@ let store: AddonStore | null = null
  * document's `<iframe>`. So the route is the top document's: it names the frame
  * by address, and the frame's own claim supplies its token. A frame that
  * fullscreens its own document is the other route, and reports it directly.
+ *
+ * By address means by **origin and path** (T223b): a player that rewrites its own
+ * URL changes only the query, and the `<iframe>` keeps the address the site first
+ * gave it, so comparing whole addresses left the home unset on a first load.
  */
 let panelHome: string | null = null
 
+/** One document's own word on where it is (T223): the token, and the address it claimed. */
+export interface DocumentClaim {
+  token: string
+  href: string
+}
+
 /** Every document's last claim, by the port it arrived on: its token and address. */
-const claims = new Map<PortLike, { token: string; href: string }>()
+const claims = new Map<PortLike, DocumentClaim>()
 
 /** The document that owns a fullscreen element painting children, if one does. */
 let ownerToken: string | null = null
@@ -145,10 +155,49 @@ let ownerToken: string | null = null
 /** The address of the frame the top document says holds the fullscreen element. */
 let frameHome: string | null = null
 
-/** The token of the document at an address, once one has reported it. */
+/**
+ * The part of an address a page's own URL rewrite leaves alone: its origin and
+ * its path (T223b). `null` when the address will not parse, or is empty.
+ *
+ * The query and the fragment are dropped on purpose. A player that rewrites its
+ * own URL rewrites those (`?t=0&autoplay=1`, the episode's own `lang`), and the
+ * top document's `<iframe>` still carries the address the site first gave it -
+ * so on a first load the two addresses differed and no document was named the
+ * panel's home (221 session 3, read 3). The origin and the path are what say
+ * *which* document this is; the rest is the same document saying it again.
+ */
+export function frameAddressKey(href: string): string | null {
+  if (href === '') return null
+  try {
+    const url = new URL(href)
+    return `${url.protocol}//${url.host}${url.pathname}`
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The document at an address, once one has claimed it (T223b).
+ *
+ * The exact address wins. Failing that, a claim whose origin and path are the
+ * same is that document with its query rewritten - and only when it is the one
+ * claimant on that path: two documents on one path differ only by their queries,
+ * which is exactly what this ignores, so a tie names nobody and the panel stays
+ * in the top document rather than moving to a guess.
+ */
+export function frameTokenAt(frameHref: string, documents: Iterable<DocumentClaim>): string | null {
+  const all: DocumentClaim[] = []
+  for (const claim of documents) if (claim.href !== '') all.push(claim)
+  for (const claim of all) if (claim.href === frameHref) return claim.token
+  const key = frameAddressKey(frameHref)
+  if (key === null) return null
+  const samePath = all.filter((claim) => frameAddressKey(claim.href) === key)
+  return samePath.length === 1 ? samePath[0].token : null
+}
+
+/** The token of the document at an address, in this worker's claims. */
 function tokenAt(href: string): string | null {
-  for (const claim of claims.values()) if (claim.href !== '' && claim.href === href) return claim.token
-  return null
+  return frameTokenAt(href, claims.values())
 }
 
 /**
