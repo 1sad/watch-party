@@ -16,6 +16,7 @@
 //   node scripts/cdp.mjs key <target-id|index> <key> [--port 9222]
 //   node scripts/cdp.mjs visible <target-id|index> [--port 9222]
 //   node scripts/cdp.mjs reveal <target-id|index> [--port 9222]
+//   node scripts/cdp.mjs load-unpacked <folder> [--port 9222]
 //
 // stdout carries the answer and nothing else: JSON for `targets`, the
 // expression's value for `eval`, the file's path for `shot`, one line naming
@@ -62,7 +63,15 @@
 // domain - the one move that brings a covered window forward where
 // `Page.bringToFront` and `SetWindowPos(HWND_TOP)` do not (T187) - then reads
 // the state back, so the command itself prints what it achieved (T194).
-import { mkdirSync, writeFileSync } from 'node:fs'
+//
+// `load-unpacked` is the odd one: it drives no page. It dials the **browser**'s
+// own socket from `/json/version` and asks Chrome for `Extensions.loadUnpacked`
+// with the folder's absolute path, printing the extension id Chrome answered.
+// It is the route a real Chrome takes an unpacked add-on from, because
+// `--load-extension` stopped working in Chrome 137: 158 ignores it in silence
+// (T204). `scripts/browser-open.ps1 -Extension <folder>` calls this after the
+// launch, so a worker never has to know how an add-on gets loaded.
+import { mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 
 const DEFAULT_PORT = 9222
@@ -87,6 +96,7 @@ const USAGE = [
   '  node scripts/cdp.mjs key <target-id|index> <key> [--port 9222]',
   '  node scripts/cdp.mjs visible <target-id|index> [--port 9222]',
   '  node scripts/cdp.mjs reveal <target-id|index> [--port 9222]',
+  '  node scripts/cdp.mjs load-unpacked <folder> [--port 9222]',
 ].join('\n')
 
 /** A problem worth one line on stderr. `usage` separates a typo from a failure. */
@@ -502,11 +512,43 @@ function keySteps(definition) {
 
 async function run(command, rest, port, double, at) {
   // Checked before the endpoint is dialled: a typo is not a missing window.
-  if (command !== 'targets' && command !== 'eval' && command !== 'shot' && command !== 'click' && command !== 'type' && command !== 'key' && command !== 'visible' && command !== 'reveal') {
+  if (command !== 'targets' && command !== 'eval' && command !== 'shot' && command !== 'click' && command !== 'type' && command !== 'key' && command !== 'visible' && command !== 'reveal' && command !== 'load-unpacked') {
     throw new CliError(`"${command ?? ''}" is not a subcommand.\n${USAGE}`, true)
   }
 
   const press = command === 'key' ? pressTarget(rest) : null
+
+  // The browser's own socket, not a page's: loading an add-on belongs to the
+  // browser, so this is the one command that never lists the pages (T204).
+  if (command === 'load-unpacked') {
+    const [folder, ...extra] = rest
+    if (folder === undefined || extra.length > 0) {
+      throw new CliError('load-unpacked needs the folder of an unpacked add-on', true)
+    }
+
+    const path = resolve(folder)
+    let entry
+    try {
+      entry = statSync(path)
+    } catch {
+      throw new CliError(`no folder at ${path}`)
+    }
+    if (!entry.isDirectory()) throw new CliError(`${path} is not a folder`)
+
+    const socket = await browserSocketUrl(port)
+    const answer = await send(socket, 'Extensions.loadUnpacked', { path })
+    if (answer.exceptionDetails) {
+      throw new CliError(`Extensions.loadUnpacked refused: ${answer.exceptionDetails.text ?? 'no reason given'}`)
+    }
+    const id = answer?.id
+    if (typeof id !== 'string' || id === '') {
+      throw new CliError(`Extensions.loadUnpacked answered without an id: ${JSON.stringify(answer)}`)
+    }
+    // The id alone on stdout: it is what browser-open.ps1 quotes, and what
+    // proves the add-on is in the browser rather than merely asked for.
+    process.stdout.write(`${id}\n`)
+    return
+  }
 
   const targets = await pageTargets(port)
 

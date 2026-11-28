@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "wp-mini",
+  "version": "0.0.1",
+  "description": "A fixture, not the add-on: it proves a browser can be given one (T204).",
+  "host_permissions": ["http://127.0.0.1:8123/*"],
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1:8123/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

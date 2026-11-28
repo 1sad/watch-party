@@ -5,6 +5,8 @@
 #   powershell -NoProfile -File scripts/browser-open.ps1 -Url <url> -Port 9333
 #   powershell -NoProfile -File scripts/browser-open.ps1 -Url <url> -Port 9333 -Width 390 -Height 844
 #   powershell -NoProfile -File scripts/browser-open.ps1 -Url <url> -Name "C:\Program Files\Vivaldi\Application\vivaldi.exe"
+#   powershell -NoProfile -File scripts/browser-open.ps1 -Url <url> -Extension tests/fixtures/addon-mini
+#   powershell -NoProfile -File scripts/browser-open.ps1 -Url <url> -Extension <folder> -Profile <dir>
 #   powershell -NoProfile -File scripts/browser-open.ps1 -Close
 #
 # The browser is msedge.exe, falling back to chrome.exe, from the standard
@@ -21,6 +23,36 @@
 #   port:    the DevTools port, which is what cdp.mjs --port <n> takes
 #   profile: the throwaway folder, removed by -Close (or swept after a day)
 #   size:    <width>x<height> when the window size was asked for, else default
+#
+# -Extension <folder> starts the browser with that unpacked add-on loaded, which
+# is what every live check in the add-on phase stands on (T204). A folder with
+# no manifest.json in it is refused before anything is started: one line on
+# stderr, exit 2, no browser, no profile written. The route is measured, not
+# assumed - Chrome 137 removed --load-extension, and the Chrome installed here
+# (158) ignores it in silence, so asking for the add-on that way leaves the page
+# untouched and prints no complaint at all:
+#
+#   --load-extension=<folder> ... -> node scripts/cdp.mjs eval 0 "document.documentElement.dataset.wpMini" -> null
+#
+# Three routes are tried, in order, and the first that proves itself is kept:
+#   1. loadUnpacked - `node scripts/cdp.mjs load-unpacked <folder> --port <n>`,
+#      which dials the browser's own DevTools socket and sends
+#      Extensions.loadUnpacked; Chrome answers with the extension id.
+#   2. flags - the same call after a relaunch with
+#      --enable-unsafe-extension-debugging, the switch Chrome's Extensions
+#      domain is gated on in the builds that refuse it.
+#   3. profile - a browser started on `-Profile <dir>`, where a person loaded
+#      the add-on once through chrome://extensions and it is reused. A worker
+#      cannot reach chrome://extensions, so this route needs the lead once; the
+#      block then says route=profile.
+# A route that loads the add-on is proved by Chrome's own answer, and the block
+# gains two lines: extension=<abs folder> and route=<loadUnpacked|flags|profile>.
+# -Profile given alone is route 3 with no folder to name, so the block says
+# extension=none: the add-on, if there is one, lives in that profile.
+# The address is then opened in a fresh tab, because a content script is only
+# injected into pages that load after the add-on is in place; the tab the launch
+# started is closed again, so `cdp.mjs eval 0` reads the page the caller asked
+# for. With -Profile the folder is the caller's and is never removed by -Close.
 #
 # The port is checked before anything is started: a port already listening is
 # refused with one line on stderr and exit 2, never silently shared. The script
@@ -74,6 +106,10 @@ param(
   [int]$Height = 0,
 
   [string]$Name = 'edge',
+
+  [string]$Extension,
+
+  [string]$Profile,
 
   [switch]$Close
 )
@@ -293,12 +329,17 @@ function Close-RecordedBrowsers {
     $exe = [string]$record.exe
     $profile = [string]$record.profile
     $port = [int]$record.port
+    # A profile the caller passed with -Profile is theirs: -Close ends the
+    # browser it started and never removes a folder a person keeps. A record
+    # written before this field existed is a throwaway one (T204).
+    $keepProfile = $false
+    if ($record.PSObject.Properties.Name -contains 'persistent') { $keepProfile = [bool]$record.persistent }
     $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
 
     if (-not $proc) {
       Write-Output ("closed: pid {0} ({1}) had already exited" -f $targetPid, $exe)
       Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
-      Remove-ProfileQuietly $profile | Out-Null
+      if (-not $keepProfile) { Remove-ProfileQuietly $profile | Out-Null }
       continue
     }
 
@@ -367,7 +408,7 @@ function Close-RecordedBrowsers {
     }
 
     Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
-    Remove-ProfileQuietly $profile | Out-Null
+    if (-not $keepProfile) { Remove-ProfileQuietly $profile | Out-Null }
   }
 
   Write-Output ("closed: {0}" -f $closed)
@@ -426,7 +467,8 @@ function Test-RequestedPageShown([int]$PortToRead, [string]$Wanted) {
 # Opens the address as a new tab and waits for that tab to leave about:blank.
 # Used only when the browser's startup page took the window: /json/new is part
 # of the same DevTools endpoint cdp.mjs speaks, and the new tab becomes the
-# active one, so the page a caller asked for is the one cdp.mjs sees first.
+# active one, so the page a caller asked for is the one cdp.mjs sees first. It
+# answers the new tab's id, which is what says it is the tab to keep (T204).
 function Open-RequestedPage([int]$PortToOpen, [string]$Wanted) {
   $escaped = [uri]::EscapeDataString($Wanted)
   $deadline = (Get-Date).AddSeconds(30)
@@ -449,13 +491,166 @@ function Open-RequestedPage([int]$PortToOpen, [string]$Wanted) {
       foreach ($target in @(Get-PageTargets $PortToOpen)) {
         if ($target.id -ne $created.id) { continue }
         $got = [string]$target.url
-        if ($got -and $got -ne 'about:blank') { return $true }
+        if ($got -and $got -ne 'about:blank') { return $created.id }
       }
       Start-Sleep -Milliseconds 250
     }
     return $false
   }
   return $false
+}
+
+# --- bringing an unpacked add-on into the browser (T204) -------------------
+# The address is opened again in a fresh tab once the add-on is in place, and
+# the tabs it replaces are closed. This is the one ordering that works: Chrome
+# injects a content script into a page that loads after the add-on was loaded,
+# never into a page already open when it arrived. The new tab is the first page
+# in /json/list, so `cdp.mjs eval 0` then reads the page the caller asked for.
+function Reset-RequestedPage([int]$PortToReset, [string]$Wanted) {
+  $stale = @(Get-PageTargets $PortToReset | ForEach-Object { $_.id })
+  $fresh = Open-RequestedPage $PortToReset $Wanted
+  if (-not $fresh) { return $false }
+
+  foreach ($staleId in $stale) {
+    if ($staleId -eq $fresh) { continue }
+    try {
+      Invoke-WebRequest -Uri ('http://127.0.0.1:{0}/json/close/{1}' -f $PortToReset, $staleId) -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop | Out-Null
+    }
+    catch {
+      # A tab that has already gone is nothing to report: the page is the point.
+    }
+  }
+  return (Test-RequestedPageShown $PortToReset $Wanted)
+}
+
+# The browser-level call lives in scripts/cdp.mjs, which owns this repo's one
+# raw-CDP client (T204): this script speaks only the DevTools HTTP endpoints, so
+# it asks the tool that already speaks WebSocket. The answer is the extension id
+# Chrome assigned; a refusal is one line the caller quotes. No file is written:
+# the call operator reads both streams into this function.
+function Invoke-LoadUnpacked([string]$FolderPath, [int]$PortToLoad) {
+  $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $node -or -not $node.Source) {
+    return [pscustomobject]@{ ok = $false; id = $null; message = 'node is not on PATH, so scripts/cdp.mjs cannot be asked for the add-on'; sent = 'nothing' }
+  }
+
+  $tool = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\cdp.mjs'
+  if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+    return [pscustomobject]@{ ok = $false; id = $null; message = "scripts/cdp.mjs is not beside this script ($tool)"; sent = 'nothing' }
+  }
+
+  # $ErrorActionPreference is 'Stop' for the rest of this script, and Windows
+  # PowerShell turns a native command's stderr into a terminating error when it
+  # is redirected under 'Stop' (the false alarm AGENTS.md records for the git
+  # hook). 'Continue' for the length of this one call keeps the refusal text as
+  # text, where it belongs.
+  $wasStrict = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $lines = @(& $node.Source $tool load-unpacked $FolderPath --port $PortToLoad 2>&1)
+    $exit = $LASTEXITCODE
+  }
+  catch {
+    $lines = @($_.Exception.Message)
+    $exit = 1
+  }
+  finally {
+    $ErrorActionPreference = $wasStrict
+  }
+
+  # A Chrome extension id is 32 letters a-p: that line is the answer, and
+  # everything else is the one line worth quoting when it is not.
+  $id = @($lines | Where-Object { "$_" -match '^[a-p]{32}$' } | Select-Object -First 1)
+  $said = @($lines | Where-Object { "$_".Trim() -and "$_" -notmatch '^[a-p]{32}$' } | Select-Object -First 1)
+  $message = if ($said.Count -gt 0) { $said[0] } else { "cdp.mjs exited $exit" }
+
+  if ($exit -eq 0 -and $id.Count -gt 0) {
+    return [pscustomobject]@{ ok = $true; id = $id[0]; message = $null; sent = 'Extensions.loadUnpacked' }
+  }
+  return [pscustomobject]@{ ok = $false; id = $null; message = $message; sent = 'Extensions.loadUnpacked' }
+}
+
+# Ends the browser this invocation started, and waits for its port, so another
+# command line can take the same port (the flags route relaunches).
+function Stop-LaunchBrowser($Process, [string]$ProfilePath, [int]$PortToStop) {
+  try { if ($Process -and -not $Process.HasExited) { Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue } } catch { }
+  foreach ($leftover in @(Get-ProfileProcesses $ProfilePath)) {
+    try { Stop-Process -Id $leftover.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+  }
+  for ($wait = 0; $wait -lt 40; $wait++) {
+    if (Test-PortFree $PortToStop) { return }
+    Start-Sleep -Milliseconds 250
+  }
+}
+
+# --- one launch -----------------------------------------------------------
+# Creates the browser from a finished command line, waits for its DevTools
+# endpoint, and makes sure the address is the page it shows before answering the
+# process. A function, not a stretch of main, because a refused add-on route is
+# retried with another command line (T204). A launch that cannot be made at all
+# is fatal for the whole run, so it exits here.
+function Start-BrowserOpen {
+  param(
+    [string]$Exe,
+    [string[]]$BrowserArgs,
+    [string]$ProfilePath,
+    [string]$TargetUrl,
+    [int]$PortToOpen,
+    [switch]$KeepProfile
+  )
+
+  $commandLine = (@((Format-Argument $Exe)) + ($BrowserArgs | ForEach-Object { Format-Argument $_ })) -join ' '
+  $browserEnv = Get-BrowserEnvironment
+
+  $created = $null
+  try {
+    $startup = $wmiStartup.CreateInstance()
+    $startup.ShowWindow = 1                 # SW_SHOWNORMAL: the window is visible
+    $startup.EnvironmentVariables = $browserEnv
+    $created = $wmiProcess.Create($commandLine, $ProfilePath, $startup)
+  }
+  catch {
+    if (-not $KeepProfile) { Remove-ProfileQuietly $ProfilePath | Out-Null }
+    Stop-BrowserOpen 1 ("the browser would not start: {0}" -f $_.Exception.Message)
+  }
+  if (-not $created -or $created.ReturnValue -ne 0) {
+    if (-not $KeepProfile) { Remove-ProfileQuietly $ProfilePath | Out-Null }
+    $returnValue = if ($created) { $created.ReturnValue } else { 'unknown' }
+    Stop-BrowserOpen 1 ("the browser would not start: the process service returned {0}" -f $returnValue)
+  }
+
+  $proc = Get-Process -Id $created.ProcessId -ErrorAction SilentlyContinue
+  if (-not $proc) {
+    if (-not $KeepProfile) { Remove-ProfileQuietly $ProfilePath | Out-Null }
+    Stop-BrowserOpen 1 ("the browser (pid {0}) was created and is gone already" -f $created.ProcessId)
+  }
+
+  if (-not (Wait-DevToolsEndpoint $PortToOpen $proc 30)) {
+    $why = if ($proc.HasExited) { 'it exited before answering' } else { 'it did not answer within 30 s' }
+    try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+    foreach ($leftover in @(Get-ProfileProcesses $ProfilePath)) {
+      try { Stop-Process -Id $leftover.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    if (-not $KeepProfile) { Remove-ProfileQuietly $ProfilePath | Out-Null }
+    Stop-BrowserOpen 1 ("the browser (pid {0}) opened no DevTools endpoint on port {1}: {2}" -f $proc.Id, $PortToOpen, $why)
+  }
+
+  # The address has to be what the window shows before the block is printed.
+  # Edge and Chrome open it from the command line; a browser whose own
+  # first-run page takes the window (Vivaldi) gets it opened as a new tab over
+  # the endpoint that is now answering.
+  if (-not (Test-RequestedPageShown $PortToOpen $TargetUrl)) {
+    if (-not (Open-RequestedPage $PortToOpen $TargetUrl)) {
+      try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+      foreach ($leftover in @(Get-ProfileProcesses $ProfilePath)) {
+        try { Stop-Process -Id $leftover.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+      }
+      if (-not $KeepProfile) { Remove-ProfileQuietly $ProfilePath | Out-Null }
+      Stop-BrowserOpen 1 ("the browser (pid {0}) started but no page showed {1}" -f $proc.Id, $TargetUrl)
+    }
+  }
+
+  return $proc
 }
 
 # --- main ------------------------------------------------------------------
@@ -488,16 +683,40 @@ if ($Url) {
     Stop-BrowserOpen 1 'no msedge.exe or chrome.exe in the standard install folders; pass -Name <path to a Chromium-based browser.exe>'
   }
 
+  # An add-on folder without a manifest is refused before anything happens: no
+  # browser, no profile, nothing left behind (T204).
+  $extensionPath = $null
+  if ($Extension) {
+    if (-not (Test-Path -LiteralPath $Extension -PathType Container)) {
+      Stop-BrowserOpen 2 ("no folder at '{0}' - -Extension takes the folder of an unpacked add-on, the one holding its manifest.json" -f $Extension)
+    }
+    $extensionPath = (Resolve-Path -LiteralPath $Extension).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $extensionPath 'manifest.json') -PathType Leaf)) {
+      Stop-BrowserOpen 2 ("no manifest.json in '{0}' - -Extension takes the folder of an unpacked add-on" -f $extensionPath)
+    }
+  }
+
   # Old folders first: this run's own folder does not exist yet, so every
   # folder considered belongs to an earlier run.
   Invoke-ProfileSweep
 
-  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-  $profile = Join-Path $env:TEMP ("wp-browser-{0}" -f $stamp)
-  if (Test-Path -LiteralPath $profile) {
-    $profile = Join-Path $env:TEMP ("wp-browser-{0}-{1}" -f $stamp, $PID)
+  $persistentProfile = [bool]$Profile
+  if ($persistentProfile) {
+    # A profile a person keeps - the one the add-on was loaded into by hand.
+    # It is never removed: not by a failed launch, and not by -Close.
+    $profile = [System.IO.Path]::GetFullPath($Profile)
+    if (-not (Test-Path -LiteralPath $profile -PathType Container)) {
+      New-Item -ItemType Directory -Path $profile -Force | Out-Null
+    }
   }
-  New-Item -ItemType Directory -Path $profile -Force | Out-Null
+  else {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $profile = Join-Path $env:TEMP ("wp-browser-{0}" -f $stamp)
+    if (Test-Path -LiteralPath $profile) {
+      $profile = Join-Path $env:TEMP ("wp-browser-{0}-{1}" -f $stamp, $PID)
+    }
+    New-Item -ItemType Directory -Path $profile -Force | Out-Null
+  }
 
   $browserArgs = @(
     ('--user-data-dir={0}' -f $profile),
@@ -525,54 +744,65 @@ if ($Url) {
     $browserArgs += $Url
   }
 
-  $commandLine = (@((Format-Argument $exe)) + ($browserArgs | ForEach-Object { Format-Argument $_ })) -join ' '
-  $browserEnv = Get-BrowserEnvironment
+  $proc = Start-BrowserOpen -Exe $exe -BrowserArgs $browserArgs -ProfilePath $profile -TargetUrl $Url -PortToOpen $Port -KeepProfile:$persistentProfile
 
-  $created = $null
-  try {
-    $startup = $wmiStartup.CreateInstance()
-    $startup.ShowWindow = 1                 # SW_SHOWNORMAL: the window is visible
-    $startup.EnvironmentVariables = $browserEnv
-    $created = $wmiProcess.Create($commandLine, $profile, $startup)
-  }
-  catch {
-    Remove-ProfileQuietly $profile | Out-Null
-    Stop-BrowserOpen 1 ("the browser would not start: {0}" -f $_.Exception.Message)
-  }
-  if (-not $created -or $created.ReturnValue -ne 0) {
-    Remove-ProfileQuietly $profile | Out-Null
-    $returnValue = if ($created) { $created.ReturnValue } else { 'unknown' }
-    Stop-BrowserOpen 1 ("the browser would not start: the process service returned {0}" -f $returnValue)
-  }
+  # The add-on, by the first route that proves itself (T204). A route is proved
+  # by Chrome's own answer - the extension id - never by the launch looking
+  # right.
+  $route = $null
+  $extensionId = $null
+  $refusals = @()
 
-  $proc = Get-Process -Id $created.ProcessId -ErrorAction SilentlyContinue
-  if (-not $proc) {
-    Remove-ProfileQuietly $profile | Out-Null
-    Stop-BrowserOpen 1 ("the browser (pid {0}) was created and is gone already" -f $created.ProcessId)
-  }
-
-  if (-not (Wait-DevToolsEndpoint $Port $proc 30)) {
-    $why = if ($proc.HasExited) { 'it exited before answering' } else { 'it did not answer within 30 s' }
-    try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
-    foreach ($leftover in @(Get-ProfileProcesses $profile)) {
-      try { Stop-Process -Id $leftover.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+  if ($Extension) {
+    $attempt = Invoke-LoadUnpacked $extensionPath $Port
+    if ($attempt.ok) {
+      $route = 'loadUnpacked'
+      $extensionId = $attempt.id
     }
-    Remove-ProfileQuietly $profile | Out-Null
-    Stop-BrowserOpen 1 ("the browser (pid {0}) opened no DevTools endpoint on port {1}: {2}" -f $proc.Id, $Port, $why)
+    else {
+      $refusals += ("route {0}: sent {1} path={2}; came back: {3}" -f 'loadUnpacked', $attempt.sent, $extensionPath, $attempt.message)
+    }
   }
 
-  # The address has to be what the window shows before the block is printed.
-  # Edge and Chrome open it from the command line; a browser whose own
-  # first-run page takes the window (Vivaldi) gets it opened as a new tab over
-  # the endpoint that is now answering.
-  if (-not (Test-RequestedPageShown $Port $Url)) {
-    if (-not (Open-RequestedPage $Port $Url)) {
-      try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
-      foreach ($leftover in @(Get-ProfileProcesses $profile)) {
-        try { Stop-Process -Id $leftover.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
-      }
+  if ($Extension -and -not $route) {
+    # Route 2: the same call with Chrome's unsafe-debugging switch on, which is
+    # what the Extensions domain is gated on where it refuses the plain call.
+    Stop-LaunchBrowser $proc $profile $Port
+    $flagArgs = @('--enable-unsafe-extension-debugging') + $browserArgs
+    $proc = Start-BrowserOpen -Exe $exe -BrowserArgs $flagArgs -ProfilePath $profile -TargetUrl $Url -PortToOpen $Port -KeepProfile:$persistentProfile
+
+    $attempt = Invoke-LoadUnpacked $extensionPath $Port
+    if ($attempt.ok) {
+      $route = 'flags'
+      $extensionId = $attempt.id
+    }
+    else {
+      $refusals += ("route {0}: sent {1} path={2} with --enable-unsafe-extension-debugging; came back: {3}" -f 'flags', $attempt.sent, $extensionPath, $attempt.message)
+    }
+  }
+
+  if (($Extension -or $persistentProfile) -and -not $route) {
+    if ($persistentProfile) {
+      # Route 3: the add-on is already in the profile, loaded once by hand
+      # through chrome://extensions. A worker cannot reach that page, so this
+      # route is the lead's one manual step.
+      $route = 'profile'
+    }
+    else {
+      Stop-LaunchBrowser $proc $profile $Port
       Remove-ProfileQuietly $profile | Out-Null
-      Stop-BrowserOpen 1 ("the browser (pid {0}) started but no page showed {1}" -f $proc.Id, $Url)
+      foreach ($line in $refusals) { [Console]::Error.WriteLine("browser-open: $line") }
+      Stop-BrowserOpen 1 'the add-on could not be loaded: no route proved itself (route profile needs -Profile <dir> and a person at chrome://extensions)'
+    }
+  }
+
+  if ($Extension -and $route -ne 'profile') {
+    # A content script only reaches a page that loads after the add-on is in
+    # place, so the address is opened again now and the tab it replaces closed.
+    if (-not (Reset-RequestedPage $Port $Url)) {
+      Stop-LaunchBrowser $proc $profile $Port
+      if (-not $persistentProfile) { Remove-ProfileQuietly $profile | Out-Null }
+      Stop-BrowserOpen 1 ("the add-on was loaded ({0}) but no page showed {1} afterwards" -f $extensionId, $Url)
     }
   }
 
@@ -580,13 +810,16 @@ if ($Url) {
   # record always names a browser that can be driven.
   New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
   $record = [pscustomobject]@{
-    pid     = $proc.Id
-    exe     = $exe
-    port    = $Port
-    profile = $profile
-    size    = $(if ($Width -gt 0) { '{0}x{1}' -f $Width, $Height } else { 'default' })
-    url     = $Url
-    started = $proc.StartTime.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+    pid        = $proc.Id
+    exe        = $exe
+    port       = $Port
+    profile    = $profile
+    size       = $(if ($Width -gt 0) { '{0}x{1}' -f $Width, $Height } else { 'default' })
+    url        = $Url
+    started    = $proc.StartTime.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+    persistent = $persistentProfile
+    extension  = $(if ($Extension) { $extensionPath } else { 'none' })
+    route      = $(if ($route) { $route } else { 'none' })
   }
   $recordPath = Join-Path $stateRoot ("{0}.json" -f $Port)
   $record | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding ascii
@@ -596,6 +829,10 @@ if ($Url) {
   Write-Output ("port: {0}" -f $Port)
   Write-Output ("profile: {0}" -f $profile)
   Write-Output ("size: {0}" -f $record.size)
+  if ($Extension -or $persistentProfile) {
+    Write-Output ("extension={0}" -f $record.extension)
+    Write-Output ("route={0}" -f $record.route)
+  }
 }
 
 if ($Close) {
