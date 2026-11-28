@@ -187,6 +187,31 @@ admitted by any remaining member.
 **Record:** how long the transfer took, and whether any two apps failed to connect directly at all (that would be
 the STUN/TURN problem returning through the back door — see `open-questions.md` §D).
 
+**Results:** the **one-machine half passed**, 2026-11-29, three windows in one website room (room `SJWDLP`, the
+fixture page, three windows 0-6 s into a 60 s film), the authority killed by its sidecar pid (`13712`):
+- three windows held three node links, six ends: B `[mesh] link addr=192.168.10.44:65119` + `[mesh] accepted
+  addr=...:51856`, C two `accepted`, A's sidecar two established sockets to the other two ports.
+- **353 ms** to a new authority (`[node] promoted epoch=1` at `00:33:04.601` for a kill at `00:33:04.248`); the line
+  appeared **414 ms** after the kill on the new host (`You have the room now`) and **377 ms** on the other window
+  (`anonymous (2) has the room now`) - both inside the 2 s the milestone asks for.
+- no reload and no gap in the picture: 222 in-page samples on one survivor from `15.594` to `37.695` and 227 on the
+  other from `21.625` to `38.324`, no rewind, no break over 400 ms.
+- chat after the kill, typed on the new host and read on the other window: `anonymous (2) 00:33 still here after the
+  kill`.
+- **no third-party service in the path (R27):** every established connection of the three sidecars was
+  `127.0.0.1` or `192.168.10.44`; nothing external, no rendezvous.
+- a file room whose owner was killed ended in one line - `The room ended because its owner left.` - and its guest's
+  log showed no further dial at all.
+- the first run **failed** the browser-guest half: a real Chrome, cut off by the same kill, stayed on `The connection
+  to the room dropped. Reconnecting…` at +26 s and +60 s instead of R52's one sentence. Cause, measured by ticket
+  06a2: a guest dials the host's **LAN** address, and a refused dial there closes after ~2.0 s, not the ~2 ms of a
+  loopback dial, so the ladder's 1 s refusal threshold called every guest refusal a blink and climbed for ever. The
+  threshold is now 4 s (twice the measured refusal, half the measured >8 s hang) and the guest shows `The room ended:
+  the app that held it is no longer running.` with no further dial. A host machine that vanishes rather than refuses
+  still climbs, because a browser cannot tell a hang from a blink.
+- the clean-close variant of the kill was not run (money), and **E7's three-network half is unproven: it is the
+  owner's check**, and it is the half that would show a pair that cannot connect directly.
+
 ### E8 — Does the add-on build and survive in both browsers? (only when M5 starts)
 
 Load the unpacked build in Chrome and Firefox, join the same room from each, leave both idle for 15 minutes.

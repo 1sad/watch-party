@@ -282,12 +282,14 @@ Presence states, driven by heartbeats every 5 s: `online` → `suspect` at 10 s 
 A member's identity is one id minted once and kept in a cookie the app sets on its own host, beside the name
 (ADR-053) - not in `localStorage`, because the sidecar's port changes every run.
 
-Transfer, when the host reaches `offline` (or leaves cleanly):
+Transfer, when the host's link to a node **closes** (a process death is a close) after a 300 ms settle, or when it
+leaves cleanly; the 10 s / 20 s presence rules keep governing a silent network that has not closed (ADR-061):
 
-1. Candidate = the online member with the smallest `joinedAt` (tie-break by id). Deterministic on every replica,
-   so no vote and no negotiation.
+1. Candidate = the member whose app the room can dial (a seat with no node has no vote) with the smallest `joinedAt`
+   (tie-break by id). Deterministic on every replica, so no vote and no negotiation.
 2. The candidate increments `room.authority.epoch`, takes `memberId`, and broadcasts
-   `authorityChanged {epoch, memberId, reason}` to every peer.
+   `authorityChanged {epoch, memberId, reason}` to every node and every seat that arrives after the move. A frame
+   bearing a stale epoch is refused `stale_host` (rule 3).
 3. Every authority-bearing command carries the epoch the sender believes in. Mismatch →
    `error{code:'stale_host'}`, ignored. A returning host is an ordinary member and **never auto-reclaims** (the
    impersonation hole KoalaSync documents as `NOFIX-1`).
@@ -445,10 +447,18 @@ fallback. In v1 the owner's app holds authority and every other app connects to 
 (v2) every app also connects directly to every other, and the same frames travel peer-to-peer. Direction is written
 as **member → authority** and **authority → members** so it survives that change untouched.
 
+From M4 (ADR-061) a window's room socket is its **own app's** origin (`ws://<its own sidecar>/?node=<room
+host>:<room port>`, the room read from that query only when the caller is loopback), and the app relays the page's
+frames one hop to the room. A **node link** is app-to-app: its `hello` carries `node: true`, the room's code and the
+node's own `address`, and what crosses it besides that is `peers`, `ping` and `pong` - no page's frame goes through a
+third node.
+
 | Dir | Type | Payload | Notes |
 | --- | --- | --- | --- |
-| m→a | `hello` | `{code, name?, lastEpoch, id?, proof?}` | creates or joins; `name` may be absent (R26); `id` is the page's stored seat and `proof` its secret (ADR-033 rule 1, ADR-053 as amended 2026-11-25) - a `hello` naming an occupied seat without the matching proof is seated as a fresh member, and a client with neither still joins |
-| a→m | `welcome` | `{selfId, room, members, chatTail, epoch, proof?}` | full snapshot; `proof` is that member's own seat secret (ADR-053), sent to it alone and never in a broadcast |
+| m→a | `hello` | `{code, name?, lastEpoch, id?, proof?, address?, node?}` | creates or joins; `name` may be absent (R26); `id` is the page's stored seat and `proof` its secret (ADR-033 rule 1, ADR-053 as amended 2026-11-25) - a `hello` naming an occupied seat without the matching proof is seated as a fresh member, and a client with neither still joins; `address` is a node's dial address (relayed onto the page's hello by its own app) and `node: true` marks a node link, which passes the same gate as a page (ADR-044) and never opens a seat |
+| a→m | `welcome` | `{selfId, room, members, chatTail, epoch, proof?, nodes?}` | full snapshot; `proof` is that member's own seat secret (ADR-053), sent to it alone and never in a broadcast; `nodes` is the room's app addresses by seat (§4.4) |
+| a→n | `roomState` | `{room, seats, chatTail, epoch, nodes}` | the replica, sent to every node on its welcome and on every change of page, media, members or controllers; a page ignores a frame it does not know (§5), so the same broadcast may carry it. `seats` carry `proofHash` = `sha256(proof)` and never the proof (ADR-061) |
+| a→n | `peers` | `{peers[]}` | every node's dial address (and its seat), on a node's join and on a promotion; one link per pair, dialled by the node whose `host:port` sorts lower |
 | a→m | `members` | `{members}` | on join/leave/rename/offset |
 | m→a | `ping` | `{t0}` | clock sync + liveness |
 | a→m | `pong` | `{t0, t1, t2}` | see §6.1 |
@@ -834,8 +844,11 @@ watch-party.exe
 - **Join:** the invite link is the key (ADR-044). A caller who has only the address gets a gate page and nothing
   else; a wrong code is refused and repeated refusals close the door on that caller. The room holds **ten** members
   (ADR-044, 2026-11-22: raised from five, which the design had assumed rather than required).
-- **Stop:** closing the app ends the room. In website mode everyone else's film keeps playing from the site; they
-  simply lose chat and control until someone starts a new room.
+- **Stop:** in **file mode** closing the owner's app ends the room (the bytes are theirs, §14). In **website mode**
+  the room no longer ends with the app that held it: from M4 every app is a node holding the room's replica, so the
+  next app takes it within 2 s and everyone's picture keeps playing from the site (ADR-024, ADR-061). A browser guest
+  or the add-on is a direct client of the app that served it, so it ends with **that** app and says one plain
+  sentence (ADR-061).
 - **Files:** file mode serves from the owner's disk directly. No cache directory, no conversion unless the file is
   already browser-safe (which is checked when it is picked, and refused with a plain message if not).
 - **Nothing to configure.** No `PUBLIC_URL`, no `MAX_MEMBERS` — the hard ceiling is ten people, stated in the UI,
@@ -853,7 +866,7 @@ Milestones, not modes: each one is demoable. R-numbers are in §2.
 | **M2c The room behaves** | the chat as the room's log (system lines for changes, times, one scroller, a counting roster), `/name` and the host's crown, a new film at zero and a volume that survives a replaced player, a bounded put-back, a picture that starts without a press, icon controls, YouTube in an app-owned embed, a resize that keeps up, a centred front door that says the room is already open | R42-R50; two windows survive one evening's list - an episode change, a file change, a rejoining guest, a YouTube video, a drag, a cancelled stage - each fault from `phase-6-bugfix/answers.md` not seen again |
 | **M2d Browser join** | the invitation a browser can open, a guest who joins and reloads onto one seat, the room's file and the room's YouTube video in an ordinary browser, a small-screen layout, one plain sentence for what a browser cannot show, and one link that serves every friend | R51-R57; two real browsers (one on a phone) in one room with the hosting app: join by the plain address, chat both ways, one play, one seek, one reload; the numbers from the host's log |
 | **M3 Gate and resilience** | ready gate, buffering UI, reconnects, source-mismatch badges, quit/join polish, **cinema mode (T29)**, **realign triggers (T35)**, **peer-to-peer block (T37)** | R8, R10, R28, R32, R35; a member on a different mirror is visibly flagged and can fix it in one click |
-| **M4 Peer mesh and takeover** | every app connects to every app, room replication, authority transfer with no interruption | R22, R27; the owner closes their app mid-film and nobody's picture stops, chat keeps working, a new host appears within 2 s |
+| **M4 Peer mesh and takeover** | every app connects to every app, room replication, authority transfer with no interruption | R22, R27; the owner closes their app mid-film and nobody's picture stops, chat keeps working, a new host appears within 2 s - **built** (`.scratch/m4-peer-mesh/`, tickets 01-06): three windows on one machine, the authority killed, a new authority in 353 ms and the line on screen in 414 ms, both survivors' positions unbroken, a chat crossed, no external connection (E7's Results); E7's three-network half is the owner's check |
 | **M5 Add-on** | website-mode extension, Chrome + Firefox manifests, chat overlay, **installed from GitHub, no store** (ADR-057) | R18, R19, R58; add-on and app share a room; typing "ar" in chat on a site where "a" seeks does not seek |
 | **M6 Rescue and Linux** | rescue relay, Linux build | R25, R58, R59; one stranded member is relayed while everyone else stays on the site; the relay has a visible on/off toggle in the window's chrome and never captures the host's picture (ADR-058) |
 | **M7 Portable build** | one self-contained executable, and a second with the browser engine bundled; no installer, no rework of the room logic | R38; copied into a fresh folder on a clean machine it starts a room and passes the two-window gate |
@@ -876,6 +889,9 @@ watch before the room's resilience work, so "leave the other ones for later" is 
 | A member's connection drops | rejoin with the same id, resync from snapshot, no room disruption |
 | Host silent 10 s | `suspect`; others see a "reconnecting" badge on that member |
 | Host silent 20 s | authority transfers to the earliest-joined online member, epoch bumped, everyone notified |
+| The host's app dies or its window closes, website mode | its node link closes, a 300 ms settle passes, the successor of §4.4 rule 1 takes the room with a bumped epoch and every app gets `authorityChanged`; no window reloads, each window says one line - "Sam has the room now" on the others, "you have the room now" on the new host (R22, ADR-061). A window whose own app was killed keeps its own socket and is re-seated when its app is back, so its picture is untouched |
+| The host's app dies, file mode | the room is over: every guest's app sends `roomOver{owner_left}` and each window says one sentence, no re-dial (§14 above, ADR-024). A room that was restored from a replica without the owner says one line instead - the file cannot be served by anyone else |
+| A browser guest or the add-on loses the app it was served by | one plain sentence, no retry loop: its page was served by that app and has no node of its own (ADR-061, R39's route) |
 | Old host returns | rejoins as an ordinary member with a "someone else has the room" notice; cannot reclaim |
 | Host returns within the grace window | no transfer happened; silent recovery |
 | Everyone gone | the room is over; there is nothing left running to keep (§4.4) |

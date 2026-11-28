@@ -1972,7 +1972,10 @@ controls yet, so an add-on member cannot align itself (§4.5's scope reaches it 
 
 **Decision.** In website mode every running app is a **node**: its sidecar is the room's client for its own window,
 and every node holds a link to every other node. The window's room socket goes to its own origin and the node relays
-the page's frames to the authority's node and the authority's frames back - one hop, never through a third node. One
+the page's frames to the authority's node and the authority's frames back - one hop, never through a third node. The
+node learns the room from the page's own upgrade query (`ws://<its own origin>/?node=<room host>:<room port>`, read
+only when the caller is loopback, so a remote caller cannot use a sidecar as a relay), so no second copy of the room's
+address is stored; the room code still rides the page's `hello`. One
 node holds authority at a time (ADR-024). Every node keeps the room's replica (`roomState`: room, seats, chat tail,
 epoch), and a seat's proof is replicated only as `sha256(proof)`, so a node that becomes the authority can recognise
 a re-dialling seat without being able to quote it. A node link is gated by the room code in `hello` (ADR-044) and is

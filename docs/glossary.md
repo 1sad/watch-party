@@ -130,6 +130,10 @@ these sites; it is why the app exists rather than a browser add-on.
 **Peer-to-peer / mesh** — each person's app connected directly to each other person's app, with nothing in the
 middle. In this project the mesh carries chat and control only; the video never travels through it.
 
+**Node** — one person's app as a member of the room, rather than as a client of the host's app. It holds the room's
+replica and a **node link** to every other node (one link per pair), so the room can move to another app when the
+host's dies and the window's own picture is never touched (ADR-061).
+
 **UPnP / NAT-PMP** — the way a program asks a home router to open one door to the internet, so friends can reach
 it without anyone touching router settings. When it works, hosting needs no setup at all.
 
