@@ -16,6 +16,14 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 import { electFilm, scoreVideo, type FrameVideo, type FrameVideos } from '../../extension/src/election.ts'
+import {
+  CANDIDATES_KIND,
+  DOCUMENT_TOKEN,
+  FilmReporter,
+  documentToken,
+  type CandidatesMessage,
+  type ElectedMessage,
+} from '../../extension/src/content.ts'
 import { scoreCandidate } from '../../src/shared/player.ts'
 
 /** A visible, fully loaded, playing 640x360 film: the strong candidate. */
@@ -34,6 +42,34 @@ function strong(overrides: Partial<FrameVideo> = {}): FrameVideo {
 
 function frame(frameHref: string, candidates: FrameVideo[]): FrameVideos {
   return { frameHref, candidates }
+}
+
+/** A page's globals, as much as the top frame's reporter touches. */
+function stubPage(href = 'https://top.example/watch'): Record<string, string> {
+  const dataset: Record<string, string> = {}
+  ;(globalThis as Record<string, unknown>).document = { documentElement: { dataset } }
+  ;(globalThis as Record<string, unknown>).location = { href }
+  return dataset
+}
+
+/** A frame's `window`, recording what the top document posts to it. */
+function stubSource(posted: ElectedMessage[]): Window {
+  return {
+    postMessage: (message: ElectedMessage): void => {
+      posted.push(message)
+    },
+  } as unknown as Window
+}
+
+/** One report from the player frame: the strong film, in a document named `doc`. */
+function playerReport(doc: string, seq: number): CandidatesMessage {
+  return {
+    kind: CANDIDATES_KIND,
+    frameHref: 'https://plyr.example/embed',
+    doc,
+    seq,
+    candidates: [strong({ width: 1280, height: 720 })],
+  }
 }
 
 test('two frames both offering a video: the better score wins', () => {
@@ -76,6 +112,72 @@ test('a hidden preload never wins, even against a small visible film', () => {
   const small = frame('https://player.example/embed', [strong({ width: 200, height: 100, readyState: 1 })])
   assert.equal(electFilm([hidden, small])?.frameHref, 'https://player.example/embed')
   assert.equal(electFilm([hidden]), null, 'a 0x0 film alone is no film')
+})
+
+test('a player frame that reloads is told it is the elected one again', () => {
+  // T213's first blocker. The election is one merged string, so a site that
+  // reloads its player frame on the same URL with the same plain-file `src`
+  // reports exactly what it reported before: nothing moves, so nothing was
+  // said - and the new document has no listener to have heard the old message.
+  const dataset = stubPage()
+  const posted: ElectedMessage[] = []
+  const reporter = new FilmReporter()
+  let winners = 0
+  reporter.onWinner = (): void => {
+    winners += 1
+  }
+
+  const first = playerReport('doc-1', 1)
+  reporter.report(first, stubSource(posted))
+  assert.equal(posted.length, 1, 'the elected frame must be told it is the elected one')
+  assert.equal(posted[0]?.frameHref, first.frameHref)
+  assert.equal(posted[0]?.src, 'https://cdn.example/film.mp4')
+  const written = dataset.wpAddonFilm
+
+  // The site re-opens its player: same URL, same src, duration and readyState,
+  // a new document with a count that starts again at 1.
+  reporter.report(playerReport('doc-2', 1), stubSource(posted))
+  assert.equal(
+    posted.length,
+    2,
+    'a reloaded player frame must be told it is the elected one again, not left reporting and obeying nothing',
+  )
+  assert.equal(dataset.wpAddonFilm, written, 'the election itself must not move: it is the same film')
+  assert.equal(winners, 1, 'the frame is written to again; the election is not re-decided')
+})
+
+test('a frame that keeps reporting the same film is told once', () => {
+  // The other half of T213's safety line: a re-announce is for a new document,
+  // not for every report, so the sent counter is not inflated.
+  const dataset = stubPage()
+  const posted: ElectedMessage[] = []
+  const reporter = new FilmReporter()
+  const source = stubSource(posted)
+
+  reporter.report(playerReport('doc-1', 1), source)
+  reporter.report(playerReport('doc-1', 2), source)
+  reporter.report(playerReport('doc-1', 3), source)
+
+  assert.equal(posted.length, 1, 'one election change is one message, however often the frame repeats itself')
+  assert.equal(dataset.wpAddonFilm !== undefined, true)
+})
+
+test('an older report from the same document is dropped, as the room drops one', () => {
+  const posted: ElectedMessage[] = []
+  stubPage()
+  const reporter = new FilmReporter()
+  const source = stubSource(posted)
+
+  reporter.report(playerReport('doc-1', 4), source)
+  reporter.report(playerReport('doc-1', 2), source)
+
+  assert.equal(posted.length, 1, 'reportIsNewer is the imported rule: a lower count in one document is not news')
+})
+
+test('every document gets its own token', () => {
+  assert.notEqual(documentToken(), documentToken(), 'two documents must not share a token')
+  assert.equal(typeof DOCUMENT_TOKEN, 'string')
+  assert.equal(DOCUMENT_TOKEN.length > 0, true, 'this document names itself')
 })
 
 test('the score is the shared one, field for field', () => {

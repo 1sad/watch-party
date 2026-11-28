@@ -78,12 +78,12 @@ import {
   type PanelSize,
   type Viewport,
 } from './panel.ts'
-import { PLAYER_REPORT_TTL_MS } from '../../src/shared/player.ts'
+import { PLAYER_REPORT_TTL_MS, reportIsNewer, type FrameReport } from '../../src/shared/player.ts'
 import { readJoinLink } from '../../src/ui/join.ts'
 import { isReportsMessage, isRoomFrameMessage, isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
 import { ReportSender } from './report.ts'
 import { ObeyPlayer } from './obey.ts'
-import { installKeyGuard, pathHasHost } from './keys.ts'
+import { installKeyGuard, innerTarget, pathHasHost } from './keys.ts'
 
 // Stamped in by `scripts/build-addon.mjs` from package.json, so the marker and
 // the manifest never carry two different versions.
@@ -105,10 +105,30 @@ export const CANDIDATES_KIND = 'wpAddonFilm:candidates'
  */
 export const POLL_INTERVAL_MS = 1000
 
+/**
+ * This document's own identity (T213): random per document, never reused, so a
+ * frame that reloads is a **new** reporter rather than the old one with a small
+ * count. The token `src/shared/player.ts` calls `doc`, and the reason it needs
+ * one is the same: the reloaded document's count starts again at 1.
+ */
+export function documentToken(random: () => number = Math.random): string {
+  return `${Date.now().toString(36)}-${Math.floor(random() * 0x100000000).toString(36)}`
+}
+
+/** This document's token, fixed for the life of the document. */
+export const DOCUMENT_TOKEN = documentToken()
+
+/** How many reports this document has posted; it restarts with the document. */
+let reportSeq = 0
+
 /** What a frame posts. Deliberately only what the election reads. */
 export interface CandidatesMessage {
   kind: typeof CANDIDATES_KIND
   frameHref: string
+  /** Which document of that frame reports (T213): a reload is a different `doc`. */
+  doc: string
+  /** That document's own count, from 1. Only `doc` can tell a reload from a gap. */
+  seq: number
   candidates: FrameVideo[]
 }
 
@@ -161,9 +181,17 @@ export function boot(addonVersion: string = version): void {
  * so a frame that stops reporting stops holding the election after
  * `PLAYER_REPORT_TTL_MS` - the same expiry the app's own election uses. `source`
  * is how the top frame answers that frame: a cross-origin frame can be posted
- * to, even though its document cannot be read.
+ * to, even though its document cannot be read. `doc`/`seq` are that frame's
+ * document and count (`src/shared/player.ts`), so a reload is recognisable.
  */
-type FrameMemory = { frameHref: string; candidates: FrameVideo[]; at: number; source: Window | null }
+type FrameMemory = {
+  frameHref: string
+  doc: string
+  seq: number
+  candidates: FrameVideo[]
+  at: number
+  source: Window | null
+}
 
 /**
  * The top frame's word to the frames (T209): which frame holds the elected film,
@@ -207,22 +235,45 @@ export class FilmReporter {
   /** T209: told once per change of winner, so one frame's sender follows it. */
   onWinner: ((winner: ElectedFilm | null) => void) | null = null
 
+  /** The election as last written: what a frame whose document is new must hear. */
+  private winner: ElectedFilm | null = null
+
   /** Record the top document's own candidates: depth 0. */
   reportOwn(candidates: FrameVideo[]): void {
     this.own = candidates
     this.elect()
   }
 
-  /** Record a frame's report (`CandidatesMessage`), keyed by its own href. */
+  /**
+   * Record a frame's report (`CandidatesMessage`), keyed by its own href.
+   *
+   * T213: the election is one merged string, so it does not move when a frame
+   * reloads on the same URL with the same plain-file source - the reloaded
+   * document reports the same candidates the old one did. But it has **no
+   * listener** (its predecessor is gone), so it never heard the "you are
+   * elected" message and would report and obey nothing for the rest of the
+   * session. `reportIsNewer` (imported, not copied) says a different `doc` is
+   * news whatever its count says; that news is answered by telling the frame
+   * again even though the election did not change.
+   */
   report(message: CandidatesMessage, source: Window | null = null, now: number = Date.now()): void {
     if (typeof message.frameHref !== 'string' || !Array.isArray(message.candidates)) return
+    const doc = typeof message.doc === 'string' ? message.doc : ''
+    const seq = typeof message.seq === 'number' && Number.isFinite(message.seq) ? message.seq : 0
+    const previous = this.frames.get(message.frameHref)
+    // `reportIsNewer` is written for the room's `FrameReport`; the two fields it
+    // reads are exactly what a frame's memory keeps, so it is handed that shape.
+    if (previous !== undefined && !reportIsNewer(previous as unknown as FrameReport, { doc, seq })) return
     this.frames.set(message.frameHref, {
       frameHref: message.frameHref,
+      doc,
+      seq,
       candidates: message.candidates,
       at: now,
       source,
     })
-    this.elect(now)
+    const moved = this.elect(now)
+    if (!moved && (previous === undefined || previous.doc !== doc)) this.announce(source)
   }
 
   /** The frames still worth counting, shallowest first, the top one included. */
@@ -240,31 +291,54 @@ export class FilmReporter {
   /**
    * Elect and write the attribute. A string comparison keeps the write to the
    * instant the winner changes - the interval is the poll, not a change.
+   * Returns whether the election moved (and the frames were told).
    */
-  elect(now: number = Date.now()): void {
+  elect(now: number = Date.now()): boolean {
     const winner = electFilm(this.liveFrames(now))
     const next = JSON.stringify(winner)
-    if (next === this.written) return
+    if (next === this.written) return false
     this.written = next
+    this.winner = winner
     document.documentElement.dataset.wpAddonFilm = next
     this.onWinner?.(winner)
     this.broadcast(winner)
+    return true
   }
 
-  /** Tell every frame that has spoken which film won, so one of them reports it. */
-  private broadcast(winner: ElectedFilm | null): void {
-    const message: ElectedMessage = {
+  /** The one message a frame is sent, winner or not. */
+  private electedMessage(winner: ElectedFilm | null): ElectedMessage {
+    return {
       kind: ELECTED_KIND,
       frameHref: winner === null ? null : winner.frameHref,
       src: winner === null ? null : winner.src,
     }
+  }
+
+  /** Tell every frame that has spoken which film won, so one of them reports it. */
+  private broadcast(winner: ElectedFilm | null): void {
+    const message = this.electedMessage(winner)
     for (const frame of this.frames.values()) {
-      if (frame.source === null) continue
-      try {
-        frame.source.postMessage(message, '*')
-      } catch (error) {
-        // A frame the page sandboxed away: it simply never reports.
-      }
+      this.post(frame.source, message)
+    }
+  }
+
+  /**
+   * Tell one frame the election again (T213). Sent when that frame's document is
+   * new: it has just started listening, so a message sent before it existed is
+   * not an answer it can have. Only that frame is written to, so a frame that
+   * keeps reporting the same film is still told once.
+   */
+  private announce(source: Window | null): void {
+    if (this.winner === null) return
+    this.post(source, this.electedMessage(this.winner))
+  }
+
+  private post(source: Window | null, message: ElectedMessage): void {
+    if (source === null) return
+    try {
+      source.postMessage(message, '*')
+    } catch (error) {
+      // A frame the page sandboxed away: it simply never reports.
     }
   }
 }
@@ -279,10 +353,22 @@ export function isTopFrame(win: Window = window): boolean {
   }
 }
 
-/** One frame's report to the top window: cross-origin included, so `'*'`. */
+/**
+ * One frame's report to the top window: cross-origin included, so `'*'`.
+ * `doc`/`seq` name this document (T213): the top frame re-answers a frame whose
+ * document it has not heard from, which is the only way a reloaded one learns it
+ * still holds the election.
+ */
 export function postCandidates(top: Window | null = window.top, href: string = location.href): void {
   if (top === null) return
-  const message: CandidatesMessage = { kind: CANDIDATES_KIND, frameHref: href, candidates: describeFrame() }
+  reportSeq += 1
+  const message: CandidatesMessage = {
+    kind: CANDIDATES_KIND,
+    frameHref: href,
+    doc: DOCUMENT_TOKEN,
+    seq: reportSeq,
+    candidates: describeFrame(),
+  }
   try {
     top.postMessage(message, '*')
   } catch (error) {
@@ -294,9 +380,11 @@ export function postCandidates(top: Window | null = window.top, href: string = l
 /** Shape check for what arrives on the top frame's `message` event. */
 export function isCandidatesMessage(data: unknown): data is CandidatesMessage {
   if (typeof data !== 'object' || data === null) return false
-  const message = data as { kind?: unknown; frameHref?: unknown; candidates?: unknown }
+  const message = data as { kind?: unknown; frameHref?: unknown; doc?: unknown; seq?: unknown; candidates?: unknown }
   return message.kind === CANDIDATES_KIND
     && typeof message.frameHref === 'string'
+    && typeof message.doc === 'string'
+    && typeof message.seq === 'number'
     && Array.isArray(message.candidates)
 }
 
@@ -583,6 +671,46 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: strin
 }
 
 /**
+ * Whether an Enter belongs to the join box (T213): joining, or sending the
+ * typed message. `node` is the field the key was typed in (`innerTarget`), not
+ * the host the event was retargeted to - judged by the host, both boxes look the
+ * same and Enter in the join box sent an empty message and did nothing.
+ */
+export function enterFromJoinBox(node: Node | null, joinBox: Node): boolean {
+  return node !== null && joinBox.contains(node)
+}
+
+/** What one key means to the panel (T211b, T213): read before the guard stops it. */
+export type PanelKeyAction = 'join' | 'send' | 'collapse' | 'activate' | 'none'
+
+/**
+ * The panel's own keys as a decision, so the routing can be checked without a
+ * browser. Only `keydown` is the panel's; `activate` means a focused button's
+ * Enter, which the browser handles as it always would.
+ *
+ * The target is read through `innerTarget`, because this runs at `window` in the
+ * capture phase: a key event out of the shadow root has been retargeted to the
+ * host there, where the join box and the message input are the same node
+ * (T213). Enter in the join box joins; Enter in the message input sends.
+ */
+export function panelKeyAction(event: Event, joinBox: Node): PanelKeyAction {
+  if (event.type !== 'keydown') return 'none'
+  const key = (event as KeyboardEvent).key
+  const target = innerTarget(event)
+  // A focused button is the button's: Enter activates it as it always would.
+  // `Element` exists in the page, not under `node --test` (this module stays
+  // importable there), so a target that is not an element is not a button.
+  if (typeof Element !== 'undefined' && target instanceof Element && target.closest('button') !== null) return 'activate'
+  if (key === 'Enter') {
+    // A key event's target is a node; narrowed by hand because `Node` is not a
+    // global under `node --test`.
+    return enterFromJoinBox(target as Node | null, joinBox) ? 'join' : 'send'
+  }
+  if (key === 'Escape' || key === 'Esc') return 'collapse'
+  return 'none'
+}
+
+/**
  * The panel on the page: one host element in the top document, one open shadow
  * root, one adopted constructed stylesheet. Nothing here writes outside the
  * shadow root except the position record (the ticket's safety line).
@@ -622,7 +750,7 @@ export class Panel {
   private memberCount = 1
   private drag: { pointerId: number; dx: number; dy: number } | null = null
   /** Where the panel goes back to when the page leaves fullscreen (T211). */
-  private home: Node = document.documentElement
+  private home: ParentNode = document.documentElement
   private readonly onFullscreenChange = (): void => {
     this.syncFullscreen()
   }
@@ -869,23 +997,17 @@ export class Panel {
    * `keydown`, or the form's Enter - so Enter-to-send and Escape-to-collapse are
    * answered here instead. The guard in `keys.ts` calls this only for the
    * panel's own events, in the capture phase at `window`, before it stops them.
+   *
+   * Which key is which is `panelKeyAction`, which reads the field the person was
+   * typing in rather than the retargeted host (T213).
    */
   handleKey(event: Event): boolean {
-    if (event.type !== 'keydown') return false
-    const key = (event as KeyboardEvent).key
-    const target = event.target
-    // A focused button is the button's: Enter activates it as it always would.
-    if (target instanceof Element && target.closest('button') !== null) return false
-    if (key === 'Enter') {
-      if (target instanceof Node && this.joinBox.contains(target)) this.join()
-      else this.send()
-      return true
-    }
-    if (key === 'Escape' || key === 'Esc') {
-      this.collapse()
-      return true
-    }
-    return false
+    const action = panelKeyAction(event, this.joinBox)
+    if (action === 'join') this.join()
+    else if (action === 'send') this.send()
+    else if (action === 'collapse') this.collapse()
+    else return false
+    return true
   }
 
   /**

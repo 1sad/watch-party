@@ -15,6 +15,10 @@
  * `stopImmediatePropagation()` so nothing later on the path (a page's capture or
  * bubble listener on `document`, the page's body, a global handler) sees it.
  *
+ * At that listener the event's `target` is retargeted to the panel's host, which
+ * is why {@link innerTarget} exists: the join box and the message input are one
+ * target there, and Enter has to go to the one the person was typing in (T213).
+ *
  * The trap the ticket names: a stop at `window` also stops the panel's own
  * handlers *below* it, so the keys the panel acts on (Enter sends, Escape
  * collapses) are handled by `onPanelKey` **before** the stop, and only then is
@@ -75,4 +79,21 @@ export function installKeyGuard(target: KeyTarget, options: KeyGuardOptions): ()
 export function pathHasHost(event: Event, host: Node): boolean {
   if (typeof event.composedPath !== 'function') return event.target === host
   return event.composedPath().includes(host)
+}
+
+/**
+ * The node the person's key was actually typed in (T213).
+ *
+ * A key event out of a shadow root is composed, so at a listener on `window` its
+ * `target` has been **retargeted** to the panel's host: the join box, the
+ * message input and the Send button are one indistinguishable target there. The
+ * composed path is not retargeted - its first entry is the element inside the
+ * shadow root - so that is what a handler which has to tell them apart reads.
+ * Elsewhere on the path (a page's own keys) `path[0]` is the page's target, so
+ * this is the plain `target` for everything that is not the panel.
+ */
+export function innerTarget(event: Event): EventTarget | null {
+  if (typeof event.composedPath !== 'function') return event.target
+  const path = event.composedPath()
+  return path.length > 0 ? path[0] : event.target
 }

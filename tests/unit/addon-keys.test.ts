@@ -15,7 +15,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { installKeyGuard, PANEL_KEY_EVENTS, pathHasHost, type KeyTarget } from '../../extension/src/keys.ts'
+import { installKeyGuard, innerTarget, PANEL_KEY_EVENTS, pathHasHost, type KeyTarget } from '../../extension/src/keys.ts'
+import { enterFromJoinBox, panelKeyAction } from '../../extension/src/content.ts'
 
 /** A window stand-in: records what was registered, and can fire an event at it. */
 class FakeTarget implements KeyTarget {
@@ -162,4 +163,50 @@ test('a composed path is not needed when it is the host itself', () => {
   const host = {}
   const event = { target: host }
   assert.equal(pathHasHost(event as unknown as Event, host as unknown as Node), true)
+})
+
+test('an Enter is judged by the field it was typed in, not the host it was retargeted to', () => {
+  // T213's second blocker, at the seam where it happened: the guard listens on
+  // `window`, where a composed key event's `target` is the panel's host, so the
+  // join box and the message input were the same node and Enter in the join box
+  // fell through to `send()`. The composed path's first entry is the field.
+  const host = { nodeName: 'WATCH-PARTY-PANEL' }
+  const joinInput = { className: 'wp-input wp-join-link' }
+  const messageInput = { className: 'wp-input' }
+  const joinBox = { contains: (node: unknown): boolean => node === joinInput }
+  const keyEvent = (path: object[], key = 'Enter'): Event => ({
+    type: 'keydown',
+    key,
+    target: host,
+    composedPath: () => path,
+  } as unknown as Event)
+
+  const fromJoin = keyEvent([joinInput, joinBox, host, globalThis])
+  assert.equal(innerTarget(fromJoin), joinInput, 'the composed path starts at the field the person was in')
+  assert.equal(
+    panelKeyAction(fromJoin, joinBox as unknown as Node),
+    'join',
+    'Enter in the join box must join: judged by the retargeted host it reached send() and did nothing',
+  )
+  assert.equal(
+    enterFromJoinBox(host as unknown as Node, joinBox as unknown as Node),
+    false,
+    'the retargeted host is in neither box, which is how the join box was mistaken for the message input',
+  )
+
+  const fromMessage = keyEvent([messageInput, joinBox, host, globalThis])
+  assert.equal(panelKeyAction(fromMessage, joinBox as unknown as Node), 'send', 'Enter in the message input still sends')
+
+  assert.equal(panelKeyAction(keyEvent([messageInput, joinBox, host], 'Escape'), joinBox as unknown as Node), 'collapse')
+  assert.equal(panelKeyAction(keyEvent([messageInput, joinBox, host], 'r'), joinBox as unknown as Node), 'none')
+  assert.equal(
+    panelKeyAction({ type: 'keyup', key: 'Enter', target: host } as unknown as Event, joinBox as unknown as Node),
+    'none',
+    'only keydown is the panel\'s',
+  )
+})
+
+test('an event with no composed path is its own target', () => {
+  const target = { kind: 'page' }
+  assert.equal(innerTarget({ target } as unknown as Event), target)
 })
