@@ -51,6 +51,7 @@ import {
   wireMembers,
   type RoomState,
 } from './room.ts'
+import { createReplica, replicateRoom, type RoomReplica } from './replica.ts'
 
 /** Only what this file uses of a `ws` socket; the library's types are not installed. */
 interface PeerSocket {
@@ -89,6 +90,13 @@ export interface RoomSocketOptions {
    * one instance to both; a test that does not pass one gets its own.
    */
   refusals?: RefusalBook
+  /**
+   * T02 / ADR-061: the room's replica this sidecar holds **as a node** - filled
+   * only by the frames its own relay carries, never by the room this sidecar
+   * serves. A test passes its own so it can read what the node learned; the
+   * shipped sidecar gets a fresh one.
+   */
+  replica?: RoomReplica
 }
 
 /**
@@ -277,6 +285,12 @@ export function attachRoomSocket(
    * address stays barred on both doors.
    */
   const refusals = options.refusals ?? createRefusalBook(now)
+  /**
+   * T02 / ADR-061: the room's replica this sidecar keeps when it is a node. It
+   * is the room's own `roomState` folded with the frames the relay carries -
+   * never the room this process serves, whose facts it already holds.
+   */
+  const replica = options.replica ?? createReplica()
   /** Sockets this file has ended for guessing; their late frames are ignored. */
   const closing = new Set<PeerSocket>()
   /**
@@ -302,10 +316,23 @@ export function attachRoomSocket(
   }
 
   // `members` goes to everyone, sender included (§5: a command echoes to its sender).
+  //
+  // T02 / ADR-061: the room as a value rides the same broadcast. Every change of
+  // the roster - a join, a departure, a rename, a grant, an offset, a copy's
+  // duration - is a change of every node's replica, so the two frames are made
+  // here rather than at the nine call sites. The roomState goes second: it
+  // replaces the node's chat tail wholesale, so a node that appended a chat
+  // frame meanwhile ends with the authority's own tail rather than a gap.
+  const broadcastRoomState = (): void => {
+    const text = JSON.stringify(replicateRoom(room))
+    for (const socket of sockets.keys()) socket.send(text)
+  }
+
   const broadcastMembers = (): void => {
     const payload: ServerFrame = { type: 'members', members: wireMembers(room) }
     const text = JSON.stringify(payload)
     for (const socket of sockets.keys()) socket.send(text)
+    broadcastRoomState()
   }
 
   // Chat goes to everyone, sender included: that is why no page keeps chat state (§5).
@@ -394,6 +421,10 @@ export function attachRoomSocket(
     if (commit.page !== previous) {
       broadcastChat(postSystemChat(room, commit.by, () => `Moved to ${commit.page}`, now))
     }
+    // T02 / ADR-061: "on every change of page". It goes after the chat line, so
+    // a node folds the line itself and then takes the authority's tail wholesale
+    // instead of appending it a second time.
+    broadcastRoomState()
   }
 
   const startPageTimer = (expiresAt: number): void => {
@@ -621,7 +652,7 @@ export function attachRoomSocket(
     // caller must not be able to use this sidecar as a relay.
     const relay = isLoopback(request.socket.remoteAddress) ? relayTargetOf(request.url) : null
     if (relay !== null) {
-      relayToRoom(socket, relay, log)
+      relayToRoom(socket, relay, log, replica)
       return
     }
 
@@ -1083,16 +1114,26 @@ export function attachRoomSocket(
 
 /**
  * T01 / ADR-061: one page socket, one link to the room, frames relayed both
- * ways and never read. The page's `hello` (its seat id and proof) goes to the
- * room untouched, so the room seats it under the rules it already has; the
- * room's `welcome` and every broadcast come back untouched, so the page's
- * apply path is the one it always had. A link that closes closes the page's
- * socket, which is exactly the dropped connection M3's ladder re-dials.
+ * ways. The page's `hello` (its seat id and proof) goes to the room untouched,
+ * so the room seats it under the rules it already has; the room's `welcome` and
+ * every broadcast come back untouched, so the page's apply path is the one it
+ * always had. A link that closes closes the page's socket, which is exactly the
+ * dropped connection M3's ladder re-dials.
+ *
+ * T02 / ADR-061: on the way back the node **keeps the room** - it reads the
+ * frames that carry the room's facts (`roomState`, `state`, `chat`) into its
+ * replica and forwards every frame, those included, unchanged. Reading them
+ * takes nothing from the page: a page ignores what it does not know (§5).
  *
  * Frames the page sends before the link is up are held, not dropped: the page
  * sends `hello` in its own `onopen`, which beats this link's handshake.
  */
-function relayToRoom(page: PeerSocket, target: RelayTarget, log: (line: string) => void): void {
+function relayToRoom(
+  page: PeerSocket,
+  target: RelayTarget,
+  log: (line: string) => void,
+  replica: RoomReplica,
+): void {
   const room = new WebSocket(`ws://${target.host}:${target.port}/`)
   /** The page's frames that arrived before the room's link was up, in order. */
   const held: string[] = []
@@ -1106,7 +1147,10 @@ function relayToRoom(page: PeerSocket, target: RelayTarget, log: (line: string) 
   room.on('open', flush)
   room.on('message', (data: unknown) => {
     // A frame is JSON text in both directions (§5); anything else is not ours.
-    page.send(String(data))
+    const text = String(data)
+    const frame = parseServerFrame(text)
+    if (frame !== null) replica.observe(frame)
+    page.send(text)
   })
   // A link that dies is a lost connection for the page, never an error frame:
   // the room did not refuse this window, it stopped being reachable.
@@ -1142,3 +1186,23 @@ function parseFrame(data: unknown): (ClientFrame & Record<string, unknown>) | nu
   if (typeof type !== 'string') return null
   return parsed as ClientFrame & Record<string, unknown>
 }
+
+/**
+ * T02 / ADR-061: the same read for the room's frames, on the relay's way back.
+ * The node only needs the three that carry the room's facts (`roomState`,
+ * `state`, `chat`); everything else it holds unchanged, and unreadable text is
+ * still relayed - it is the page's to ignore, not the relay's to drop.
+ */
+function parseServerFrame(text: string): ServerFrame | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null
+  const type = (parsed as { type?: unknown }).type
+  if (typeof type !== 'string') return null
+  return parsed as ServerFrame
+}
+

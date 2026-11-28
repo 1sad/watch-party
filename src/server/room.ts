@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 
 import type {
@@ -114,6 +114,16 @@ export interface RoomState {
    * this value must reach nobody but the page it was issued to.
    */
   seatProofs: Map<string, string>
+  /**
+   * T02 / ADR-061: the same seats, but known only as `sha256(proof)`. This map
+   * is how a room **started from a replica** proves a re-seating seat without
+   * ever having held the proof: it compares the hash of what the hello
+   * presented. It sits beside `seatProofs` rather than replacing it because the
+   * two are different facts — a proof this process minted, and a hash it
+   * inherited from the authority it replaced — and a restored seat's hash is
+   * never promoted to a proof, so no node can quote another's secret.
+   */
+  seatProofHashes: Map<string, string>
   chat: ChatMessage[]
   /** Monotonic across the room's chat, so ids sort the way arrival ordered them. */
   chatSeq: number
@@ -135,6 +145,7 @@ export function createRoom(code: string, now: () => number = Date.now): RoomStat
     revision: 0,
     members: new Map(),
     seatProofs: new Map(),
+    seatProofHashes: new Map(),
     chat: [],
     chatSeq: 0,
   }
@@ -167,12 +178,35 @@ export function mintSeatProof(): string {
   return randomBytes(32).toString('hex')
 }
 
+/**
+ * T02 / ADR-061: the only form of a proof a replica may carry. A node that has
+ * this can recognise the seat it belongs to and can never present the seat
+ * itself, which is ADR-053 rule 1's handover half.
+ */
+export function proofHash(proof: string): string {
+  return createHash('sha256').update(proof, 'utf8').digest('hex')
+}
+
 /** Constant-time over equal lengths, so a wrong proof cannot be narrowed by timing. */
 function sameProof(issued: string, presented: string): boolean {
   const left = Buffer.from(issued, 'utf8')
   const right = Buffer.from(presented, 'utf8')
   if (left.length === 0 || left.length !== right.length) return false
   return timingSafeEqual(left, right)
+}
+
+/**
+ * T02 / ADR-061: "is this hello that seat?" A room this process minted the
+ * proof in answers against the proof; a room started from a replica answers
+ * against the hash it inherited. A hello with no proof is never a seat — a
+ * missing proof is a fresh member, exactly as a wrong one (ADR-053).
+ */
+function seatIsProved(room: RoomState, id: string, presented: string): boolean {
+  if (presented.length === 0) return false
+  const issued = room.seatProofs.get(id)
+  if (issued !== undefined) return sameProof(issued, presented)
+  const inherited = room.seatProofHashes.get(id)
+  return inherited !== undefined && sameProof(inherited, proofHash(presented))
 }
 
 /**
@@ -195,6 +229,11 @@ function sameProof(issued: string, presented: string): boolean {
  * A hello naming a row with no proof, or with another row's proof, is a
  * different person and is seated as a fresh row under a new id; it never
  * becomes the row, never gains its control and never displaces its socket.
+ *
+ * T02 / ADR-061: the same rule, answered from either half of the seat's secret
+ * — the proof this process minted, or the hash a replica handed it. Either way
+ * a proved seat keeps its name, its join time, its offset and its grant, which
+ * is what makes a room started from a replica the room it was.
  */
 export function joinRoom(
   room: RoomState,
@@ -205,14 +244,19 @@ export function joinRoom(
   const existing = room.members.get(member.id)
   let seatClaimRefused = false
   if (existing !== undefined) {
-    const issued = room.seatProofs.get(member.id) ?? ''
-    if (sameProof(issued, presented)) {
+    if (seatIsProved(room, member.id, presented)) {
       existing.status = member.status
       existing.lastSeen = member.lastSeen
       existing.transport = member.transport
       room.revision += 1
-      return { ok: true, member: existing, proof: issued, seatClaimRefused: false }
+      // T02 / ADR-061: a room started from a replica never held this proof and
+      // so cannot quote one back; the member keeps the secret it just proved.
+      // It goes to the connection that presented it, never to a broadcast, the
+      // same rule `welcome` already keeps for a freshly minted proof.
+      const proof = room.seatProofs.get(member.id) ?? presented
+      return { ok: true, member: existing, proof, seatClaimRefused: false }
     }
+
     // The row stays exactly as it is; this connection becomes somebody new.
     seatClaimRefused = true
     member = { ...member, id: options.mintId === undefined ? randomUUID() : options.mintId() }

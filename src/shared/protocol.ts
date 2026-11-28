@@ -453,6 +453,48 @@ export interface MembersFrame {
 }
 
 /**
+ * T02 / ADR-061: one seat as every node holds it. The proof itself never leaves
+ * the member it was minted for, so the replica carries `sha256(proof)` and a
+ * node that becomes the authority can recognise a re-dialling seat without
+ * being able to quote it (ADR-053 rule 1's handover half, amended by ADR-061).
+ */
+export interface RoomSeat {
+  id: string
+  name: string | null
+  joinedAt: number
+  /**
+   * ADR-030/ADR-033: this seat holds the room's control, and a grant survives
+   * an authority move. It is a fact about the seat, so it travels with the seat.
+   */
+  controllers: boolean
+  /** §4.5: this seat's own offset, so a seat re-seated from a replica keeps its copy in line. */
+  timelineOffset: number
+  /** `sha256(proof)`, lowercase hex. The one form of a proof that may be replicated. */
+  proofHash: string
+}
+
+/**
+ * a→m: the room as a value (ADR-061, ADR-024's "room state is replicated").
+ *
+ * The authority sends it to every node on that node's welcome and again on
+ * every change of page, media, members or controllers, so a node's copy is the
+ * authority's own snapshot rather than a second opinion. A node keeps the
+ * latest one and can hand it to a room it serves (`roomFromReplica()`).
+ *
+ * `room` is the same snapshot `welcome` carries, `chatTail` the room's own ring
+ * buffer already trimmed to `CHAT_BUFFER_SIZE` (R5's 100), and `epoch` the
+ * room's authority epoch (§4.3 invariant 6). Playback moves between those
+ * broadcasts, so it also rides the `state` frames a node already relays.
+ */
+export interface RoomStateFrame {
+  type: 'roomState'
+  room: RoomSnapshot
+  seats: RoomSeat[]
+  chatTail: ChatMessage[]
+  epoch: number
+}
+
+/**
  * §14/§7.2/ADR-024: a file room ends when its owner's app does, because the only
  * copy of the bytes is in that app. The authority says so on the way out, so a
  * window that is still here is told plainly and never left to guess (T9b).
@@ -513,6 +555,7 @@ export type ChatFrame = ChatMessage & { type: 'chat' }
 export type ServerFrame =
   | WelcomeFrame
   | MembersFrame
+  | RoomStateFrame
   | MediaFrame
   | PageCommittedFrame
   | StateFrame
