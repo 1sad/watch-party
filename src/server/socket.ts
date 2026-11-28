@@ -21,8 +21,8 @@ import {
 } from '../shared/protocol.ts'
 import {
   CORRECTION_DEADBAND_SECONDS,
-  clampToMedia,
   decideCorrection,
+  driftTarget,
   reportFrom,
   targetFor,
 } from '../shared/timing.ts'
@@ -567,11 +567,18 @@ export function attachRoomSocket(
           member.rtt = Math.max(0, frame.rtt)
 
           // §4.5's sign, once: the member's playhead in room time versus where
-          // the room says this member's copy should be.
+          // the room says this member's copy should be. T221b2: the upper bound
+          // is the media's own end, not a seek's bound - §4.5's quarter second
+          // is where a *seek* stops, and using it here read a film sitting at its
+          // end as exactly the deadband of drift and snapped that member for ever.
+          const duration =
+            typeof frame.duration === 'number' && Number.isFinite(frame.duration) && frame.duration > 0
+              ? frame.duration
+              : undefined
           const target =
-            typeof frame.duration === 'number' && Number.isFinite(frame.duration)
-              ? clampToMedia(targetFor(room.playback, member, at), frame.duration)
-              : targetFor(room.playback, member, at)
+            duration === undefined
+              ? targetFor(room.playback, member, at)
+              : driftTarget(room.playback, member, at, duration)
           const drift = reportFrom(frame.position, member) - target
           const bad = Math.abs(drift) >= CORRECTION_DEADBAND_SECONDS
           // §6.3's first guard: consecutive bad reports, cleared by a good one.
@@ -587,6 +594,7 @@ export function attachRoomSocket(
             lastCorrectionAt: lastCorrectionAt.get(member.id) ?? null,
             nowMs: at,
             target,
+            ...(duration === undefined ? {} : { duration }),
           })
 
           // The manual gate (T7b2) reads this rather than guessing: every input

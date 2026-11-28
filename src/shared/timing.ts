@@ -204,6 +204,32 @@ export function clampToMedia(position: number, duration: number): number {
 }
 
 /**
+ * T221b2: the target a report is compared against, bounded by the media's own
+ * `duration` — not by §4.5's `clampToMedia`, which stops a *seek* a quarter
+ * second short so no browser fires `ended` on a write. Reading that seek bound
+ * as the target made a film sitting at its end read as exactly 0.250 s of drift
+ * (the room stored 60.000, the target was 59.750), so ADR-039's deadband never
+ * called the member settled: it was snapped every ~5.4 s for as long as the room
+ * lasted (2026-11-28, `221b-read3-two-correctors.txt`: 31 snaps, 104 strikes).
+ * A member on the media's own end is where the room is.
+ *
+ * No known duration (a website room) leaves the room's number alone, and a
+ * target already past the end is held at the end. The clock, the deadband and
+ * the ladder's other numbers are untouched; this is the expected position at the
+ * media's end and nothing else.
+ */
+export function driftTarget(
+  playback: Playback,
+  member: Pick<Member, 'timelineOffset'>,
+  nowMs: number,
+  duration: number,
+): number {
+  const target = targetFor(playback, member, nowMs)
+  if (!Number.isFinite(duration) || duration <= 0) return target
+  return Math.min(Math.max(0, target), duration)
+}
+
+/**
  * §6.3's numbers, in the one place they exist (AGENTS.md: a number from this
  * module that appears a second time is a copy). The bands are the spec's:
  *
@@ -285,6 +311,13 @@ export interface CorrectionInput {
   nowMs: number
   /** Where the member's playhead should be now (`targetFor`). */
   target: number
+  /**
+   * The media's own duration in seconds, when the room knows it (file mode, or
+   * a page that measured its element). T221b2: it is what makes "the film has
+   * reached its end" a fact the ladder can act on rather than a drift it tries
+   * to undo; absent means the room has no end to know.
+   */
+  duration?: number
 }
 
 export interface Correction {
@@ -317,6 +350,19 @@ export interface Correction {
  */
 export function decideCorrection(input: CorrectionInput): Correction {
   const drift = Number.isFinite(input.drift) ? input.drift : 0
+  // T221b2: a film that has reached its own end is not drift, whatever the
+  // member sits on. The target is the media's end (`driftTarget`), and moving a
+  // member back to §4.5's last writable quarter second is a seek the page cannot
+  // make stick - the member is snapped again five seconds later, for ever. A
+  // repeated seek is worse than a member a quarter second out at the credits.
+  if (
+    input.duration !== undefined &&
+    Number.isFinite(input.duration) &&
+    input.duration > 0 &&
+    input.target >= input.duration
+  ) {
+    return { action: 'none', rate: 1 }
+  }
   if (Math.abs(drift) < CORRECTION_DEADBAND_SECONDS) return { action: 'none', rate: 1 }
 
   if (input.driftStrikes < STRIKES_BEFORE_CORRECTION) return { action: 'none', rate: 1 }

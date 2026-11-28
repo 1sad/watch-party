@@ -13,6 +13,7 @@ import {
   STRIKES_BEFORE_CORRECTION,
   clampToMedia,
   decideCorrection,
+  driftTarget,
   nudgeRateAt,
   nudgeSettled,
   reportFrom,
@@ -258,6 +259,57 @@ test('clampToMedia bounds every seek to [0, duration − 0.25]', () => {
   assert.equal(clampToMedia(99.8, 100), 99.75)
   assert.equal(clampToMedia(500, 100), 99.75)
   assert.equal(clampToMedia(5, 0), 0, 'an unknown/zero duration cannot produce a negative bound')
+})
+
+// T221b2, measured on 2026-11-28 (the 221b read 3, `221b-read3-two-correctors.txt`):
+// a 60 s film rested at its end and its own member was snapped every ~5.4 s for
+// as long as the room lasted - 31 snaps, `strikes` climbing to 104. The room
+// stored 60.000 and the comparison target was 59.750, so the "drift" was exactly
+// ADR-039's deadband and the ladder never called it settled. A seek is written no
+// later than `duration - 0.25` (§4.5, so no browser fires `ended` on a write);
+// that is a bound on a *seek*, not a place to drag a member back to from the end.
+
+test('T221b2: a film sitting at its end is no drift, without the duration in hand', () => {
+  const duration = 60
+  const room: Playback = { playing: false, position: duration, updatedAt: 0, rate: 1 }
+  const sameEdit = { timelineOffset: 0 }
+
+  // The old target, kept as the fault's own arithmetic: 60.000 - 59.750 = 0.250.
+  const seekBound = clampToMedia(targetFor(room, sameEdit, 0), duration)
+  assert.equal(seekBound, 59.75)
+  const before = decideCorrection(input({ drift: duration - seekBound, playing: false, target: seekBound }))
+  assert.equal(before.action, 'snap', 'the fault: the deadband exactly, so a snap every 5 s')
+
+  // The room's number goes to the ladder, so the end-of-film rule is the maths'
+  // and not a guard a second caller would miss.
+  const atTheEnd = decideCorrection(
+    input({ drift: duration - seekBound, playing: false, target: duration, duration }),
+  )
+  assert.equal(atTheEnd.action, 'none')
+  assert.equal(atTheEnd.rate, 1)
+
+  // A member parked on §4.5's last writable quarter second is the same state:
+  // correcting it would ask the page for a seek it cannot make stick, for ever.
+  const parkedShort = decideCorrection(
+    input({ drift: seekBound - duration, playing: false, target: duration, duration }),
+  )
+  assert.equal(parkedShort.action, 'none')
+})
+
+test('T221b2: the comparison target is the media\'s end, not its seek bound', () => {
+  const sameEdit = { timelineOffset: 0 }
+  const pausedAt = (position: number): Playback => ({ playing: false, position, updatedAt: 0, rate: 1 })
+
+  assert.equal(driftTarget(pausedAt(30.5), sameEdit, 0, 60), 30.5, 'mid-film: the room\'s own number')
+  assert.equal(driftTarget(pausedAt(30.5), sameEdit, 0, 0), 30.5, 'no known duration: no upper bound')
+  assert.equal(driftTarget(pausedAt(59.9), sameEdit, 0, 60), 59.9, 'near the end it is not the seek bound')
+  assert.equal(driftTarget(pausedAt(60.4), sameEdit, 0, 60), 60, 'past the end the media is the bound')
+  assert.equal(driftTarget(pausedAt(60), sameEdit, 0, 60), 60, 'and exactly the end is the end')
+
+  // Mid-film, with a duration in hand, a real drift is still corrected.
+  const adrift = decideCorrection(input({ drift: 2, playing: false, target: 30.5, duration: 60 }))
+  assert.equal(adrift.action, 'snap')
+  assert.equal(adrift.target, 30.5)
 })
 
 // T7b2: the page's half of the ladder. The bound is the frame's own authority
