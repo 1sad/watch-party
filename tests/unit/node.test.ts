@@ -79,6 +79,29 @@ test('T03: a tie on joinedAt goes by id, and a seat with no node has no vote', (
   assert.equal(successorOf(state(seats, [], 'kit'), 'kit'), null)
 })
 
+test('T08: a seat whose app has left has no node, so the successor is the live one', () => {
+  // T08 / §4.4 rule 1: `bob` joined before `cat`, but his window closed first, so
+  // the room dropped his address (a seat with no node has no vote). When the host
+  // dies afterwards, the successor must be the live app and not bob's dead one.
+  const seats = [seat('sam', 100), seat('bob', 150), seat('cat', 300)]
+  const nodes = [
+    { memberId: 'sam', address: '10.0.0.5:5001' },
+    { memberId: 'cat', address: '10.0.0.7:5003' },
+  ]
+  assert.deepEqual(successorOf(state(seats, nodes, 'sam'), 'sam'), {
+    memberId: 'cat',
+    address: '10.0.0.7:5003',
+  })
+  // The same replica still lists bob's seat - a departure does not delete the
+  // roster row - so it is the missing address, not the roster, that decides.
+  assert.ok(seats.some((row) => row.id === 'bob'))
+  // And a silence keeps a vote: bob's address still listed is bob's node still up.
+  assert.deepEqual(
+    successorOf(state(seats, [...nodes, { memberId: 'bob', address: '10.0.0.6:5002' }], 'sam'), 'sam'),
+    { memberId: 'bob', address: '10.0.0.6:5002' },
+  )
+})
+
 test('T03: a node puts its own address on the hello it relays, and nothing else', () => {
   const hello = JSON.stringify({ type: 'hello', code: 'T03A01', id: 'sam' })
   assert.deepEqual(JSON.parse(helloWithNodeAddress(hello, '10.0.0.5:5001')), {

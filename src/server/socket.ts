@@ -1451,7 +1451,20 @@ export function attachRoomSocket(
 
       broadcastChat(postChat(room, { kind: 'system', name: label, text: `${label} left` }, now))
       markOffline(room, member.id, now)
+      // T08 / `spec.md` §4.4 rule 1, ADR-061: the room cannot dial an app that is
+      // gone. A window that closed is a seat whose node nobody serves, so its
+      // address leaves the room's node list here - before the two frames that
+      // carry it. Otherwise "the member whose app the room can dial" would be
+      // read as "has an address once", and a dead app would win the next
+      // transfer and be re-dialled by every node's mesh sweep for the evening.
+      // A node that is merely silent keeps its vote: silence is not a close
+      // (§4.4's 300 ms settle, against the 10 s / 20 s presence rules).
+      const droppedNode = room.nodes.delete(member.id)
       broadcastMembers()
+      // The replica's `nodes` went with `roomState` above; the mesh dials off
+      // `peers`, so the departure is re-sent there too, and `adopt()` drops the
+      // link to the port that no longer answers instead of sweeping it.
+      if (droppedNode) broadcastPeers()
     })
   }
 

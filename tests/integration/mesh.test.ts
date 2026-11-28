@@ -15,7 +15,10 @@
  * - the authority of that room killed with no goodbye: the room continues in a
  *   survivor, and an app that joins afterwards is seated by the room's page, its
  *   position and its chat tail out of the survivor's replica - and joins the
- *   mesh itself.
+ *   mesh itself;
+ * - T08: an app whose window closed first loses its vote and its dial, so no
+ *   remaining node re-dials the departed port and the next transfer elects a
+ *   live node (§4.4 rule 1, ADR-061).
  *
  * "No goodbye" is how a killed process dies, so the authority is ended by
  * terminating every socket it holds and closing its listener (see T03's
@@ -177,6 +180,27 @@ async function fourApps(): Promise<{ apps: App[]; pages: Page[] }> {
     assert.equal(welcomed.type, 'welcome', `${names[index]} joined by the room's link`)
   }
   return { apps, pages }
+}
+
+/** Three apps in one room, one window each: the layout T08's departure case starts from. */
+async function threeApps(): Promise<{ apps: App[]; pages: Page[]; ids: string[] }> {
+  const authority = await startApp(CODE)
+  const nodeB = await startApp('MESHB2', CODE)
+  const nodeC = await startApp('MESHC3', CODE)
+  const apps = [authority, nodeB, nodeC]
+  const pages = [
+    await openPage(authority.port, 'sam'),
+    await openPage(nodeB.port, 'bob', `?node=${authority.address}`),
+    await openPage(nodeC.port, 'cat', `?node=${authority.address}`),
+  ]
+  const names = ['sam', 'bob', 'cat']
+  const ids: string[] = []
+  for (const [index, page] of pages.entries()) {
+    const welcomed = await hello(page, CODE, names[index] ?? 'guest')
+    assert.equal(welcomed.type, 'welcome', `${names[index]} joined by the room's link`)
+    ids.push(welcomed.type === 'welcome' ? welcomed.selfId : '')
+  }
+  return { apps, pages, ids }
 }
 
 test('T04: four apps in one room hold six links and twelve ends, and no frame travels through a third app', async () => {
@@ -353,6 +377,99 @@ test('T04: the room survives the authority of four apps being killed, and a late
     if (late !== null) await late.kill()
     await nodeC.kill()
     await nodeD.kill()
+    await nodeB.kill()
+    await authority.kill()
+  }
+})
+
+test('T08: a departed app loses its vote and its dial, so the next transfer elects a live node', async () => {
+  const { apps, pages, ids } = await threeApps()
+  const [authority, nodeB, nodeC] = apps as [App, App, App]
+  const [sam, bob, cat] = pages as [Page, Page, Page]
+  // bob joined before cat, so before T08 the replica's list still named his node
+  // and §4.4 rule 1 would hand him the room.
+  const bobId = ids[1] ?? ''
+  try {
+    await waitFor(() => authority.room.nodes.size === 3, 5000, 'the room to know all three nodes')
+    await waitFor(
+      () => apps.every((app) => app.mesh.ends() === 2),
+      8000,
+      'three apps to hold two peer links each',
+    )
+    // A room worth moving: its page, in the survivor's replica too.
+    sam.send({ type: 'setPage', page: PAGE, epoch: 0 })
+    await waitFor(() => authority.room.page === PAGE, 15_000, 'the page commit')
+    await waitFor(
+      () => nodeC.replica.latest()?.room.page === PAGE,
+      5000,
+      "the page to reach cat's replica",
+    )
+
+    // bob's window closes first. That is a seat leaving, not a room ending (T07):
+    // his address must leave the room's node list with him.
+    await bob.close()
+    await waitFor(() => !authority.room.nodes.has(bobId), 5000, 'the room to drop the departed node')
+    await waitFor(
+      () => (nodeC.replica.latest()?.nodes ?? []).every((node) => node.memberId !== bobId),
+      5000,
+      'the replica to drop the departed node',
+    )
+    // The `peers` frame the remaining nodes dial off names no member at the
+    // departed port, so the mesh sweep has nothing to re-dial every second.
+    const peers = await cat.next(
+      (frame) => frame.type === 'peers' && !frame.members.some((peer) => peer.address === nodeB.address),
+      5000,
+    )
+    assert.equal(peers.type, 'peers')
+    const listed = peers.type === 'peers' ? peers.members : []
+    assert.equal(
+      listed.some((peer) => peer.address === nodeB.address),
+      false,
+      `the peers frame after the departure: ${JSON.stringify(listed)}`,
+    )
+
+    // The host stops a sidecar once its window is gone, so the port is nobody's
+    // door any more - and neither remaining node keeps a link to it.
+    await nodeB.kill()
+    await waitFor(
+      () => [authority, nodeC].every((app) => !app.mesh.up().includes(nodeB.address)),
+      8000,
+      'every remaining node to drop the departed dial',
+    )
+
+    // The authority dies with no goodbye. Rule 1 reads cat off the replica: bob
+    // is ruled out by his missing address, not by a roster row that went away.
+    const deadAddress = authority.address
+    await authority.kill()
+    await waitFor(
+      () => nodeC.log.some((line) => line.startsWith('[node] promoted ')),
+      6000,
+      'the live node to take the room',
+    )
+    assert.equal(nodeC.room.page, PAGE, 'the room page survived')
+    assert.equal(cat.closed, false, 'the window kept its socket through the move')
+    assert.equal(
+      [...nodeC.room.nodes.keys()].includes(bobId),
+      false,
+      'the departed app is still not a node the room would dial',
+    )
+    assert.equal(
+      [...nodeC.room.nodes.values()].includes(deadAddress),
+      false,
+      'and neither is the app that died',
+    )
+
+    // The room continues in the node that is left: its window is a seat of the
+    // room it now serves.
+    cat.send({ type: 'chat', text: 'after both' })
+    const back = await cat.next(
+      (frame) => frame.type === 'chat' && frame.kind === 'user' && frame.text === 'after both',
+    )
+    assert.equal(back.type, 'chat')
+
+    await cat.close()
+  } finally {
+    await nodeC.kill()
     await nodeB.kill()
     await authority.kill()
   }
