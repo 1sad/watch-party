@@ -14,6 +14,11 @@
  * T220 adds the join's one apply: the playback a `welcome` carries puts a late
  * arrival where the room is (`onWelcome`), inside ADR-039's deadband, once - and
  * the seek it makes is never reported back as the friend's own command.
+ *
+ * T221b1 adds the reconnect: a stopped worker takes the page's port with it, so
+ * `stop()` lets go of the element and the position, and `start()` on the new port
+ * holds the film again - the election never fires again - and lets the woken
+ * worker's snapshot be the join's one apply once more.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -167,6 +172,42 @@ test('a programmatic seek is silent; a person\'s seek is the one frame that goes
   assert.equal(obey.attached, true)
 })
 
+test('a page whose port died obeys again on the reconnect: the film is held and the snapshot applies once', () => {
+  const film = new FakeFilm()
+  // The join the page had while the worker was alive: at the room's 300 s.
+  film.place(300)
+  film.paused = true
+  const clock = clocks()
+  const { obey, sent } = player(film, clock)
+  obey.onWelcome(playbackAt(300, false), ESTIMATE)
+  assert.deepEqual(film.calls, [])
+
+  // §10.2: the worker was stopped, and the page's port died with it - what
+  // `content.ts` does with that is `stop()`.
+  obey.stop()
+  assert.equal(obey.attached, false, 'a dead port lets go of the element')
+  // Nothing is obeyed while there is no port to hear the room on.
+  obey.onFrame(state({ playing: false, position: 300 }, 'pause'), ESTIMATE)
+  assert.deepEqual(film.calls, [])
+
+  // The Join press opens a new port and `content.ts` starts the player again. The
+  // election does not fire again (the film never changed), so this is the only
+  // thing that can hand the film back.
+  obey.start()
+  assert.equal(obey.attached, true, 'the film is held again, or nothing can move it')
+
+  // The woken worker sends the room's snapshot to the new port: where the room is
+  // now, not where it was at the old join. That is a join again - one apply.
+  obey.onWelcome(playbackAt(500, true), ESTIMATE)
+  assert.deepEqual(film.calls, ['seek:500', 'play'], 'the rejoined page is put where the room is')
+  assert.equal(film.paused, false)
+  assert.ok(
+    Math.abs(film.currentTime - expected(playbackAt(500, true), clock.wall)) <= CORRECTION_DEADBAND_SECONDS,
+    `${film.currentTime} s is inside ${CORRECTION_DEADBAND_SECONDS} s of the room`,
+  )
+  assert.equal(sent(), 0, 'and the apply is not handed back as the friend\'s own press')
+})
+
 /**
  * The room's playback as a `welcome` carries it (§4.1): the same four numbers a
  * `state` has, and no frame around them. `updatedAt` is the test's wall clock, so
@@ -175,6 +216,47 @@ test('a programmatic seek is silent; a person\'s seek is the one frame that goes
 function playbackAt(position: number, playing: boolean): Playback {
   return { playing, position, updatedAt: 1_000_000, rate: 1 }
 }
+
+test('a snapshot that arrives before the film is found is applied when the film arrives', () => {
+  const film = new FakeFilm()
+  film.place(0)
+  film.paused = true
+  const clock = clocks()
+  // The page loads into a room: the snapshot rides on its port, so it is here
+  // before the election has found an element - which is what a reload after a
+  // stopped worker looks like (T221b1).
+  let found: FakeFilm | null = null
+  const obey = new ObeyPlayer({
+    find: (): ObeyVideo | null => found,
+    now: (): number => clock.wall,
+    localNow: (): number => clock.local,
+    timers: { every: (): unknown => 0, after: (): unknown => 0, cancel: (): void => {} },
+  })
+  let frames = 0
+  obey.onPersonEvent = (): void => {
+    frames += 1
+  }
+  obey.start()
+
+  const playback = playbackAt(300, true)
+  obey.onWelcome(playback, ESTIMATE)
+  assert.deepEqual(film.calls, [], 'no element yet, so nothing is written')
+
+  // The election finds the film on the page's next tick.
+  found = film
+  obey.setFilm({ src: 'first' })
+
+  assert.deepEqual(
+    film.calls,
+    ['play', 'seek:300'],
+    'the held snapshot is applied to the film that arrived - step()\'s order: the room is playing, so play, then the seek that closes the gap',
+  )
+  assert.ok(
+    Math.abs(film.currentTime - expected(playback, clock.wall)) <= CORRECTION_DEADBAND_SECONDS,
+    `${film.currentTime} s is inside the room's deadband`,
+  )
+  assert.equal(frames, 0, 'and none of it is the friend\'s own press')
+})
 
 test('a welcome at 300 s is one seek into the deadband, with the room\'s own pause', () => {
   const film = new FakeFilm()

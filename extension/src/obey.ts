@@ -101,6 +101,8 @@ export class ObeyPlayer {
 
   private film: string | null = null
   private element: ObeyVideo | null = null
+  /** The element this player has its echo listeners on (T221b1). */
+  private listening: ObeyVideo | null = null
   private estimate: OffsetEstimate | null = null
   private playback: Playback | null = null
   private hold: NudgeHold | null = null
@@ -138,19 +140,52 @@ export class ObeyPlayer {
    * Follow the elected film, or none - the same signal the report sender gets
    * (`content.ts`). A changed source is the site swapping its player, so the old
    * element is let go of before the new one is found.
+   *
+   * T221b1: the **first** film this player is given keeps the position a
+   * snapshot held for it, and is placed at once. A page that loads into a room
+   * hears the room before its own election has found the element - the snapshot
+   * rides on the port, the election runs on the page's first tick - and
+   * `onWelcome` holds the playback for exactly that moment. Dropping it here left
+   * the film at zero while the room played and `welcomed` refused every later
+   * snapshot, which is the second half of 221b's fault (a reload after a stopped
+   * worker never recovered).
    */
   setFilm(film: { src: string } | null): void {
     const src = film !== null && typeof film.src === 'string' && film.src !== '' ? film.src : null
     if (src === this.film) return
+    const held = this.film === null ? this.playback : null
     this.release()
     this.film = src
     this.attach()
+    if (held !== null) {
+      this.playback = held
+      this.step()
+    }
   }
 
-  /** Start watching: a held nudge expires and a scheduled start is a beat, both by time. */
+  /**
+   * Start watching: a held nudge expires and a scheduled start is a beat, both by time.
+   *
+   * T221b1: a stopped worker kills the page's port (§10.2), and a dead port is
+   * what `stop()` is for - so what `start()` is handed is a page with nothing to
+   * obey with. Two things have to come back with it, and neither does by itself:
+   *
+   * - the **element**, which `stop()` let go of. The election does not fire again
+   *   (the film did not change, so nobody re-tells this frame it is the winner),
+   *   and `step()` moves nothing while `element` is null;
+   * - the join's **one apply**, which `welcomed` refuses from the first welcome
+   *   on - correctly, while the position it placed is still there. Here it is
+   *   not: the page has no playhead of its own any more, so the snapshot the
+   *   woken worker sends to the new port is a join again.
+   *
+   * Without both, a rejoined page reads the room's code and its film stands still
+   * while the room plays (221b's read 2).
+   */
   start(): void {
     if (!this.stopped) return
     this.stopped = false
+    if (this.element === null) this.attach()
+    this.welcomed = false
     this.timer = this.timers.every(() => {
       this.step()
     }, this.watchMs)
@@ -316,6 +351,11 @@ export class ObeyPlayer {
     this.element = this.film === null ? null : this.find(this.film)
     const element = this.element
     if (element === null || typeof element.addEventListener !== 'function') return
+    // T221b1: a re-attach (a port that came back) finds the same element the
+    // stopped player let go of. Listening twice would hand one echo back as a
+    // person's press, so the element that is already heard is not wired again.
+    if (element === this.listening) return
+    this.listening = element
     for (const kind of ECHO_KINDS) {
       element.addEventListener(kind, () => {
         this.heard(kind)
