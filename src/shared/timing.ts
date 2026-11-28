@@ -183,6 +183,34 @@ export function reportFrom(position: number, member: Pick<Member, 'timelineOffse
 }
 
 /**
+ * §4.5's "Align here", with the pair above and in the same home (ADR-060):
+ * `timelineOffset` is how far **this member's** copy runs ahead of the room's,
+ * so the value is `my.position − room.position`. The subtraction runs this way
+ * round because §4.5 states the offset three times and only one of the three
+ * can be right: `expectedFor(member) = expected(room) + timelineOffset`, the
+ * sign table ("my content runs 5 s ahead → **+5**") and §6.7's
+ * `target = expected + offset` all say a copy five seconds further into the
+ * film holds `+5`. The offset is then what the room must **add** to its own
+ * position to know where this member's playhead belongs — which is also what
+ * makes the press silent: the new target is exactly where the picture already
+ * is, so nothing jumps (§4.5's whole purpose). The reverse subtraction turns one
+ * press into a jump of twice the gap.
+ */
+export function alignOffset(roomPosition: number, myPosition: number): number {
+  return roundOffset(myPosition - roomPosition)
+}
+
+/**
+ * Every offset this app stores is a tenth of a second (the label beside the
+ * controls reads tenths too), so the value is rounded here and two identical
+ * presses cannot differ in the label.
+ */
+export function roundOffset(offset: number): number {
+  if (!Number.isFinite(offset)) return 0
+  return Math.round(offset * 10) / 10
+}
+
+/**
  * §6.7's first extra rule, in the one place the number lives (ticket 230): a
  * changed `timelineOffset` moves this member's own target by up to 5 s, so for
  * this long the ladder says nothing about them — no nudge, no seek, no snap and

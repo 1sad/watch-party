@@ -46,7 +46,6 @@
     pageFollowStep,
     screenFor,
     siteAfterPreview,
-    alignOffset,
     nudgedOffset,
     offsetControlsShown,
     offsetLabel,
@@ -104,6 +103,7 @@
     NUDGE_WATCH_MS,
     PING_INTERVAL_MS,
     SEEK_SKIP_SECONDS,
+    alignOffset,
     authorityNow,
     emptyEstimate,
     estimateOffset,
@@ -1229,10 +1229,11 @@
 
   /**
    * §4.5's primary control: while the room is paused, one press sets the offset
-   * to `room.position − my.position` (the sign falls out of the arithmetic, so
-   * nobody reasons about whose copy is ahead). One member with a dub's 5 s front
-   * logo reads `+5.0 s` and their picture stays exactly where it is, because
-   * their copy really is that far into the film.
+   * to `my.position − room.position` — the offset is how far **my** copy runs
+   * ahead of the room's (ADR-060; the arithmetic is `alignOffset` in
+   * `src/shared/timing.ts`, beside the pair whose sign it is one half of). One
+   * member with a dub's 5 s front logo reads `+5.0 s`, and their picture stays
+   * exactly where it is, because their copy really is that far into the film.
    */
   function alignHere(): void {
     if (playback === null || elected === null) return

@@ -5,8 +5,9 @@
  * comparison: `expectedFor(member) = expected(room) + timelineOffset`, and a
  * member's own `report` is turned back into room time with the same sign
  * (`reportFrom`). The controls are §4.5's two: "Align here" (paused:
- * `room.position − my.position`) and the deliberately two-way nudges
- * −5 / −1 / +1 / +5.
+ * `my.position − room.position`, the offset being how far **my** copy runs ahead
+ * of the room's, so a press leaves the picture exactly where it is) and the
+ * deliberately two-way nudges −5 / −1 / +1 / +5.
  *
  * Three things have to be true for the press to mean anything, and this file
  * holds all three:
@@ -35,6 +36,7 @@ import { createRoom, type RoomState } from '../../src/server/room.ts'
 import { attachRoomSocket } from '../../src/server/socket.ts'
 import {
   OFFSET_SUPPRESS_MS,
+  alignOffset,
   expected,
   reportFrom,
   seekTargetFor,
@@ -43,7 +45,6 @@ import {
 import { planFromState } from '../../src/shared/site-player.ts'
 import {
   OFFSET_NUDGES,
-  alignOffset,
   nudgedOffset,
   offsetControlsShown,
   offsetLabel,
@@ -144,6 +145,19 @@ test('"Align here" is my.position − room.position, and the nudges are signed b
   // picture already was (§4.5's purpose, and the live read's "must not jump").
   assert.equal(12.5 + alignOffset(12.5, 17.5), 17.5)
   assert.equal(12.5 + alignOffset(12.5, 7.5), 7.5)
+
+  // The round trip, through the shared module's own pair (T226c: one home for
+  // the sign): the value a press stores is exactly the one whose target is the
+  // member's own playhead, so the room and the picture cannot disagree.
+  const room = 12.5
+  const mine = room + 5
+  const pressed = alignOffset(room, mine)
+  assert.equal(pressed, 5, 'alignOffset(room, room + 5) is +5')
+  assert.equal(
+    targetFor(pausedAt(room), { timelineOffset: pressed }, 0),
+    mine,
+    'the target the room computes from the press is where the picture already was',
+  )
 
   assert.deepEqual([...OFFSET_NUDGES], [-5, -1, 1, 5], '§4.5’s nudge set, deliberately two-way')
   assert.equal(nudgedOffset(5, 1), 6)

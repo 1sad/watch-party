@@ -17,6 +17,7 @@
  */
 
 import { canonicalPage } from '../shared/page.ts'
+import { roundOffset } from '../shared/timing.ts'
 import { isYouTubeEmbedAddress, siteViewAddress } from '../shared/youtube.ts'
 import type { Media } from '../shared/protocol.ts'
 
@@ -332,29 +333,10 @@ export function pageFollowStep(fields: PageFollowFields, record: PutBackRecord):
 export const OFFSET_NUDGES = [-5, -1, 1, 5] as const
 
 /**
- * §4.5's "Align here": `timelineOffset = my.position − room.position`. The sign
- * falls out of the arithmetic rather than out of a person's reasoning about
- * whose copy is ahead, which is the whole point of the primary control.
- *
- * The subtraction runs this way round because §4.5 states the offset three
- * times and only one of the three can be right: `expectedFor(member) =
- * expected(room) + timelineOffset`, the sign table ("my content runs 5 s ahead →
- * **+5**"), and §6.7's `target = expected + offset` all say a copy five seconds
- * further into the film holds `+5`. So the value is the difference the room must
- * **add** to its own position to know where this member's playhead belongs —
- * which is also what makes the press silent: the new target is exactly where the
- * member's picture already is, so nothing jumps (§4.5's whole purpose). The
- * reverse subtraction turns one press into a jump of twice the gap.
- *
- * Bytes are noise: every offset this app stores is a tenth of a second (the
- * badge reads tenths too), so the value is rounded there and two identical
- * presses cannot differ in the label.
+ * One nudge, from the value this member holds now (§4.5's nudge set). "Align
+ * here" is not here: it is `alignOffset` in `src/shared/timing.ts`, beside the
+ * pair whose sign it is one half of (ADR-060), and the panel calls it there.
  */
-export function alignOffset(roomPosition: number, myPosition: number): number {
-  return roundOffset(myPosition - roomPosition)
-}
-
-/** One nudge, from the value this member holds now (§4.5's nudge set). */
 export function nudgedOffset(current: number, step: number): number {
   return roundOffset(current + step)
 }
@@ -379,10 +361,5 @@ export function offsetLabel(timelineOffset: number): string {
  */
 export function offsetControlsShown(room: RoomPageFields): boolean {
   return pageSide(room).kind === 'site'
-}
-
-function roundOffset(value: number): number {
-  if (!Number.isFinite(value)) return 0
-  return Math.round(value * 10) / 10
 }
 
