@@ -78,11 +78,27 @@ export function isViewMessage(message: unknown): message is ViewMessage {
  * something, and (T209) hand over one `report` frame the page's own sender
  * built. The report is a measurement - it cannot move the room - and the
  * background copies its five numbers and nothing else (`sanitiseReport`).
+ *
+ * T223 adds the fourth, which is not a room verb at all: one frame's word on
+ * whether this document owns the fullscreen element, and (in the top document)
+ * whether that element is a frame - so the background can name the one document
+ * that draws the panel (ADR-059).
  */
 export type RoomRequest =
   | { type: 'join'; target: JoinTarget; name: string }
   | { type: 'chat'; text: string }
   | { type: 'report'; frame: ReportFrame }
+  | {
+    type: 'fullscreen'
+    token: string
+    /** This document's own address, so the top document's word can name it. */
+    href: string
+    /** Whether this claim comes from the top document, which is the only one that can name a frame. */
+    top: boolean
+    owns: boolean
+    /** The address of the frame the fullscreen element is; the top document only. */
+    frame: string | null
+  }
 
 /**
  * What the background tells its pages about reports (T209): how many report
@@ -109,6 +125,32 @@ export function isReportsMessage(message: unknown): message is ReportsMessage {
   if (frame.kind !== REPORTS_KIND) return false
   if (typeof frame.sent !== 'number' || !Number.isFinite(frame.sent)) return false
   return frame.rtt === null || (typeof frame.rtt === 'number' && Number.isFinite(frame.rtt))
+}
+
+/**
+ * Which document draws the panel (T223, ADR-059), as the background tells every
+ * frame of every page. One token, one answer: `null` is the top document (D4's
+ * default), anything else is the content script in the document that owns the
+ * fullscreen element. Exactly one frame matches at a time, which is what keeps
+ * exactly one panel rendered (ADR-059).
+ */
+export const PANEL_HOME_KIND = 'wpAddonRoom:panelHome'
+
+export interface PanelHomeMessage {
+  kind: typeof PANEL_HOME_KIND
+  /** The winning document's token, or null for the top document. */
+  home: string | null
+}
+
+export function panelHomeMessage(home: string | null): PanelHomeMessage {
+  return { kind: PANEL_HOME_KIND, home }
+}
+
+export function isPanelHomeMessage(message: unknown): message is PanelHomeMessage {
+  if (typeof message !== 'object' || message === null) return false
+  const frame = message as { kind?: unknown; home?: unknown }
+  if (frame.kind !== PANEL_HOME_KIND) return false
+  return frame.home === null || typeof frame.home === 'string'
 }
 
 /**

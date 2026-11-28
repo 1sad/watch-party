@@ -54,6 +54,7 @@ import {
 import {
   emptyView,
   isJoinTarget,
+  panelHomeMessage,
   reportsMessage,
   roomFrameMessage,
   snapshotMessage,
@@ -64,6 +65,7 @@ import {
   type RoomView,
   type RoomViewMessage,
 } from './bridge.ts'
+import { panelHomeOf } from './panel.ts'
 import { sanitiseReport } from './report.ts'
 import type { ChatMessage, Playback, WireMember } from '../../src/shared/protocol.ts'
 import { emptyEstimate, type OffsetEstimate } from '../../src/shared/timing.ts'
@@ -119,6 +121,57 @@ let roomPlayback: Playback | null = null
 
 /** The add-on's own storage; a session without it keeps the seat while it runs. */
 let store: AddonStore | null = null
+
+/**
+ * The one document that draws the panel (T223, ADR-059), by its content script's
+ * `DOCUMENT_TOKEN`; `null` is the top document, which is D4's default.
+ *
+ * The top document and the player's cross-origin frame cannot talk to each other
+ * (D3), so this worker is where their two claims meet. Measured 2026-11-28: a
+ * frame the page around it fullscreens sees **no** fullscreen element of its own
+ * (`document.fullscreenElement` is null in it), because the element is the top
+ * document's `<iframe>`. So the route is the top document's: it names the frame
+ * by address, and the frame's own claim supplies its token. A frame that
+ * fullscreens its own document is the other route, and reports it directly.
+ */
+let panelHome: string | null = null
+
+/** Every document's last claim, by the port it arrived on: its token and address. */
+const claims = new Map<PortLike, { token: string; href: string }>()
+
+/** The document that owns a fullscreen element painting children, if one does. */
+let ownerToken: string | null = null
+
+/** The address of the frame the top document says holds the fullscreen element. */
+let frameHome: string | null = null
+
+/** The token of the document at an address, once one has reported it. */
+function tokenAt(href: string): string | null {
+  for (const claim of claims.values()) if (claim.href !== '' && claim.href === href) return claim.token
+  return null
+}
+
+/**
+ * Work out which document draws the panel and tell every page if it changed
+ * (T223). The decision itself is `panelHomeOf` in `panel.ts`; this half only
+ * keeps the two facts it is made of and the href -> token lookup the top
+ * document cannot do for itself.
+ */
+function settlePanelHome(): void {
+  const home = panelHomeOf({
+    owner: ownerToken,
+    frame: frameHome,
+    frameToken: frameHome === null ? null : tokenAt(frameHome),
+  })
+  if (home === panelHome) return
+  panelHome = home
+  publishPanelHome()
+}
+
+/** Tell every page of every frame which document draws the panel (T223). */
+function publishPanelHome(): void {
+  sendToPorts(panelHomeMessage(panelHome))
+}
 
 function addonStore(): AddonStore {
   if (store === null) store = chromeStore() ?? memoryStore()
@@ -403,8 +456,12 @@ export interface RoomAnswer {
 /**
  * What a page may ask for, and the answer when the ask was a Join. Anything
  * else is ignored, like an unknown frame.
+ *
+ * `from` is the port the request arrived on, when it came that way: T223's
+ * fullscreen claim needs it, because the token alone does not say which page has
+ * gone away.
  */
-export function handleRequest(message: unknown): RoomAnswer | null {
+export function handleRequest(message: unknown, from: PortLike | null = null): RoomAnswer | null {
   if (typeof message !== 'object' || message === null) return null
   const request = message as RoomRequest
   if (request.type === 'join') {
@@ -412,6 +469,29 @@ export function handleRequest(message: unknown): RoomAnswer | null {
     const name = typeof request.name === 'string' ? request.name : ''
     joinRoom(request.target, name)
     return { ok: true }
+  }
+  if (request.type === 'fullscreen' && typeof request.token === 'string') {
+    // T223 / ADR-059: one document draws the panel. Two facts settle it, and
+    // each clears the other: a document that owns a fullscreen element which
+    // paints children, or a top document whose fullscreen element is a frame it
+    // names by address.
+    const href = typeof request.href === 'string' ? request.href : ''
+    if (from !== null) claims.set(from, { token: request.token, href })
+    const frame = typeof request.frame === 'string' && request.frame !== '' ? request.frame : null
+    if (request.owns === true) {
+      ownerToken = request.token
+      frameHome = null
+    } else if (frame !== null) {
+      ownerToken = null
+      frameHome = frame
+    } else {
+      if (ownerToken === request.token) ownerToken = null
+      // The top document is the only one that ever named a frame, so its word
+      // that no frame is fullscreen any more is the word that clears it.
+      if (request.top === true) frameHome = null
+    }
+    settlePanelHome()
+    return null
   }
   if (request.type === 'chat' && typeof request.text === 'string') client?.sendChat(request.text)
   if (request.type === 'report') {
@@ -436,15 +516,28 @@ runtime?.onConnect.addListener((port: PortLike) => {
   port.onDisconnect.addListener(() => {
     ports.delete(port)
     tabs.delete(port)
+    // T223: the document that held the fullscreen element went away - a
+    // navigation, or a tab closing - so the panel goes back to the top document
+    // rather than staying with a document that no longer exists.
+    const gone = claims.get(port)
+    claims.delete(port)
+    if (gone !== undefined) {
+      if (ownerToken === gone.token) ownerToken = null
+      if (frameHome !== null && tokenAt(frameHome) === null) frameHome = null
+      settlePanelHome()
+    }
   })
   // The answer a port request carries is not sent anywhere: the panel is painted
   // from the view, which one shape serves for every change.
   port.onMessage.addListener((message: unknown) => {
-    handleRequest(message)
+    handleRequest(message, port)
   })
   try {
     port.postMessage(viewMessage(view))
     port.postMessage(reportsMessage(client?.reportsSent ?? 0, client !== null && client.answered ? client.rtt : null))
+    // T223: a frame that connects into a page that is already fullscreen is told
+    // which document draws the panel, exactly as a newly woken worker tells it.
+    port.postMessage(panelHomeMessage(panelHome))
     // 220: a page that connects into a room this worker already holds gets the
     // room's playback with it. 218's navigation is the case that needs it: the
     // new document was not there for the `welcome`, so without this it would sit

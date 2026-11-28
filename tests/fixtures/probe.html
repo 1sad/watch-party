@@ -18,6 +18,7 @@
 <p>
   <button id="fullscreen" type="button">Fullscreen</button>
   <button id="stage-fullscreen" type="button">Fullscreen the stage</button>
+  <button id="frame-fullscreen" type="button">Fullscreen the cross-origin player</button>
   <button id="playpause" type="button">Play / pause</button>
   <a id="next" href="probe-2.html">Next episode</a>
   <span id="label">no request yet</span>
@@ -96,6 +97,35 @@
   })
   document.addEventListener('fullscreenchange', showFullscreen)
 
+  // T223 / ADR-059: the site's own case, in a fixture. The player is an iframe on
+  // the *other* loopback name, so its document is cross-origin and the top
+  // document cannot read it - exactly what the add-on has to work through the
+  // background for. Two names, one server: `tests/fixtures/serve.ts` answers both.
+  //
+  // The iframe is fullscreened from here (`iframe.requestFullscreen()`), which
+  // the site does to the player's frame; that also makes the *frame's* document
+  // element the element its own document reports, which is where ADR-059 says the
+  // panel goes.
+  const otherHost = location.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1'
+  const frameUrl = 'http://' + otherHost + (location.port ? ':' + location.port : '')
+    + '/probe.html?player=1'
+
+  document.getElementById('frame-fullscreen').addEventListener('click', () => {
+    // Reached by a real press only: the same call from eval is refused.
+    let player = document.getElementById('player')
+    if (player === null) {
+      player = document.createElement('iframe')
+      player.id = 'player'
+      player.src = frameUrl
+      player.style.width = '960px'
+      player.style.height = '540px'
+      player.style.border = '1px solid #3b3f48'
+      player.style.background = '#000'
+      document.getElementById('stage').append(player)
+    }
+    player.requestFullscreen().catch((error) => { fs.textContent = 'player fullscreen refused ' + error.name })
+  })
+
   document.getElementById('playpause').addEventListener('click', () => {
     requests += 1
     const command = video.paused ? 'play' : 'pause'
@@ -113,6 +143,38 @@
   }
   video.addEventListener('loadedmetadata', readSeekable)
   video.addEventListener('seeked', readSeekable)
+
+  // The player frame of T223: `probe.html?player=1` is loaded by #frame-fullscreen
+  // as an iframe on the other loopback name, so this document is cross-origin to
+  // the page around it - the site's own shape, where the film is in a frame the
+  // top document cannot read.
+  //
+  // It says out loud what its own document knows about fullscreen, so a
+  // photograph of the fullscreen picture is evidence rather than a claim, and it
+  // marks its own document element for anything that can reach it.
+  if (new URLSearchParams(location.search).get('player') === '1') {
+    document.title = 'probe player frame'
+    document.documentElement.dataset.wpProbeFrame = '1'
+    const film = document.createElement('video')
+    film.src = 'fixture.mp4'
+    film.controls = true
+    film.muted = true
+    film.loop = true
+    film.setAttribute('playsinline', '')
+    film.style.cssText = 'display:block;width:100vw;height:100vh;background:#000'
+    const readout = document.createElement('p')
+    readout.id = 'frame-fs'
+    readout.style.cssText = 'position:fixed;left:8px;top:8px;margin:0;color:#8fd;'
+      + 'font:14px ui-monospace,monospace;z-index:5'
+    const showFrameFullscreen = () => {
+      const element = document.fullscreenElement
+      readout.textContent = 'frame fullscreen ' + (element === null ? 'none' : element.tagName)
+    }
+    document.addEventListener('fullscreenchange', showFrameFullscreen)
+    document.body.replaceChildren(film, readout)
+    showFrameFullscreen()
+    film.play().catch(() => {})
+  }
 </script>
 </body>
 </html>

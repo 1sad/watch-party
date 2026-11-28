@@ -18,14 +18,18 @@ import {
   clampPosition,
   DEFAULT_MARGIN,
   defaultPosition,
+  drawsPanel,
   ensureHostHome,
   FALLBACK_SIZE,
+  newMessagesSince,
+  panelHomeOf,
   parseStoredPosition,
   resolvePosition,
   storageKey,
   storedPosition,
   type HostHome,
 } from '../../extension/src/panel.ts'
+import { isPanelHomeMessage, panelHomeMessage } from '../../extension/src/bridge.ts'
 
 const SIZE = { width: 300, height: 380 }
 const VIEWPORT = { width: 1280, height: 800 }
@@ -159,4 +163,81 @@ test('a second swap in the same page still leaves exactly one host', () => {
   assert.equal(home.appends, 2)
   assert.equal(home.children.size, 1)
   assert.ok(home.children.has(HOST))
+})
+
+/**
+ * T223 / ADR-059: one panel, two possible homes.
+ *
+ * `panelHomeOf` is the background's whole decision - which document draws the
+ * panel - and `drawsPanel` is each document's half of it. Together they have to
+ * name **exactly one** document at any moment, which is what the last case below
+ * checks by asking both documents the same question.
+ */
+const TOP = 'doc-top'
+const FRAME = 'doc-frame'
+const FRAME_URL = 'http://localhost:8123/probe.html?player=1'
+
+test('with nothing fullscreen the top document is the home', () => {
+  assert.equal(panelHomeOf({ owner: null, frame: null, frameToken: null }), null)
+})
+
+test('a document that owns the fullscreen element is the home', () => {
+  // The fixture's own case, and a player frame that fullscreens its own document.
+  assert.equal(panelHomeOf({ owner: TOP, frame: null, frameToken: null }), TOP)
+})
+
+test('the top document naming a frame hands the panel to that frame', () => {
+  // Measured 2026-11-28: the frame sees no fullscreen element of its own, so the
+  // top document names it by address and the frame's own claim supplies the token.
+  const facts = { owner: null, frame: FRAME_URL, frameToken: FRAME }
+  assert.equal(panelHomeOf(facts), FRAME)
+  // Until that frame has reported, the panel stays where it is (the top document).
+  assert.equal(panelHomeOf({ ...facts, frameToken: null }), null)
+})
+
+test('exactly one document draws the panel, whatever the home is', () => {
+  for (const home of [null, TOP, FRAME]) {
+    const byTop = drawsPanel(home, TOP, true)
+    const byFrame = drawsPanel(home, FRAME, false)
+    assert.equal(byTop !== byFrame, true, `home ${String(home)}: one of the two, not both`)
+    assert.equal(byTop, home === null || home === TOP)
+  }
+  // A different frame than the one named draws nothing.
+  assert.equal(drawsPanel(FRAME, 'doc-other', false), false)
+})
+
+test('the panel-home message is one shape and a stranger is not it', () => {
+  assert.deepEqual(panelHomeMessage(FRAME), { kind: 'wpAddonRoom:panelHome', home: FRAME })
+  assert.equal(isPanelHomeMessage(panelHomeMessage(null)), true)
+  for (const junk of [null, 'home', 42, {}, { kind: 'wpAddonRoom:panelHome' }, { kind: 'other', home: null }]) {
+    assert.equal(isPanelHomeMessage(junk), false, `${JSON.stringify(junk)} must not parse`)
+  }
+})
+
+/**
+ * T223: a message that arrives while another document holds the panel is
+ * counted, not lost. The background sends the whole view every time, so the
+ * count is the tail after the last message the panel already painted.
+ */
+const ONE = { who: 'Ada', text: 'one' }
+const TWO = { who: 'Bo', text: 'two' }
+const THREE = { who: 'Ada', text: 'three' }
+
+test('the first paint is the baseline: a room with a history counts none of it', () => {
+  assert.equal(newMessagesSince([], [ONE, TWO]), 0)
+})
+
+test('messages after the last one painted are counted, and nothing else is', () => {
+  assert.equal(newMessagesSince([ONE], [ONE, TWO]), 1)
+  assert.equal(newMessagesSince([ONE], [ONE, TWO, THREE]), 2)
+  assert.equal(newMessagesSince([ONE, TWO], [ONE, TWO]), 0)
+  // A repaint of the same list is not new news, however often it arrives.
+  assert.equal(newMessagesSince([ONE, TWO], [ONE, TWO, TWO]), 1)
+})
+
+test('a list that was replaced wholesale counts by how much it grew', () => {
+  // The tail is gone (a rollover, or another document's history): growth is the
+  // only reading left, and a shorter list is nothing new.
+  assert.equal(newMessagesSince([THREE], [ONE, TWO]), 1)
+  assert.equal(newMessagesSince([ONE, TWO, THREE], [ONE]), 0)
 })

@@ -15,6 +15,16 @@
  *
  * A position is the panel's top-left corner in CSS pixels, relative to the
  * viewport, which is what `:host { position: fixed }` makes it.
+ *
+ * T223 adds the other question a panel has: **which document draws it** (ADR-059).
+ * When a site fullscreens the player's cross-origin iframe, the document that
+ * owns the fullscreen element is the iframe's own document - the top document's
+ * `document.fullscreenElement` is then an `<iframe>`, which paints none of its
+ * children, so a panel in the top document is in the DOM and invisible. The
+ * frame and the top document cannot talk to each other (D3), so the background
+ * worker names the one home and tells every frame which it is; the arithmetic of
+ * that - who is the home, whether this frame draws - is here, and the DOM half
+ * is `content.ts` (`applyPanelHome`).
  */
 
 /** A viewport in CSS pixels - `window.innerWidth`/`innerHeight`. */
@@ -159,4 +169,96 @@ export function ensureHostHome(host: Node, home: HostHome): HostPlacement {
   if (home.contains(host)) return 'attached'
   home.append(host)
   return 'reattached'
+}
+
+/**
+ * One frame's word on the fullscreen element (T223, ADR-059): whether the element
+ * this document owns paints children, which document instance is asking, and the
+ * address of the frame the fullscreen element is when it is one.
+ *
+ * `token` is the content script's own `DOCUMENT_TOKEN`, so the background can
+ * name one home without knowing anything about frames - a reloaded document is a
+ * new claim, not the old one continued. `frame` is only ever set by the top
+ * document: a frame asked to fullscreen an element by the page around it owns
+ * nothing itself (measured 2026-11-28: `document.fullscreenElement` is `null`
+ * inside the player's frame), so the top document is the only one that can say
+ * "the picture is that frame", by its address.
+ */
+export interface FullscreenClaim {
+  token: string
+  owns: boolean
+  /** The address of the frame the fullscreen element is; the top document only. */
+  frame?: string | null
+}
+
+/** What the background knows about the fullscreen state of one page (T223). */
+export interface PanelHomeFacts {
+  /** The document that owns a fullscreen element which paints children. */
+  owner: string | null
+  /** The address of the frame the top document names as holding the fullscreen element. */
+  frame: string | null
+  /** The token of the document whose address is `frame`, once one has reported it. */
+  frameToken: string | null
+}
+
+/**
+ * The background's one decision (T223): which document draws the panel.
+ *
+ * `null` means the top document - D4's default - so a page with nothing
+ * fullscreen and a frame that never claimed both read the same way. A document
+ * that owns a fullscreen element painting children wins; a top document that
+ * says the fullscreen element is a *frame* hands the panel to the document at
+ * that address, as soon as one has reported it. The two never both hold: the
+ * background clears one when the other arrives, so exactly one document is
+ * named.
+ */
+export function panelHomeOf(facts: PanelHomeFacts): string | null {
+  if (facts.frame !== null && facts.frameToken !== null) return facts.frameToken
+  return facts.owner
+}
+
+/**
+ * Whether **this** document draws the panel (T223). Exactly one answer is `true`
+ * per page at any moment: the named home, or the top document when none is
+ * named.
+ */
+export function drawsPanel(home: string | null, token: string, top: boolean): boolean {
+  if (home === null) return top
+  return home === token
+}
+
+/**
+ * How many messages are new since the list the panel last painted (T223).
+ *
+ * While another document holds the panel the top document's copy is out of the
+ * page, so the messages that arrive are counted rather than lost (ADR-059: "a
+ * message that arrived while the frame held the panel is counted"). A whole view
+ * arrives on every change, so the count is the tail of the new list after the
+ * last message already painted; when that message is gone (the list rolled over,
+ * or a new document's history replaced it) the growth in length is the only
+ * honest reading, and a shorter or equal list is nothing new.
+ *
+ * The first paint is the baseline: a panel built into a room that already has a
+ * history counts none of it.
+ */
+export function newMessagesSince(
+  painted: readonly { who: string; text: string }[],
+  next: readonly { who: string; text: string }[],
+): number {
+  if (painted.length === 0) return 0
+  // The longest end of the old list that still appears, as a run, in the new
+  // one: a repeated line ("lol", "lol") is matched as the run it is, so the
+  // second one counts as new.
+  const span = Math.min(painted.length, next.length)
+  for (let length = span; length > 0; length -= 1) {
+    const tail = painted.slice(painted.length - length)
+    for (let end = next.length; end >= length; end -= 1) {
+      if (sameRun(next.slice(end - length, end), tail)) return next.length - end
+    }
+  }
+  return Math.max(0, next.length - painted.length)
+}
+
+function sameRun(a: readonly { who: string; text: string }[], b: readonly { who: string; text: string }[]): boolean {
+  return a.every((message, index) => message.who === b[index].who && message.text === b[index].text)
 }

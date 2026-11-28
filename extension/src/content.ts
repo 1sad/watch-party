@@ -73,16 +73,32 @@
  * back when it is not - the same element, so never a second panel, and the
  * remembered position comes with it. A page that replaces only `document.body`
  * needs none of this: the host is the document element's child, not the body's.
+ *
+ * T223 is ADR-059's first half and amends D4: the panel is drawn **where the
+ * film is fullscreen**, which for the owner's site is the player's cross-origin
+ * iframe - a document this one cannot reach. Every frame runs this script, so
+ * every frame can answer one question about itself (`ownsFullscreen`: does the
+ * fullscreen element this document holds paint children?) and report it to the
+ * background, which names exactly one panel home and tells every frame. The
+ * frame that is named builds its own panel here, in its own document, painted
+ * over its own port; the top document's panel leaves the page for that time and
+ * comes back with the position and the unread count it had (a message that
+ * arrives meanwhile is counted, not lost). A page that fullscreens the top
+ * document's own element is the top document's claim, so nothing moves - that
+ * is the fixture's old behaviour, unchanged.
  */
 import { electFilm, type ElectedFilm, type FrameVideos, type FrameVideo } from './election.ts'
 import {
   clampPosition,
   defaultPosition,
+  drawsPanel,
   ensureHostHome,
   FALLBACK_SIZE,
+  newMessagesSince,
   resolvePosition,
   storageKey,
   storedPosition,
+  type FullscreenClaim,
   type PanelPosition,
   type PanelSize,
   type Viewport,
@@ -90,6 +106,7 @@ import {
 import { PLAYER_REPORT_TTL_MS, reportIsNewer, type FrameReport } from '../../src/shared/player.ts'
 import { readJoinLink, UNREACHABLE_ROOM } from '../../src/ui/join.ts'
 import {
+  isPanelHomeMessage,
   isReportsMessage,
   isRoomFrameMessage,
   isSnapshotMessage,
@@ -477,6 +494,46 @@ export function overlayParent(fullscreen: Element | null): Element | null {
 }
 
 /**
+ * Whether this document owns a fullscreen element that **paints children**
+ * (T223, ADR-059). That is the whole of "this frame's document is where the film
+ * is fullscreen": the top document's own element, or - when a site fullscreens
+ * the player's iframe - the iframe's document element, which is this document in
+ * the player's frame. A document whose fullscreen element is a replaced element
+ * (the top document holding an `<iframe>`, a video fullscreened in place) owns
+ * no home: a panel appended to it is in the DOM and invisible.
+ */
+export function ownsFullscreen(root: Document = document): boolean {
+  return overlayParent(root.fullscreenElement) !== null
+}
+
+/**
+ * What a frame tells the top document about its own panel (T223). A
+ * cross-origin frame cannot be read from the top document - `cdp.mjs eval` sees
+ * one document per page - so the frame says what it holds and the top document
+ * carries the record in `dataset.wpAddonFramePanel`. It is a read, not a
+ * mechanism: the panel is built and painted in the frame either way.
+ */
+export const PANEL_HERE_KIND = 'wpAddonFilm:panelHere'
+
+/** One frame's word on how many panel hosts its own document holds (T223). */
+export interface PanelHereMessage {
+  kind: typeof PANEL_HERE_KIND
+  frameHref: string
+  doc: string
+  /** The count of `PANEL_HOST_TAG` elements in **that** frame's document. */
+  hosts: number
+}
+
+export function isPanelHereMessage(data: unknown): data is PanelHereMessage {
+  if (typeof data !== 'object' || data === null) return false
+  const message = data as { kind?: unknown; frameHref?: unknown; doc?: unknown; hosts?: unknown }
+  return message.kind === PANEL_HERE_KIND
+    && typeof message.frameHref === 'string'
+    && typeof message.doc === 'string'
+    && typeof message.hosts === 'number'
+}
+
+/**
  * The panel's whole look. One constructed stylesheet and nothing else: a
  * `<style>` element is inline style to a page's CSP, which blocks it silently,
  * and this string is adopted through `shadow.adoptedStyleSheets` instead.
@@ -492,6 +549,9 @@ const PANEL_CSS = `
   color: #f2f3f5;
   contain: layout style;
 }
+/* T223: a panel another document draws paints nothing here. The all: initial
+   above defeats the browser's own [hidden] rule, so this one is not optional. */
+:host([hidden]) { display: none !important; }
 .wp-panel {
   box-sizing: border-box;
   width: 300px;
@@ -780,6 +840,10 @@ export class Panel {
   private position: PanelPosition
   private size: PanelSize = FALLBACK_SIZE
   private unread = 0
+  /** The list as last painted: the baseline the unread count is read against (T223). */
+  private painted: PanelMessage[] = []
+  /** True while another document draws the panel and this one's host is out of the page (T223). */
+  private suppressed = false
   private joined = false
   private memberCount = 1
   private drag: { pointerId: number; dx: number; dy: number } | null = null
@@ -952,8 +1016,17 @@ export class Panel {
 
   /** Repaint the list from the room's view: one value in, one list out. */
   setMessages(messages: PanelMessage[]): void {
+    const next = messages.slice(-PANEL_LIST_MAX)
+    // T223: while the panel is out of the page - another document holds the
+    // fullscreen element, or the person collapsed it - what arrives is counted
+    // rather than lost, so the bubble carries the number back (ADR-059).
+    if (this.suppressed || this.host.hasAttribute('collapsed')) {
+      const fresh = newMessagesSince(this.painted, next)
+      if (fresh > 0) this.setUnread(this.unread + fresh)
+    }
     this.log.replaceChildren()
-    for (const message of messages.slice(-PANEL_LIST_MAX)) this.addMessage(message)
+    for (const message of next) this.addMessage(message)
+    this.painted = next
   }
 
   /** Show a refusal in the app's own sentence, or clear the line with null. */
@@ -1026,6 +1099,39 @@ export class Panel {
   expand(): void {
     this.host.removeAttribute('collapsed')
     this.setUnread(0)
+  }
+
+  /** Whether the host is out of the page because another document holds the panel (T223). */
+  get isHidden(): boolean {
+    return this.suppressed
+  }
+
+  /**
+   * Stop drawing this panel while another document owns the fullscreen element
+   * (T223, ADR-059: **exactly one panel renders at any moment**).
+   *
+   * The host stays where it is and the panel stops painting: `hidden` on the host
+   * with `:host([hidden])` in the constructed stylesheet. It is deliberately not
+   * detached - T219's `ensureHostHome` puts a detached host straight back on its
+   * 500 ms tick, and a panel taken out of the page would also lose the read that
+   * says this document still holds exactly one host. Nothing else changes: the
+   * list, the position (the host's own `transform`), the typed text, the scroll
+   * and the unread count all stay, and the page gets its keys back (the input is
+   * blurred, as `collapse` does).
+   */
+  hide(): void {
+    if (this.suppressed) return
+    this.suppressed = true
+    this.input.blur()
+    this.host.setAttribute('hidden', '')
+  }
+
+  /** Draw the panel again, exactly as it was, and read the fullscreen state afresh (T223). */
+  show(): void {
+    if (!this.suppressed) return
+    this.suppressed = false
+    this.host.removeAttribute('hidden')
+    this.syncFullscreen()
   }
 
   /** Room name and member count come from the room; one call paints both. */
@@ -1251,6 +1357,134 @@ export class Panel {
   return root.querySelector(PANEL_HOST_TAG)
 }
 
+/** This frame's own panel, built only while it owns the fullscreen element (T223). */
+let framePanel: Panel | null = null
+
+/**
+ * This frame's way out to the background, while its port is open (T223). Set by
+ * `connectRoom`, cleared when the worker goes away - a claim that could not be
+ * sent is simply sent again on the next tick (`reportPanelHome`).
+ */
+let sendToBackground: ((message: unknown) => boolean) | null = null
+
+/** The claim this document last told the background, so a tick sends nothing twice. */
+let told: string | null = null
+
+/**
+ * The address of the frame the top document's fullscreen element is, or null
+ * (T223).
+ *
+ * Measured 2026-11-28 on this rig: a frame that the page around it fullscreens
+ * sees **no** fullscreen element of its own - `document.fullscreenElement` is
+ * `null` inside it, and no `fullscreenchange` puts one there - because the
+ * element that was fullscreened is the top document's `<iframe>`. The frame's
+ * document is therefore unreachable from both ends: the top cannot read it (D4),
+ * and it cannot see the state itself. What the top *can* read is the address of
+ * the frame element, which is what the frame's own content script knows as
+ * `location.href`; that pair is how the background names the panel's home.
+ */
+export function fullscreenFrameAddress(root: Document = document): string | null {
+  const element = root.fullscreenElement
+  if (element === null || element.tagName !== 'IFRAME' && element.tagName !== 'FRAME') return null
+  const source = (element as HTMLIFrameElement).src
+  return typeof source === 'string' && source !== '' ? source : null
+}
+
+/**
+ * Tell the background what this document's fullscreen state is (T223).
+ *
+ * One report per change, and one forced report whenever a port opens (a woken
+ * worker has forgotten everything, so the claim has to come again). The top
+ * document adds the one fact only it can know - the address of the frame that is
+ * fullscreen - and reports it even though it owns nothing itself.
+ */
+export function reportPanelHome(force = false): void {
+  const owns = ownsFullscreen()
+  const frame = isTopFrame() ? fullscreenFrameAddress() : null
+  const mark = `${owns}|${frame ?? ''}`
+  if (!force && mark === told) return
+  if (sendToBackground === null) return
+  const claim: FullscreenClaim = { token: DOCUMENT_TOKEN, owns, frame }
+  if (!sendToBackground({ type: 'fullscreen', token: claim.token, href: location.href, top: isTopFrame(), owns, frame })) return
+  told = mark
+}
+
+/**
+ * Follow the background's answer: **this** document draws the panel, or another
+ * one does (T223, ADR-059).
+ *
+ * The top document's panel is hidden and shown - never rebuilt - so it comes
+ * back with its position and its unread count. A frame's panel is built when the
+ * frame is named and taken down when it is not, so a page that leaves fullscreen
+ * leaves no second panel behind in the player's document.
+ */
+export function applyPanelHome(home: string | null): void {
+  const top = isTopFrame()
+  const mine = drawsPanel(home, DOCUMENT_TOKEN, top)
+  if (top) {
+    document.documentElement.dataset.wpAddonPanel = mine ? 'top' : 'frame'
+    if (currentPanel === null) return
+    if (mine) currentPanel.show()
+    else currentPanel.hide()
+    return
+  }
+  if (mine) showFramePanel()
+  else hideFramePanel()
+}
+
+/**
+ * Build this frame's panel (T223): the same `Panel`, its own host, its own shadow
+ * root, in this document - which is the one the fullscreen picture is drawn in.
+ *
+ * `store: null` on purpose: the panel here is the fullscreen picture's, not a
+ * place on the site's page, so it must not move the position this origin
+ * remembers for the tab. Its chat arrives over the port this frame already holds
+ * (D3), painted by `connectRoom`; nothing is borrowed from the top document,
+ * which a cross-origin frame cannot reach.
+ */
+function showFramePanel(): void {
+  if (framePanel !== null) return
+  framePanel = new Panel({ store: null })
+  // The guard installed at `document_start` answers for this panel from now on
+  // (T211b, reused - not a second guard: `keys.ts` owns the one listener).
+  guardPanel = framePanel
+  document.documentElement.dataset.wpAddonPanel = 'frame'
+  tellTopHosts()
+}
+
+/** Take the frame's panel down when this frame stops owning the fullscreen element (T223). */
+function hideFramePanel(): void {
+  if (framePanel === null) return
+  framePanel.destroy()
+  framePanel = null
+  delete document.documentElement.dataset.wpAddonPanel
+  tellTopHosts()
+}
+
+/**
+ * Say what this frame's document holds, for the top document's record (T223).
+ *
+ * A cross-origin frame cannot be read by `cdp.mjs eval` (one document per page),
+ * so the frame tells the top document itself - the same cross-origin
+ * `postMessage` channel the film election already uses (D4). The record is
+ * `dataset.wpAddonFramePanel` on the top document: the frame's address and how
+ * many panel hosts its own document holds. It is a read, not a mechanism.
+ */
+function tellTopHosts(): void {
+  if (isTopFrame()) return
+  const message: PanelHereMessage = {
+    kind: PANEL_HERE_KIND,
+    frameHref: location.href,
+    doc: DOCUMENT_TOKEN,
+    hosts: document.querySelectorAll(PANEL_HOST_TAG).length,
+  }
+  try {
+    window.top?.postMessage(message, '*')
+  } catch (error) {
+    // A frame the page sandboxed away: no record, and its panel is still its own.
+  }
+}
+
 /**
  * Put the room's address in the join box from the seat the add-on holds (T215).
  * A worker that went to sleep leaves the panel with a Join to press and nothing
@@ -1337,7 +1571,13 @@ export function applyView(panel: Panel, view: RoomView, root: Document = documen
  * connects, because the elected film may be in it and its report needs a way out.
  */
 export interface RoomBridgeHost {
-  panel: Panel | null
+  /**
+   * The panel this document draws, or null while it has none. A function rather
+   * than a value because a frame builds its own when the background names it the
+   * panel's home (T223), long after its port was opened - and the channel it is
+   * painted from is this bridge either way.
+   */
+  panel: () => Panel | null
   sender: ReportSender | null
   /** T210: the elected frame's obeying half, or null in a frame that has none. */
   obey: ObeyPlayer | null
@@ -1345,9 +1585,38 @@ export interface RoomBridgeHost {
 
 export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null = chromeRuntime()): void {
   if (runtime === null) return
-  const panel = host.panel
   const sender = host.sender
   const obey = host.obey
+
+  /** The room's view as last sent, so a panel built later starts painted (T223). */
+  let lastView: RoomView | null = null
+
+  /** The panel whose Join and Send this bridge has already wired. */
+  let wired: Panel | null = null
+
+  /**
+   * This document's panel, wired the first time it exists. The frame's is built
+   * after its port (T223); the top document's exists before it.
+   */
+  const panelNow = (): Panel | null => {
+    const panel = host.panel()
+    if (panel !== null && panel !== wired) {
+      wired = panel
+      panel.onJoin = (address: string, name: string): void => {
+        const reading = readJoinLink(address)
+        if (reading.kind === 'refused') {
+          panel.setSentence(reading.sentence)
+          return
+        }
+        panel.setSentence(null)
+        void ask({ type: 'join', target: reading.target, name })
+      }
+      panel.onSend = (text: string): void => {
+        openPort()?.postMessage({ type: 'chat', text })
+      }
+    }
+    return panel
+  }
 
   /** The port in hand, or null once the background went away. */
   let port: ChromePort | null = null
@@ -1356,7 +1625,18 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
   const attach = (opened: ChromePort): void => {
     opened.onMessage.addListener((message: unknown) => {
       if (isViewMessage(message)) {
+        lastView = message.view
+        const panel = panelNow()
         if (panel !== null) applyView(panel, message.view)
+        return
+      }
+      if (isPanelHomeMessage(message)) {
+        // T223 / ADR-059: the background has named the one document that draws
+        // the panel. This frame either is it or is not; a panel built here is
+        // painted at once from the room this bridge already holds.
+        applyPanelHome(message.home)
+        const built = panelNow()
+        if (built !== null && lastView !== null) applyView(built, lastView)
         return
       }
       if (isReportsMessage(message)) {
@@ -1393,8 +1673,26 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
         obey.onPersonEvent = null
         obey.stop()
       }
-      panel?.setReconnect(REJOIN_SENTENCE)
+      // T223: a claim that cannot be sent is not lost - the next tick sends it
+      // again as soon as there is a port, and a woken worker asks every frame
+      // afresh anyway (D11).
+      if (sendToBackground !== null) {
+        sendToBackground = null
+        told = null
+      }
+      panelNow()?.setReconnect(REJOIN_SENTENCE)
     })
+    // T223: the port is this frame's way to say it owns the fullscreen element.
+    sendToBackground = (message: unknown): boolean => {
+      try {
+        opened.postMessage(message)
+        return true
+      } catch {
+        return false
+      }
+    }
+    // A worker that has just woken knows nothing, so the claim goes again.
+    reportPanelHome(true)
     if (sender !== null) {
       sender.onSend = (frame): void => {
         opened.postMessage({ type: 'report', frame })
@@ -1444,28 +1742,17 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
       reply = await runtime.sendMessage(request)
     } catch {
       // No worker answered: the press did not happen, and it says so.
-      panel?.setSentence(UNREACHABLE_ROOM)
+      panelNow()?.setSentence(UNREACHABLE_ROOM)
       return
     }
     const answer = reply as { ok?: unknown; sentence?: unknown } | null
     if (answer === null || typeof answer !== 'object' || answer.ok !== false) return
-    panel?.setSentence(typeof answer.sentence === 'string' ? answer.sentence : UNREACHABLE_ROOM)
+    panelNow()?.setSentence(typeof answer.sentence === 'string' ? answer.sentence : UNREACHABLE_ROOM)
   }
 
-  if (panel !== null) {
-    panel.onJoin = (address: string, name: string): void => {
-      const reading = readJoinLink(address)
-      if (reading.kind === 'refused') {
-        panel.setSentence(reading.sentence)
-        return
-      }
-      panel.setSentence(null)
-      void ask({ type: 'join', target: reading.target, name })
-    }
-    panel.onSend = (text: string): void => {
-      openPort()?.postMessage({ type: 'chat', text })
-    }
-  }
+  // The panel's own two verbs are wired by `panelNow`, the first time a panel
+  // exists - which for a frame is after its port (T223).
+  panelNow()
 
   openPort()
 }
@@ -1489,15 +1776,18 @@ let keyGuardInstalled = false
  * window-capture shortcut handler - dispatch order within one target is
  * registration order, and this is the only order that closes the hole.
  *
- * It is installed in the top frame only: the panel is the top document's (D4).
- * The panel does not exist yet; the guard asks for it at event time and does
- * nothing while it is absent.
+ * It is installed in **every** frame (T223): the panel can be drawn in the
+ * player's cross-origin frame, and that frame's site is exactly the one whose
+ * `a`/`r`/arrows mean something. The panel does not exist yet; the guard asks for
+ * it at event time and does nothing while it is absent - or while the panel is
+ * hidden because another document draws it.
  */
 function installPanelKeyGuard(): void {
   if (keyGuardInstalled) return
   keyGuardInstalled = true
   installKeyGuard(window, {
-    isPanelEvent: (event: Event): boolean => guardPanel !== null && pathHasHost(event, guardPanel.host),
+    isPanelEvent: (event: Event): boolean =>
+      guardPanel !== null && !guardPanel.isHidden && pathHasHost(event, guardPanel.host),
     onPanelKey: (event: Event): boolean => guardPanel !== null && guardPanel.handleKey(event),
   })
 }
@@ -1523,7 +1813,10 @@ function whenDocumentElement(start: () => void): void {
 
 /** Where this script does its work, when it is running in a page. */
 export function run(): void {
-  if (isTopFrame()) installPanelKeyGuard()
+  // Every frame, not only the top one (T223): the panel can be drawn in a
+  // cross-origin player frame, and the guard has to be registered before that
+  // frame's own scripts, which run after this one at `document_start`.
+  installPanelKeyGuard()
   whenDocumentElement(start)
 }
 
@@ -1547,6 +1840,9 @@ function start(): void {
     // Nothing has been sent yet; a read before the first report says 0 rather
     // than undefined (T209's live check reads this twice).
     document.documentElement.dataset.wpAddonSent = '0'
+    // T223: before any fullscreen, the panel is the top document's (D4's
+    // default). `applyPanelHome` is what changes this, and it is the read.
+    document.documentElement.dataset.wpAddonPanel = 'top'
     void prefillJoinBox()
   }
 
@@ -1555,9 +1851,24 @@ function start(): void {
       reporter.report(event.data, event.source === null ? null : (event.source as Window))
       return
     }
+    if (reporter !== null && isPanelHereMessage(event.data)) {
+      // T223: a frame's own word on the panel it holds. The top document cannot
+      // read a cross-origin frame, so this record is how a check can.
+      document.documentElement.dataset.wpAddonFramePanel = event.data.hosts > 0
+        ? JSON.stringify({ frameHref: event.data.frameHref, hosts: event.data.hosts })
+        : ''
+      return
+    }
     if (isElectedMessage(event.data) && event.data.frameHref === location.href) {
       follow(event.data.src === null ? null : { src: event.data.src, frameHref: location.href })
     }
+  })
+
+  // T223: a fullscreen change is reported at once rather than at the next tick.
+  // The tick stays the belt to this brace: a frame the page around it fullscreens
+  // sees no change of its own at all (measured 2026-11-28).
+  document.addEventListener('fullscreenchange', () => {
+    reportPanelHome()
   })
 
   if (reporter !== null) {
@@ -1568,18 +1879,22 @@ function start(): void {
       // T211b: the guard installed at document_start answers for this panel now.
       guardPanel = currentPanel
       // The panel is the way in (D5), so the room's own bridge comes with it.
-      connectRoom({ panel: currentPanel, sender, obey })
+      connectRoom({ panel: () => currentPanel, sender, obey })
     }
     // A window that grew or shrank keeps the panel on the screen (the ticket's "clamped").
     window.addEventListener('resize', () => {
       if (currentPanel !== null) currentPanel.place(currentPanel.positionNow)
     })
   } else {
-    // A subframe: no panel, but its film may be the one the room hears about.
-    connectRoom({ panel: null, sender, obey })
+    // A subframe: no panel of its own unless it owns the fullscreen element
+    // (T223), but its film may be the one the room hears about.
+    connectRoom({ panel: () => framePanel, sender, obey })
   }
 
   const tick = (): void => {
+    // T223: every frame tells the background whether it owns the fullscreen
+    // element. One report per change, so the poll costs a comparison.
+    reportPanelHome()
     if (reporter === null) {
       postCandidates()
       return
