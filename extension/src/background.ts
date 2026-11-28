@@ -31,14 +31,23 @@
  *     `runtime.sendMessage`, which starts a stopped worker, and the answer is
  *     sent back to the panel, so a press either works or says why not. The port
  *     still carries views and reports; the page reopens it when it needs it.
+ *
+ * T218 / §10.3: this is also the half that moves a tab. The room's page arrives
+ * as a `page` event (`room.ts`); whether this tab must go there is the app's
+ * canonical form plus one guard against sending it twice (`tabFollow`), and the
+ * navigation itself is one `chrome.tabs.update` - the manifest's `<all_urls>`
+ * host permission covers it, so the permission list stays at two (§10.5).
  */
 import {
   chromeStore,
   memoryStore,
+  pageTarget,
   RoomClient,
   SEAT_KEY,
   seatTarget,
   storedSeat,
+  tabFollow,
+  UNFOLLOWABLE_PAGE,
   type AddonStore,
   type RoomEvent,
 } from './room.ts'
@@ -65,6 +74,18 @@ interface PortLike {
   postMessage(message: unknown): void
   onMessage: { addListener(listener: (message: unknown) => void): void }
   onDisconnect: { addListener(listener: () => void): void }
+  /**
+   * T218: the tab the port was opened from. A content script's port carries one,
+   * and its id is what `chrome.tabs.update` needs - the add-on never asks the
+   * browser which tab is active, because the tab it is in is the tab it moves.
+   */
+  sender?: { tab?: { id?: number } }
+}
+
+/** The bits of `chrome.tabs` this file uses (T218). */
+export interface TabsLike {
+  get(tabId: number): Promise<{ url?: string } | undefined>
+  update(tabId: number, properties: { url: string }): Promise<unknown>
 }
 
 /** The bits of `chrome.runtime` this file uses. */
@@ -91,6 +112,81 @@ let store: AddonStore | null = null
 function addonStore(): AddonStore {
   if (store === null) store = chromeStore() ?? memoryStore()
   return store
+}
+
+/**
+ * §10.3 / T218: `chrome.tabs`, or null outside an extension (a unit test, a plain
+ * page). Neither call here needs the `tabs` permission: reading a tab's `url` and
+ * sending it somewhere are covered by the manifest's `<all_urls>` host
+ * permission, and `tabs` stays off the list the manifest test asserts (§10.5).
+ */
+export function tabsApi(): TabsLike | null {
+  const api = (globalThis as { chrome?: { tabs?: Partial<TabsLike> } }).chrome?.tabs
+  if (api === undefined) return null
+  if (typeof api.get !== 'function' || typeof api.update !== 'function') return null
+  return { get: api.get.bind(api), update: api.update.bind(api) }
+}
+
+/**
+ * The tabs this add-on is in, one entry per port: the id the port came from. The
+ * port's tab, never a tab the add-on picked - §10.3 says the add-on takes over
+ * the tab it runs in.
+ */
+const tabs = new Map<PortLike, number>()
+
+/**
+ * The page this add-on last sent each tab to, canonical (T218). It is not a cache
+ * - it is the loop's off switch: a tab that was sent to a page and whose site
+ * then rewrote its own address (`#t=30`) must not be sent back to it.
+ */
+const sentTo = new Map<number, string>()
+
+/** The tab ids current ports are open in, once each. */
+function openTabs(): Set<number> {
+  return new Set(tabs.values())
+}
+
+/**
+ * One tab's address as the browser reports it, or null when it cannot be read -
+ * a tab that closed, or an address the extension has no host permission for.
+ */
+async function tabAddress(api: TabsLike, tabId: number): Promise<string | null> {
+  try {
+    const tab = await api.get(tabId)
+    return typeof tab?.url === 'string' && tab.url.trim() !== '' ? tab.url : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * §10.3 / T218: send every tab this add-on is in to the room's page, and only the
+ * ones that are not already there. `tabFollow` makes each decision, so the loop
+ * guard is one rule in one place rather than a condition in a callback; `sent`
+ * is the per-tab record of what each tab was last told, carried in by the caller
+ * so a test can hold it.
+ */
+export async function followTabs(
+  page: string,
+  tabIds: Iterable<number>,
+  api: TabsLike | null,
+  sent: Map<number, string>,
+): Promise<void> {
+  if (api === null) return
+  const target = pageTarget(page)
+  if (target === null) return
+  for (const tabId of tabIds) {
+    const url = tabFollow(target, await tabAddress(api, tabId), sent.get(tabId) ?? null)
+    if (url === null) continue
+    try {
+      await api.update(tabId, { url })
+      // Recorded only once the browser took it: a refused navigation is still to
+      // do, and a tab that went away with the update in flight has no next time.
+      sent.set(tabId, target)
+    } catch {
+      // The tab closed under us: nothing to follow, and nothing to report.
+    }
+  }
 }
 
 /**
@@ -167,6 +263,18 @@ export function applyRoomEvent(event: RoomEvent): void {
       // only the one holding the elected film acts (`content.ts`), so the relay
       // needs no idea which frame that is.
       sendToPorts(roomFrameMessage(event.frame, client?.clock ?? emptyEstimate()))
+      return
+    case 'page':
+      // §10.3 / T218: the room's page - the snapshot a join carries, and the
+      // `pageCommitted` after it. A guest does one thing with it (D1a): its tab
+      // goes there, unless it is already there. An address the app cannot
+      // canonicalise is not followed at all, and the panel says so rather than
+      // leaving a tab somewhere the room never chose.
+      if (pageTarget(event.page) === null) {
+        view = { ...view, sentence: UNFOLLOWABLE_PAGE }
+        break
+      }
+      void followTabs(event.page, openTabs(), tabsApi(), sentTo)
       return
     case 'refused':
       // A bad_room is not a member: nothing is seated, and the panel keeps the
@@ -286,8 +394,12 @@ export function handleRequest(message: unknown): RoomAnswer | null {
 runtime?.onConnect.addListener((port: PortLike) => {
   if (port.name !== ROOM_PORT) return
   ports.add(port)
+  // T218: the tab this page is in, so the room's page has somewhere to go.
+  const tabId = port.sender?.tab?.id
+  if (typeof tabId === 'number') tabs.set(port, tabId)
   port.onDisconnect.addListener(() => {
     ports.delete(port)
+    tabs.delete(port)
   })
   // The answer a port request carries is not sent anywhere: the panel is painted
   // from the view, which one shape serves for every change.

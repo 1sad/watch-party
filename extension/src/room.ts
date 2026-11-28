@@ -29,6 +29,11 @@
  * dial instruction from it (`storedSeat` + `seatTarget`), through the app's own
  * parser, so there is never a second reading of an address in the add-on.
  *
+ * T218 / §10.3: the room's page arrives in two frames - `welcome.room.page` on a
+ * join, `pageCommitted` on a change - and both become the same `page` event.
+ * What a tab should do about one is decided here (`pageTarget` + `tabFollow`),
+ * where a unit test can hold it; the background is what moves the tab.
+ *
  * The clock (nothing else in the phase owns it, and 209's `rtt` and 210's
  * `nudge` both need it): a `ping` every `PING_INTERVAL_MS`, the offset from the
  * app's estimator, and the offset kept beside the seat so a worker restart
@@ -61,6 +66,7 @@ import {
 } from '../../src/shared/timing.ts'
 import { invitationAddress } from '../../src/ui/invite-address.ts'
 import { readJoinLink, UNREACHABLE_ROOM, type JoinTarget } from '../../src/ui/join.ts'
+import { canonicalPage } from '../../src/shared/page.ts'
 
 /** The two keys this add-on keeps in its own storage. One seat, one clock. */
 export const SEAT_KEY = 'wpAddonSeat'
@@ -267,8 +273,54 @@ export type RoomEvent =
   // about a playhead, and the page's obeying half is where the DOM is (D3).
   | { type: 'state'; frame: StateFrame }
   | { type: 'nudge'; frame: NudgeFrame }
+  // 218 / §10.3: the room's page, at the two moments it arrives. `welcome` is the
+  // snapshot a join carries (`welcome.room.page`); `pageCommitted` is the change
+  // after it, and the sidecar sends that one to every socket by name
+  // (`src/server/socket.ts`, `commitPage`).
+  | { type: 'page'; page: string; from: 'welcome' | 'pageCommitted' }
   | { type: 'refused'; code: ErrorCode; sentence: string }
   | { type: 'lost'; sentence: string }
+
+/**
+ * What the panel says when the room's page cannot be opened here (§10.3, T218):
+ * an address the app refuses to canonicalise is not followed at all. It is the
+ * add-on's own sentence - the room never said anything - and it carries no
+ * address, because the panel is a page's and its words are the add-on's.
+ */
+export const UNFOLLOWABLE_PAGE =
+  'The room moved to an address this add-on cannot open, so this tab stayed where it was.'
+
+/**
+ * §10.3 / T218: the room's own page as a tab target, or `null` when it cannot be
+ * shared. The form is the app's (`canonicalPage`, `src/shared/page.ts`), imported
+ * and never re-typed: ADR-052 keeps the query and the fragment exactly as
+ * pasted, ADR-051 reduces a YouTube address to one id and one watch form, and an
+ * add-on that wrote that rule again would be a second answer to "which page".
+ */
+export function pageTarget(page: unknown): string | null {
+  if (typeof page !== 'string') return null
+  return canonicalPage(page)
+}
+
+/**
+ * §10.3 / T218: where to send the tab that is showing `here`, or `null` when the
+ * tab must not move at all. Two facts stop a navigation, and both are the loop
+ * this ticket has to avoid:
+ *
+ * - the tab is already there - compared in `canonicalPage`'s form and never as
+ *   raw strings, so a host's case or a trailing `#` is the same page;
+ * - this tab was already sent to that very page (`sent`) and its document has
+ *   since moved on its own: a film site that writes `#t=30` into its address is
+ *   the example (§10.3, ADR-052's cost). Sending it back is the loop - load,
+ *   rewrite, load - and the app bounds the same flight with ADR-050's put-back
+ *   count. The add-on's bound is one send per page, per tab.
+ */
+export function tabFollow(target: string, here: string | null, sent: string | null): string | null {
+  const current = here === null ? null : canonicalPage(here)
+  if (current !== null && current === target) return null
+  if (sent !== null && sent === target) return null
+  return target
+}
 
 /**
  * The browser's `WebSocket`, as much of it as this module uses. Narrow on
@@ -506,8 +558,18 @@ export class RoomClient {
           members: Array.isArray(frame.members) ? frame.members : [],
           chat: Array.isArray(frame.chatTail) ? frame.chatTail : [],
         })
+        // §10.3's first moment: the page the room is already on rides in the
+        // snapshot a join carries (`welcome.room.page`), and a member that has
+        // just arrived has to be able to reach it without waiting for a change.
+        this.emitPage(frame.room?.page, 'welcome')
         return
       }
+      case 'pageCommitted':
+        // §10.3's second moment, ADR-032: the staged page is now the room's.
+        // `by` and `at` are the authority's own and the add-on has no use for
+        // them - a guest navigates its tab and nothing else (D1a).
+        this.emitPage(frame.page, 'pageCommitted')
+        return
       case 'members':
         this.emit({ type: 'members', members: Array.isArray(frame.members) ? frame.members : [] })
         return
@@ -561,6 +623,17 @@ export class RoomClient {
     // T209: the page's sender reads its `rtt` from here - one clock, in the
     // background (D3), never a second one in the page.
     this.emit({ type: 'clock', rtt: this.estimate.rtt })
+  }
+
+  /**
+   * §10.3's page, when the frame really carries one. A room with no page (a file
+   * room, or a website room nobody has moved yet) sends `null` and there is
+   * nothing for a tab to follow - so no event, rather than an event saying
+   * "nothing", which every listener would have to re-read.
+   */
+  private emitPage(page: unknown, from: 'welcome' | 'pageCommitted'): void {
+    if (typeof page !== 'string' || page.trim() === '') return
+    this.emit({ type: 'page', page, from })
   }
 
   /**

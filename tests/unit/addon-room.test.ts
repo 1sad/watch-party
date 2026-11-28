@@ -10,6 +10,9 @@
  * presents the same id and proof" and "a refused hello leaves nothing stored".
  * Beside them: the address is the app's parser's own, the offset a `pong`
  * produces is kept, and the bridge's view shape is one shape on both sides.
+ *
+ * T218 adds §10.3's two frames - the page a `welcome` snapshot carries and the
+ * `pageCommitted` that announces a change - and the cases at the end of the file.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -369,6 +372,54 @@ test('a dropped socket reconnects once, presenting the same seat', async () => {
   await settle()
   assert.equal(harness.sockets.length, 2)
   assert.equal(harness.last()?.type, 'lost')
+})
+
+test('a welcome carries the room\'s page, and pageCommitted is the change after it', async () => {
+  const harness = new Harness()
+  await harness.start()
+  const socket = harness.open()
+
+  // §10.3's first moment: the page the room is already on rides in the snapshot a
+  // join carries - `welcome.room.page` is where the sidecar puts it
+  // (`src/server/room.ts`, `snapshot()`), so a member that has just arrived can
+  // reach it without waiting for a change.
+  const page = 'https://example.com/film?ep=2#t=30'
+  socket.deliver(welcome({ room: { code: CODE, page } }))
+  await settle()
+
+  const pages = harness.events.filter((event) => event.type === 'page')
+  assert.equal(pages.length, 1, 'one page event for one welcome')
+  assert.deepEqual(pages[0], { type: 'page', page, from: 'welcome' })
+  // The seat, then the page: the page is where a seated member is told to go.
+  assert.equal(harness.events[0]?.type, 'seated')
+
+  // §10.3's second moment, ADR-032: `pageCommitted` is the frame the sidecar sends
+  // to every socket when the staged page becomes the room's.
+  const moved = 'https://example.com/film?ep=3'
+  socket.deliver({ type: 'pageCommitted', page: moved, by: 'owner', at: 9000 })
+  await settle()
+
+  const after = harness.events.filter((event) => event.type === 'page')
+  assert.equal(after.length, 2)
+  assert.deepEqual(after[1], { type: 'page', page: moved, from: 'pageCommitted' })
+})
+
+test('a room with no page announces no page', async () => {
+  const harness = new Harness()
+  await harness.start()
+  const socket = harness.open()
+
+  // A file room, or a website room nobody has moved: `room.page` is null, and an
+  // add-on is told nothing rather than told "nothing".
+  socket.deliver(welcome({ room: { code: CODE, page: null } }))
+  await settle()
+  assert.equal(harness.events.filter((event) => event.type === 'page').length, 0)
+  assert.equal(harness.last()?.type, 'seated')
+
+  // An empty address is no page either, and a pageCommitted for one moves nobody.
+  socket.deliver({ type: 'pageCommitted', page: '', by: 'owner', at: 9000 })
+  await settle()
+  assert.equal(harness.events.filter((event) => event.type === 'page').length, 0)
 })
 
 test('the view the background sends is the one shape the page accepts', () => {
