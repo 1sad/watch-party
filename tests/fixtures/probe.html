@@ -7,14 +7,17 @@
   body { margin: 0; padding: 16px; background: #14151a; color: #e8e8ea; font: 14px/1.4 system-ui, sans-serif; }
   button { font: inherit; padding: 6px 12px; margin-right: 8px; }
   h1 { font-size: 16px; margin: 12px 0 4px; }
-  #label { font-family: ui-monospace, monospace; color: #8fd; }
+  #label, #fs { font-family: ui-monospace, monospace; color: #8fd; }
+  #stage { background: #000; }
   video { display: block; width: min(640px, 100%); margin-top: 12px; background: #000; }
+  #stage video { margin-top: 0; width: min(960px, 100%); }
   #seekable, #plays { font-family: ui-monospace, monospace; color: #aaa; }
 </style>
 </head>
 <body>
 <p>
   <button id="fullscreen" type="button">Fullscreen</button>
+  <button id="stage-fullscreen" type="button">Fullscreen the stage</button>
   <button id="playpause" type="button">Play / pause</button>
   <a id="next" href="probe-2.html">Next episode</a>
   <span id="label">no request yet</span>
@@ -23,7 +26,10 @@
 <p id="episode">episode 1</p>
 <p id="seekable">seekable -</p>
 <p id="plays">plays 0 refused 0</p>
-<video id="video" src="fixture.mp4" controls muted playsinline preload="metadata"></video>
+<p id="fs">stage fullscreen -</p>
+<div id="stage">
+  <video id="video" src="fixture.mp4" controls muted playsinline preload="metadata"></video>
+</div>
 <script>
   // A page a live check can name element by element. Nothing here talks to the
   // room: it exists so a check can press a control and read what it received.
@@ -72,6 +78,23 @@
     // Reached by a real press only: the same call from eval is refused.
     document.documentElement.requestFullscreen().catch(() => {})
   })
+
+  // The same request, made on #stage instead of the document (T214). The
+  // panel's host is not inside #stage, so a fullscreen #stage hides it unless
+  // the add-on moves it in: this is the path that can fail.
+  const stage = document.getElementById('stage')
+  const fs = document.getElementById('fs')
+
+  function showFullscreen() {
+    const element = document.fullscreenElement
+    fs.textContent = 'stage fullscreen ' + (element === null ? 'none' : '#' + element.id)
+  }
+
+  document.getElementById('stage-fullscreen').addEventListener('click', () => {
+    // Reached by a real press only: the same call from eval is refused.
+    stage.requestFullscreen().catch((error) => { fs.textContent = 'stage fullscreen refused ' + error.name })
+  })
+  document.addEventListener('fullscreenchange', showFullscreen)
 
   document.getElementById('playpause').addEventListener('click', () => {
     requests += 1
