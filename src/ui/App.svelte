@@ -439,11 +439,20 @@
 
   let socket: WebSocket | null = null
   /**
+   * T01 / ADR-061: where this page's room socket goes. `host`/`port` are the
+   * socket's own address and `node` is the room the sidecar there relays to
+   * (`<room host>:<room port>`), or `null` when that sidecar *is* the room. A
+   * window that hosts a room dials its own sidecar with no `node`; a window
+   * that was handed an invitation dials its own sidecar with one, so its socket
+   * is its own origin and the room is one hop away.
+   */
+  type DialTarget = { host: string; port: number; code: string; node: string | null }
+  /**
    * T228 / §14 row 1: where this window's room is, exactly as `connect` was
    * given it. The re-dial reads this and nothing off the screen, so a socket a
    * person never asked for still arrives at the same room, port and code.
    */
-  let dialTarget: { host: string; port: number; code: string } | null = null
+  let dialTarget: DialTarget | null = null
   /** T228: `hello` frames this page has sent, counted in a dev build only (the live read's own line). */
   let hellosSent = 0
   /** True once this page has decided which room it dials; the poll never overrides it. */
@@ -550,7 +559,20 @@
     pingTick()
   }
 
-  function connect(host: string, port: number, code: string): void {
+  /**
+   * T01 / ADR-061: `host`/`port` are the **room's** address - the owner's, which
+   * every media URL and the invite display read. `via` is this page's own
+   * sidecar when the room lives in another app: the socket then goes to `via`
+   * and names the room as the sidecar's relay target, so the page's socket is
+   * its own origin. A window that hosts a room passes no `via` and is served
+   * exactly as it always was - its sidecar is the authority.
+   */
+  function connect(
+    host: string,
+    port: number,
+    code: string,
+    via: { host: string; port: number } | null = null,
+  ): void {
     const previous = socket
     socket = null
     previous?.close()
@@ -595,7 +617,12 @@
 
     // T228 / §14 row 1: where this window's room is, kept for the re-dial, which
     // must need nothing from the person and nothing off the screen.
-    dialTarget = { host, port, code }
+    // T01 / ADR-061: the socket's own address may be this window's sidecar while
+    // `node` names the room it relays to.
+    dialTarget =
+      via === null
+        ? { host, port, code, node: null }
+        : { host: via.host, port: via.port, code, node: `${host}:${port}` }
     // A deliberate connection is a fresh ladder: a stop from the room this one
     // replaced (a refused code, an ended room) does not apply to this room.
     reconnect.reset()
@@ -608,10 +635,14 @@
    * makes by itself; the two differ in what they reset, not in how they speak.
    * `null` means the address could not even be dialled (`new WebSocket` threw).
    */
-  function openSocket(target: { host: string; port: number; code: string }): WebSocket | null {
+  function openSocket(target: DialTarget): WebSocket | null {
     let opened: WebSocket
     try {
-      opened = new WebSocket(`ws://${target.host}:${target.port}/`)
+      // T01 / ADR-061: a page behind a node names the room on its own socket, so
+      // the sidecar that served this page relays the frames one hop. The own
+      // origin is unchanged either way - the query is not part of it.
+      const path = target.node === null ? '/' : `/?node=${encodeURIComponent(target.node)}`
+      opened = new WebSocket(`ws://${target.host}:${target.port}${path}`)
     } catch {
       return null
     }
@@ -712,14 +743,32 @@
   interface DevRoomHandle {
     /** Close this page's socket - a dropped connection, with no `roomOver`. */
     drop(): void
-    /** What the page holds now: the hellos it sent, and the room it last applied. */
-    facts(): { hellos: number; revision: number; connectionLost: boolean; selfId: string | null }
+    /**
+     * What the page holds now: the hellos it sent, the room it last applied, and
+     * - T01's read - the socket's own URL beside this document's origin, which
+     * the two-window check compares to see the socket is the page's own origin.
+     */
+    facts(): {
+      hellos: number
+      revision: number
+      connectionLost: boolean
+      selfId: string | null
+      socket: string | null
+      origin: string
+    }
   }
 
   if (dev) {
     ;(window as unknown as { __wpRoom?: DevRoomHandle }).__wpRoom = {
       drop: () => socket?.close(),
-      facts: () => ({ hellos: hellosSent, revision, connectionLost, selfId }),
+      facts: () => ({
+        hellos: hellosSent,
+        revision,
+        connectionLost,
+        selfId,
+        socket: socket?.url ?? null,
+        origin: location.origin,
+      }),
     }
   }
 
@@ -2550,7 +2599,14 @@
       fromLink = true
       enteredRoom = true
       payload = joinedFrom({ code: target.code, port: target.port })
-      connect(target.host, target.port, target.code)
+      // T01 / ADR-061: `?join=` is only ever written by the window host, so a
+      // page carrying it is served by **this** window's sidecar and the room is
+      // another app's. The socket goes to the page's own origin and names the
+      // room the invite holds; that sidecar relays. The `c=` form below is a
+      // page the room itself served - a browser guest - so it stays the room's
+      // direct client (ADR-061, ADR-054).
+      const via = pasted === null ? null : { host: location.hostname, port: Number(location.port) }
+      connect(target.host, target.port, target.code, via)
     } else if (served !== null) {
       // The link's load again, on the same seat: the id and proof in `wp_member`
       // are what `connect()` presents, so the room re-seats this row rather than

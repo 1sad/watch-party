@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import type { IncomingMessage, Server } from 'node:http'
-import { WebSocketServer } from 'ws'
+import { WebSocket, WebSocketServer } from 'ws'
 
 import { normalizeName } from '../shared/names.ts'
 import { admitChat, formatClock, newChatBudget, type ChatBudget } from '../shared/chat.ts'
@@ -120,6 +120,52 @@ function isLoopback(remoteAddress: string | undefined): boolean {
   return (
     remoteAddress === '127.0.0.1' || remoteAddress === '::1' || remoteAddress === '::ffff:127.0.0.1'
   )
+}
+
+/**
+ * T01 / ADR-061: the query the window's page puts on its own socket when the
+ * room it belongs to lives in another app's sidecar. `?node=<host>:<port>` is
+ * the room's address; the page's `hello` still carries the code, so the room
+ * gates the relayed seat exactly as it gates any other caller (ADR-044).
+ *
+ * It rides the page's own upgrade request rather than a second HTTP call, so
+ * the target needs no copy on disk and a re-dial (`ui/reconnect.ts`) names the
+ * room again by itself.
+ */
+export const NODE_QUERY = 'node'
+
+/** IPv4 or a DNS name, the same shape the join box accepts (`ui/join.ts`). */
+const NODE_HOST_PATTERN = /^[A-Za-z0-9.-]+$/
+
+export interface RelayTarget {
+  host: string
+  port: number
+}
+
+/**
+ * The room a page's `?node=` names, or `null` when the page named none or the
+ * value cannot be read. Pure, so the rule is one exported function rather than
+ * a condition buried in the upgrade handler.
+ */
+export function relayTargetOf(url: string | undefined): RelayTarget | null {
+  if (typeof url !== 'string' || url.length === 0) return null
+  let parsed: URL
+  try {
+    parsed = new URL(url, 'http://127.0.0.1/')
+  } catch {
+    return null
+  }
+  const raw = parsed.searchParams.get(NODE_QUERY)
+  if (raw === null) return null
+
+  // `host:port`, one colon: IPv4 or a DNS name, exactly as an invite carries it.
+  const parts = raw.split(':')
+  if (parts.length !== 2) return null
+  const [host, portText] = parts as [string, string]
+  if (!NODE_HOST_PATTERN.test(host)) return null
+  const port = Number(portText)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host, port }
 }
 
 /**
@@ -566,6 +612,18 @@ export function attachRoomSocket(
     socket.on('error', () => {
       // A socket that dies mid-frame is the close handler's business.
     })
+
+    // T01 / ADR-061: a page that names a room on its own socket is not seated
+    // here. This sidecar opens one link to that room and relays the page's
+    // frames to it and the room's frames back, so the window's socket is its
+    // own origin and the room is one hop away. The target is read only from a
+    // loopback caller: the window loads its page from 127.0.0.1, and a remote
+    // caller must not be able to use this sidecar as a relay.
+    const relay = isLoopback(request.socket.remoteAddress) ? relayTargetOf(request.url) : null
+    if (relay !== null) {
+      relayToRoom(socket, relay, log)
+      return
+    }
 
     socket.on('message', (data) => {
       // T68: a socket this file ended for guessing is already closed; anything
@@ -1021,6 +1079,54 @@ export function attachRoomSocket(
   })
 
   return wss
+}
+
+/**
+ * T01 / ADR-061: one page socket, one link to the room, frames relayed both
+ * ways and never read. The page's `hello` (its seat id and proof) goes to the
+ * room untouched, so the room seats it under the rules it already has; the
+ * room's `welcome` and every broadcast come back untouched, so the page's
+ * apply path is the one it always had. A link that closes closes the page's
+ * socket, which is exactly the dropped connection M3's ladder re-dials.
+ *
+ * Frames the page sends before the link is up are held, not dropped: the page
+ * sends `hello` in its own `onopen`, which beats this link's handshake.
+ */
+function relayToRoom(page: PeerSocket, target: RelayTarget, log: (line: string) => void): void {
+  const room = new WebSocket(`ws://${target.host}:${target.port}/`)
+  /** The page's frames that arrived before the room's link was up, in order. */
+  const held: string[] = []
+  let open = false
+
+  const flush = (): void => {
+    open = true
+    for (const text of held.splice(0)) room.send(text)
+  }
+
+  room.on('open', flush)
+  room.on('message', (data: unknown) => {
+    // A frame is JSON text in both directions (§5); anything else is not ours.
+    page.send(String(data))
+  })
+  // A link that dies is a lost connection for the page, never an error frame:
+  // the room did not refuse this window, it stopped being reachable.
+  room.on('close', () => page.close())
+  room.on('error', () => {
+    // `close` follows, and that is where the page is told.
+  })
+
+  page.on('message', (data: unknown, isBinary: boolean) => {
+    if (isBinary) return
+    const text = String(data)
+    if (open) room.send(text)
+    else held.push(text)
+  })
+  page.on('close', () => {
+    if (open) room.close()
+    else room.terminate()
+  })
+
+  log(`[node] relay addr=${target.host}:${target.port}`)
 }
 
 /** A frame is dispatchable only if it is an object carrying a string `type`. */
