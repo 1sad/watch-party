@@ -60,12 +60,21 @@ import {
   helloWithNodeAddress,
   helloWithSeat,
   NODE_SETTLE_MS,
+  ownerAppDied,
   parseDialAddress,
   successorOf,
   type DialAddress,
 } from './node.ts'
 import { createReplica, replicateRoom, restoreRoomInto, type RoomReplica } from './replica.ts'
 import { createMesh, peersFrame, type InboundLink, type Mesh } from './mesh.ts'
+
+/**
+ * T05 / `spec.md` §14, ADR-024: one plain line for a room that was restored
+ * without its file. The bytes never travel (`restoreRoomInto()` drops `media`),
+ * so this is the honest end of that fact rather than a room that looks empty.
+ */
+export const RESTORED_WITHOUT_FILE_SENTENCE =
+  "The room's file did not come along, so only the windows that already have it keep playing."
 
 /** Only what this file uses of a `ws` socket; the library's types are not installed. */
 interface PeerSocket {
@@ -459,6 +468,20 @@ export function attachRoomSocket(
     for (const socket of sockets.keys()) socket.send(text)
     broadcastRoomState()
     broadcastPeers()
+    // T05 / §14, ADR-024: a restored room keeps the file's **path** nowhere
+    // (`restoreRoomInto()` drops `media`: the bytes live only in the owner's
+    // process), so a room that had a file says so once, plainly, rather than
+    // showing a film no new window can load. The windows that already have the
+    // file keep playing - nothing is remounted at a transfer.
+    if (state.room.media !== null) {
+      broadcastChat(
+        postChat(
+          room,
+          { kind: 'system', name: 'Watch Party', text: RESTORED_WITHOUT_FILE_SENTENCE },
+          now,
+        ),
+      )
+    }
     log(`[node] promoted epoch=${epoch} seat=${host}`)
   }
 
@@ -473,6 +496,11 @@ export function attachRoomSocket(
     if (servesRoom) return { kind: 'serve' }
     const state = replica.latest()
     if (state === null) return { kind: 'none' }
+    // T05 / `spec.md` §14, ADR-024: file mode is the exception - the bytes are
+    // in the owner's app, so its death ends the room instead of moving it. The
+    // windows hear one sentence (`roomOver`) and their sockets close, so no
+    // page ladder re-dials a room that is over.
+    if (ownerAppDied(state)) return { kind: 'ended' }
     const successor = successorOf(state, state.room.authority.memberId, deadAddress)
     if (successor === null) return { kind: 'none' }
     await new Promise<void>((resolve) => {
@@ -1508,6 +1536,17 @@ function relayToRoom(
       log(`[node] failover addr=${decision.target.host}:${decision.target.port}`)
       return
     }
+    if (decision.kind === 'ended') {
+      // T05 / §14, ADR-024: the owner's app is gone, so the room ended - the
+      // same word the owner's own app sends when it leaves cleanly, and the page
+      // takes the same route back to its first screen (§4.4, R39) with nothing
+      // left to re-dial.
+      finished = true
+      page.send(JSON.stringify({ type: 'roomOver', reason: 'owner_left' } satisfies ServerFrame))
+      log('[node] over reason=owner_left')
+      page.close()
+      return
+    }
     finished = true
     page.close()
   }
@@ -1548,6 +1587,12 @@ type LinkFailover =
   | { kind: 'redial'; target: RelayTarget }
   /** The room moved to this node: the page becomes a seat here (rule 2, ADR-033). */
   | { kind: 'serve' }
+  /**
+   * T05 / §14, ADR-024: the app that died was the owner's, so the room is over.
+   * The page is told in one sentence exactly as a room that ended always is -
+   * there is nothing to transfer, and a re-dial would meet no room at all.
+   */
+  | { kind: 'ended' }
   /** Nothing to fail over to: the page's socket closes and its ladder takes it. */
   | { kind: 'none' }
 

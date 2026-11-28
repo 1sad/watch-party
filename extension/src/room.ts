@@ -67,6 +67,14 @@ import {
 } from '../../src/shared/timing.ts'
 import { invitationAddress } from '../../src/ui/invite-address.ts'
 import { readJoinLink, UNREACHABLE_ROOM, type JoinTarget } from '../../src/ui/join.ts'
+// T05 / ADR-061: the refused-dial rule and its one sentence are the app's own,
+// imported rather than copied - the add-on's panel and the browser page say the
+// same thing because they read the same constant (AGENTS.md's one-copy rule).
+import {
+  APP_GONE_SENTENCE,
+  dialFailure,
+  reportedOnline,
+} from '../../src/ui/reconnect.ts'
 import { canonicalPage } from '../../src/shared/page.ts'
 import { playbackOf } from './bridge.ts'
 
@@ -508,6 +516,11 @@ export class RoomClient {
   }
 
   private dial(): void {
+    // T05 / ADR-061: the dial's own clock, and whether it ever got a connection -
+    // a refusal is one round trip and a timeout is seconds, which is the whole
+    // difference between "the app is gone" and "the link blinked".
+    const dialledAt = this.now()
+    let landed = false
     let socket: SocketLike
     try {
       socket = this.open(this.target.socketUrl)
@@ -518,6 +531,7 @@ export class RoomClient {
     this.socket = socket
     socket.onopen = () => {
       if (this.socket !== socket) return
+      landed = true
       this.send(this.hello())
       // §6.1: one loop with two jobs - the clock sample and the presence beat.
       this.beat = this.timers.every(() => this.send({ type: 'ping', t0: this.now() }), PING_INTERVAL_MS)
@@ -531,7 +545,7 @@ export class RoomClient {
     socket.onerror = () => {}
     socket.onclose = () => {
       if (this.socket !== socket) return
-      this.dropped()
+      this.dropped({ elapsedMs: this.now() - dialledAt, landed })
     }
   }
 
@@ -698,11 +712,22 @@ export class RoomClient {
    * The socket dropped. One reconnect, with backoff - the worker's own
    * lifetime is session 2's problem, and a room that stays unreachable has to
    * say so rather than dial forever.
+   *
+   * T05 / ADR-061: a dial that never got a connection and was **refused** is the
+   * app being gone, not a blink. The add-on has no node, so it cannot follow the
+   * room: it stops here with the app's own sentence and no timer behind it -
+   * re-dialling would only be refused again. A **timed-out** dial keeps the
+   * ladder going (R8, ticket 228), so a dropped link still rejoins.
    */
-  private dropped(): void {
+  private dropped(dial: { elapsedMs: number; landed: boolean }): void {
     this.socket = null
     this.clearTimers()
     if (this.stopped) return
+    if (!dial.landed && dialFailure({ elapsedMs: dial.elapsedMs, online: reportedOnline() }) === 'refused') {
+      this.stopped = true
+      this.emit({ type: 'lost', sentence: APP_GONE_SENTENCE })
+      return
+    }
     if (this.reconnects > 0) {
       const attempt = this.reconnects
       this.reconnects -= 1

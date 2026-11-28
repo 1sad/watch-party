@@ -54,10 +54,69 @@ export function retryDelayMs(attempt: number): number {
  * - `refused-seat` — the room answered this window's `hello` with `bad_room`
  *   (the code is not this room's, the room is closed, or the address is barred),
  *   so every later hello is refused by the same rule (§5's refusal).
+ * - `app-gone` — T05 / ADR-061: the dial itself was **refused**, which is the
+ *   app that served this page being gone rather than a blink. A browser guest
+ *   and the add-on have no node, so neither can follow the room; re-dialling
+ *   would only be refused again.
  * - `leave` — this window is being torn down deliberately (its document is
  *   going), so nothing of it stays behind to re-dial for.
  */
-export type RetryStop = 'room-over' | 'refused-seat' | 'leave'
+export type RetryStop = 'room-over' | 'refused-seat' | 'app-gone' | 'leave'
+
+/**
+ * T05 / ADR-061: the one plain sentence a browser guest and the add-on show when
+ * the app that held their room is gone. It names the **app**, not a member,
+ * because in this case the app is what had the room (ADR-024's "room outlives
+ * its owner" does not reach a caller with no node of its own). The add-on
+ * imports this same constant, so its panel and the page cannot drift.
+ */
+export const APP_GONE_SENTENCE =
+  'The room ended: the app that held it is no longer running.'
+
+/**
+ * T05 / ADR-061: how a dial that never got a connection is read. A **refused**
+ * dial is the app being gone: its listener closed, so the connection is refused
+ * in one round trip. A **timed-out** dial is a blink - the network dropped the
+ * packets and the dial hangs - and M3's ladder must keep re-dialling it (R8,
+ * ticket 228), or a seat is lost to a momentary drop.
+ *
+ * A thousand milliseconds is one round trip of a home line with room to spare,
+ * and far short of the first retransmission of a dial that is being ignored. The
+ * threshold is deliberately low: reading a slow refusal as a timeout costs one
+ * more rung, while reading a timeout as a refusal would end a room that is still
+ * there.
+ */
+export const REFUSED_DIAL_MS = 1000
+
+/** What one dial that never landed says (`dialFailure()`). */
+export type DialFailure = 'refused' | 'timed-out'
+
+/** The facts a dial's own answer gives: how long it took, and whether we had a network. */
+export interface DialFacts {
+  /** Millis from `new WebSocket` to its close, on the page's own clock. */
+  elapsedMs: number
+  /** `navigator.onLine`: a browser with no network has not been refused by anyone. */
+  online: boolean
+}
+
+/**
+ * The rule, kept out of the page for the reason the ladder is: no DOM test can
+ * hold it. A browser with no network at all reads as a blink whatever the clock
+ * says - Wi-Fi dropping fails a dial immediately, and that is exactly the case
+ * R8's ladder exists for. An unreadable clock is a timeout for the same reason
+ * `retryDelayMs()` reads nonsense as the first rung rather than as `NaN`.
+ */
+export function dialFailure(facts: DialFacts): DialFailure {
+  if (!facts.online) return 'timed-out'
+  if (!Number.isFinite(facts.elapsedMs)) return 'timed-out'
+  return facts.elapsedMs < REFUSED_DIAL_MS ? 'refused' : 'timed-out'
+}
+
+/** Whether this browser or worker thinks it has a network at all (T05). */
+export function reportedOnline(): boolean {
+  const nav = (globalThis as { navigator?: { onLine?: unknown } }).navigator
+  return nav?.onLine !== false
+}
 
 /**
  * The two timer calls the ladder needs, as the page's own `setTimeout` and
@@ -90,6 +149,13 @@ export interface Reconnect {
   reset(): void
   /** Nothing to rejoin: clear the wait and refuse every later `afterClose`. */
   stop(reason: RetryStop): void
+  /**
+   * A dial that never got a connection. A **refused** one stops the ladder here
+   * (`app-gone`, no timer); a **timed-out** one arms the next rung, exactly as a
+   * dropped connection does. Answers which it was, so the page can show the
+   * matching line.
+   */
+  failedDial(facts: DialFacts): DialFailure
   /** The reason the re-dials stopped, or `null` while they may still run. */
   stoppedBy(): RetryStop | null
   /** The re-dials this ladder has made since the last `reset`. */
@@ -114,17 +180,28 @@ export function createReconnect(dial: () => void, timers: RetryTimers): Reconnec
     wait = null
   }
 
+  /** The one ending: the reason stands and nothing stays armed. */
+  const endLadder = (reason: RetryStop): void => {
+    stopped = reason
+    clearWait()
+  }
+
+  /** Arm the next rung, unless something already ended the ladder (`afterClose()`). */
+  const armNext = (): void => {
+    if (stopped !== null || wait !== null) return
+    const delay = retryDelayMs(attempt)
+    attempt += 1
+    wait = timers.set(() => {
+      // Cleared before the dial, so a dial that closes at once arms the next
+      // wait instead of finding this one still in the way.
+      wait = null
+      dial()
+    }, delay)
+  }
+
   return {
     afterClose(): void {
-      if (stopped !== null || wait !== null) return
-      const delay = retryDelayMs(attempt)
-      attempt += 1
-      wait = timers.set(() => {
-        // Cleared before the dial, so a dial that closes at once arms the next
-        // wait instead of finding this one still in the way.
-        wait = null
-        dial()
-      }, delay)
+      armNext()
     },
     reset(): void {
       clearWait()
@@ -132,8 +209,15 @@ export function createReconnect(dial: () => void, timers: RetryTimers): Reconnec
       stopped = null
     },
     stop(reason: RetryStop): void {
-      stopped = reason
-      clearWait()
+      endLadder(reason)
+    },
+    failedDial(facts: DialFacts): DialFailure {
+      const verdict = dialFailure(facts)
+      // T05: a refusal is the app being gone, not a blink - the one ending that
+      // must leave no timer behind, because re-dialling would be refused again.
+      if (verdict === 'refused') endLadder('app-gone')
+      else armNext()
+      return verdict
     },
     stoppedBy(): RetryStop | null {
       return stopped

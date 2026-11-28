@@ -35,6 +35,7 @@ import {
 import { storedRoom } from '../../extension/src/background.ts'
 import { emptyView, isJoinTarget, isViewMessage, viewMessage } from '../../extension/src/bridge.ts'
 import { ERROR_SENTENCES } from '../../src/shared/protocol.ts'
+import { APP_GONE_SENTENCE, REFUSED_DIAL_MS } from '../../src/ui/reconnect.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
 
 /** A room address in the app's plain form; the parser turns it into a socket. */
@@ -374,6 +375,39 @@ test('a dropped socket reconnects once, presenting the same seat', async () => {
   await settle()
   assert.equal(harness.sockets.length, 2)
   assert.equal(harness.last()?.type, 'lost')
+})
+
+/**
+ * T05 / ADR-061: a **refused** dial is the app being gone, and the add-on has no
+ * node to follow the room with - one sentence from the app's own table, no
+ * timer, no second dial. A **timed-out** dial is a blink, which keeps the
+ * ladder (R8, ticket 228) so a dropped link still rejoins.
+ */
+test('a refused dial stops the add-on with one sentence and no timer', async () => {
+  const harness = new Harness()
+  await harness.start()
+  // The dial never got a connection and closed at once: the listener is not
+  // there, which is the app that served this tab being gone.
+  harness.sockets[0].drop()
+  await settle()
+  assert.equal(harness.later.length, 0, 'no reconnect is scheduled')
+  const last = harness.last()
+  assert.equal(last?.type, 'lost')
+  assert.equal(last?.type === 'lost' ? last.sentence : '', APP_GONE_SENTENCE)
+  assert.equal(harness.sockets.length, 1, 'nothing dialled again')
+})
+
+test('a dial that hung keeps the ladder going', async () => {
+  const harness = new Harness()
+  await harness.start()
+  // The same close, but the dial was ignored for longer than a round trip: a
+  // dropped link, so the one reconnect is still scheduled.
+  harness.now += REFUSED_DIAL_MS * 5
+  harness.sockets[0].drop()
+  await settle()
+  assert.equal(harness.later.length, 1)
+  assert.equal(harness.later[0].ms, RECONNECT_DELAY_MS)
+  assert.equal(harness.last()?.type === 'lost', false, 'nothing is over yet')
 })
 
 test('a welcome carries the room\'s page, and pageCommitted is the change after it', async () => {

@@ -65,7 +65,12 @@
   } from './popup-notice.ts'
   import { readClockSkew } from './dev-clock.ts'
   import { readDevPlay } from './dev-drift.ts'
-  import { createReconnect, type RetryTimers } from './reconnect.ts'
+  import {
+    APP_GONE_SENTENCE,
+    createReconnect,
+    reportedOnline,
+    type RetryTimers,
+  } from './reconnect.ts'
   import { dismissNotice, raiseNotice, reapNotices, type Notice } from './notices.ts'
   import { CHAT_MUTE_MS, parseChatCommand } from '../shared/chat.ts'
   import Player from './Player.svelte'
@@ -399,6 +404,16 @@
   let connectionLost = $state(false)
 
   /**
+   * T05 / ADR-061: the dial was **refused**, which is the app that served this
+   * page being gone rather than a blink (§14). A browser guest has no node of
+   * its own, so there is nothing to follow and nothing to re-dial: one plain
+   * sentence, and no line claiming recovery. It is not `roomEnded`: that is the
+   * room's own `roomOver` word, which puts an app window back on its first
+   * screen - a browser guest's first screen was served by the app that is gone.
+   */
+  let appGone = $state(false)
+
+  /**
    * ADR-047 / T95: the window has **entered** its room, so it is past the front
    * door and on the room's own screen. It is window-local and does not cross the
    * wire, and it is not `enteredRoom` below: that flag keeps the boot poll's one
@@ -608,6 +623,9 @@
     // `roomOver` word nor its lost line belongs to this one.
     roomOverSeen = false
     connectionLost = false
+    // T05: another connection is another dial, so the sentence that stood for
+    // an app which was gone does not survive into the room this one reaches.
+    appGone = false
     // T9a3: this connection's owner — the window and every guest fetch the room's
     // one file from here (`mediaUrl`), never from their own sidecar.
     ownerOrigin = `http://${host}:${port}`
@@ -647,6 +665,12 @@
    */
   function openSocket(target: DialTarget): WebSocket | null {
     let opened: WebSocket
+    // T05 / ADR-061: the dial's own clock. A refusal is one round trip and a
+    // timeout is seconds (see `dialFailure()` in `ui/reconnect.ts`), and the
+    // only place the page can read that is the socket's own lifetime.
+    const dialledAt = performance.now()
+    /** When this dial got a connection, or `0` while it never has. */
+    let openedAt = 0
     try {
       // T01 / ADR-061: a page behind a node names the room on its own socket, so
       // the sidecar that served this page relays the frames one hop. The own
@@ -660,6 +684,7 @@
     socket = opened
     opened.onopen = () => {
       if (opened !== socket) return
+      openedAt = performance.now()
       // T9b: this line is how a check counts joins in a window's own log — one
       // `hello` per connection, so "zero after the room ended" is countable.
       if (dev) {
@@ -713,8 +738,13 @@
       // it before closing every socket); a close with no word is a dropped
       // connection. The rule is `closeOutcome`, held by a unit test.
       const outcome = closeOutcome({ sawRoomOver: roomOverSeen, closed: true })
-      if (outcome === 'lost') loseConnection()
-      else if (outcome === 'ended') endRoom()
+      if (outcome === 'lost') {
+        // T05 / ADR-061: a close that follows a dial which never got a
+        // connection is not a dropped link - the dial's own answer says whether
+        // the app refused it (gone) or it hung (a blink, and the ladder's).
+        if (openedAt === 0) lostDial(performance.now() - dialledAt)
+        else loseConnection()
+      } else if (outcome === 'ended') endRoom()
     }
     return opened
   }
@@ -866,6 +896,27 @@
     if (dev) console.info('[room] connection lost')
   }
 
+  /**
+   * T05 / ADR-061 and `spec.md` §14: a dial that never got a connection. A
+   * **refused** dial means the app that served this page is gone - the connection
+   * is refused, it does not hang - so the retry ends here with one plain
+   * sentence and no timer, because a browser guest has no node and cannot follow
+   * the room. A **timed-out** dial is a dropped link, which keeps M3's ladder
+   * (R8, ticket 228) so a blink costs no seat. Both rules live in
+   * `ui/reconnect.ts` where a unit test holds them.
+   */
+  function lostDial(elapsedMs: number): void {
+    const verdict = reconnect.failedDial({ elapsedMs, online: reportedOnline() })
+    if (verdict === 'refused') {
+      appGone = true
+      connectionLost = false
+      if (dev) console.info('[room] app gone')
+      return
+    }
+    connectionLost = true
+    if (dev) console.info('[room] dial timed out')
+  }
+
   /** The chat refusals are the panel's business; every other error stays a sentence. */
   function isChatRefusal(code: ErrorCode): boolean {
     return code === 'chat_too_long' || code === 'chat_rate_limited' || code === 'chat_byte_limit'
@@ -1011,6 +1062,9 @@
       sentence = null
       // T98: a welcomed connection is a live one again, so no stale lost line.
       connectionLost = false
+      // T05: and the app that served this page is demonstrably running, so its
+      // gone-sentence goes with the room this `welcome` re-seated.
+      appGone = false
       // T228 / §14 row 1: the re-dial landed - the room answered this page's
       // second `hello` with this snapshot - so the ladder is back on its first
       // rung and no wait stays armed.
@@ -3036,6 +3090,11 @@
           <p class="connection-lost" role="status">
             The connection to the room dropped. Reconnecting…
           </p>
+        {:else if appGone}
+          <!-- T05 / ADR-061: the dial was refused, so the app that held this room
+               is gone - one plain sentence, and nothing that claims recovery.
+               A browser guest and the add-on have no node and cannot follow it. -->
+          <p class="connection-lost" role="status" data-app-gone>{APP_GONE_SENTENCE}</p>
         {/if}
       </section>
 

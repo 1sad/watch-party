@@ -13,9 +13,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  APP_GONE_SENTENCE,
   FIRST_RETRY_MS,
   MAX_RETRY_MS,
+  REFUSED_DIAL_MS,
   createReconnect,
+  dialFailure,
   retryDelayMs,
 } from '../../src/ui/reconnect.ts'
 import type { RetryTimers } from '../../src/ui/reconnect.ts'
@@ -230,4 +233,81 @@ test('a stop is undone by the next deliberate connection, not by a stray close',
   assert.deepEqual(clock.waits, [500, 500])
   clock.run()
   assert.equal(dialled, 1)
+})
+
+/**
+ * T05 / ADR-061, `spec.md` §14: a browser guest and the add-on have no node, so
+ * neither can follow the room. The dial's own answer is the distinction - a
+ * **refused** dial is the app being gone, a **timed-out** dial is a blink.
+ */
+test('a refused dial is the app being gone, and a dial that hung is a blink', () => {
+  // One round trip, so the connection was refused: the listener is not there.
+  assert.equal(dialFailure({ elapsedMs: 0, online: true }), 'refused')
+  assert.equal(dialFailure({ elapsedMs: 250, online: true }), 'refused')
+  assert.equal(dialFailure({ elapsedMs: REFUSED_DIAL_MS - 1, online: true }), 'refused')
+  // A dial that took seconds was being ignored, not refused: the ladder's case.
+  assert.equal(dialFailure({ elapsedMs: REFUSED_DIAL_MS, online: true }), 'timed-out')
+  assert.equal(dialFailure({ elapsedMs: 21_000, online: true }), 'timed-out')
+  // A browser with no network was not refused by anyone, whatever its clock
+  // says: Wi-Fi dropping fails a dial at once and R8's ladder must still run.
+  assert.equal(dialFailure({ elapsedMs: 3, online: false }), 'timed-out')
+  // An unreadable clock is read as a timeout, never as "the room is over".
+  assert.equal(dialFailure({ elapsedMs: Number.NaN, online: true }), 'timed-out')
+})
+
+test('a refused dial ends the retries with one line and leaves no timer', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  // The room dropped, and the re-dial met a refused connection: the app that
+  // served this page is gone, so there is nothing to follow and nothing to wait
+  // for. One sentence, one stop reason, and not one timer left behind.
+  reconnect.afterClose()
+  clock.run()
+  const verdict = reconnect.failedDial({ elapsedMs: 4, online: true })
+  assert.equal(verdict, 'refused')
+  assert.equal(reconnect.stoppedBy(), 'app-gone')
+  assert.equal(clock.pending(), 0)
+  assert.equal(dialled, 1)
+
+  // Every later close is refused too: this ladder does not dial again until the
+  // page deliberately connects.
+  reconnect.afterClose()
+  assert.equal(clock.pending(), 0)
+  assert.equal(dialled, 1)
+  // And the sentence the page shows names the app, not a member.
+  assert.match(APP_GONE_SENTENCE, /app/)
+})
+
+test('a timed-out dial keeps the ladder going, so a blink costs no seat', () => {
+  const clock = fakeClock()
+  let dialled = 0
+  let verdicts: string[] = []
+  const reconnect = createReconnect(() => {
+    dialled += 1
+  }, clock)
+
+  reconnect.afterClose()
+  clock.run()
+  // The link dropped and the re-dial hung: §14 row 1's connection drop, so the
+  // next rung is armed rather than the retries ended.
+  verdicts = [
+    reconnect.failedDial({ elapsedMs: 20_000, online: true }),
+    reconnect.failedDial({ elapsedMs: 2, online: false }),
+  ]
+  assert.deepEqual(verdicts, ['timed-out', 'timed-out'])
+  assert.equal(reconnect.stoppedBy(), null)
+  assert.equal(clock.pending(), 1)
+  assert.deepEqual(clock.waits, [500, 1000])
+
+  // The ladder's own attempts still climb: a second failed dial is the next rung.
+  clock.run()
+  assert.equal(dialled, 2)
+  assert.equal(clock.pending(), 0)
+  reconnect.failedDial({ elapsedMs: 30_000, online: true })
+  assert.deepEqual(clock.waits, [500, 1000, 2000])
+  assert.equal(clock.pending(), 1)
 })

@@ -96,6 +96,28 @@ export function successorOf(
 }
 
 /**
+ * T05 / `spec.md` §14, ADR-024: the app that just died was the **owner's**, so
+ * this room ends rather than moving. File mode is the deliberate exception to
+ * "the room outlives its owner": the owner's app holds the only copy of the
+ * bytes, so a successor could serve a room whose film nobody can load.
+ *
+ * The room says which mode it is in by §4.2's rule - file mode sets `media` and
+ * clears `page`. And the owner's app is told apart from a guest's by the
+ * authority: a room that has never transferred (`authority.memberId` is `''`)
+ * is held by the app that created it, which is the app whose own window is the
+ * owner (`room.owner` is the seat joined from that app's loopback); after a
+ * transfer the authority names a seat, and the owner's app is the one where
+ * that seat is the owner. A guest app holding the room in a file room is not
+ * the owner's: the owner still serves the bytes, so that death transfers as T03
+ * does (`spec.md` §4.4).
+ */
+export function ownerAppDied(state: RoomStateFrame): boolean {
+  if (state.room.media === null) return false
+  const authority = state.room.authority.memberId
+  return authority === '' || authority === state.room.owner
+}
+
+/**
  * The `hello` a node relays: the page's own frame, with this node's dial
  * address on it (`spec.md` §4.4's "a node's `hello` names the address its
  * listener answers on"). The page cannot know that address - it loaded its
