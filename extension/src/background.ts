@@ -56,7 +56,7 @@ interface RuntimeLike {
   onConnect: { addListener(listener: (port: PortLike) => void): void }
 }
 
-const runtime = (globalThis as { chrome?: { runtime?: Partial<RuntimeLike> } }).chrome?.runtime ?? null
+const runtime = (globalThis as { chrome?: { runtime?: RuntimeLike } }).chrome?.runtime ?? null
 
 /** The one room this background holds, and the one view its pages are painted from. */
 let client: RoomClient | null = null

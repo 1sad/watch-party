@@ -26,6 +26,15 @@ export type AddonBuild = {
   version: string
 }
 
+/**
+ * Not every tool that reads a `vite.config.*` starts from `scripts/build-addon.mjs`:
+ * `svelte-check` takes the nearest one as the folder's config (T217), and a module
+ * with no default export fails to load as one. This default is deliberately empty -
+ * the add-on is built only from the factory below, once per entry - and exists so
+ * that the folder resolves to a plain TypeScript one with no Svelte options.
+ */
+export default {} satisfies UserConfig
+
 export function addonViteConfig({ entry, outDir, fileName, name, version }: AddonBuild): UserConfig {
   return defineConfig({
     publicDir: false,
