@@ -124,6 +124,13 @@ export interface RoomState {
    * never promoted to a proof, so no node can quote another's secret.
    */
   seatProofHashes: Map<string, string>
+  /**
+   * T03 / `spec.md` §4.4, ADR-061: where each node that joined answers, keyed by
+   * the seat its link serves. It is the room's, not the connection's, because a
+   * node that takes the room has to be dialable by every other node *after* the
+   * old authority is gone, and that list has to reach them in the replica.
+   */
+  nodes: Map<string, string>
   chat: ChatMessage[]
   /** Monotonic across the room's chat, so ids sort the way arrival ordered them. */
   chatSeq: number
@@ -146,6 +153,7 @@ export function createRoom(code: string, now: () => number = Date.now): RoomStat
     members: new Map(),
     seatProofs: new Map(),
     seatProofHashes: new Map(),
+    nodes: new Map(),
     chat: [],
     chatSeq: 0,
   }
@@ -609,6 +617,9 @@ export function discardRoom(room: RoomState, now: () => number = Date.now): void
   room.playback = { playing: false, position: 0, updatedAt: now(), rate: 1 }
   room.gate = null
   room.members.clear()
+  // T03: a gone room has no nodes to dial either; a node that took the room
+  // from a replica says where it answers itself.
+  room.nodes.clear()
   room.chat = []
   room.revision += 1
 }

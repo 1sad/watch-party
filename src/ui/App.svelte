@@ -9,6 +9,7 @@
     type ErrorCode,
     type Media,
     type NudgeFrame,
+    type NodeAddress,
     type Playback,
     type PlaybackReason,
     type ReadyAckFrame,
@@ -313,6 +314,15 @@
    * authority-bearing frame this page sends carries it (§5).
    */
   let epoch = $state(0)
+  /**
+   * T03 / `spec.md` §4.4: the seat that holds the room now, and where each
+   * node answers (`roomState.nodes`). The pair is what the invitation prints
+   * after a transfer - the app a guest dialled may be the one that died - and
+   * the window never reads it for anything else: the film comes from the
+   * `welcome`/`state` frames it always came from.
+   */
+  let authorityMemberId = $state<string | null>(null)
+  let roomNodes = $state<NodeAddress[]>([])
   /**
    * A nudge for the player when the room refused this window's command or a
    * `welcome` replaced the room: both mean "put the element back on the room",
@@ -973,6 +983,9 @@
       playbackReason = 'join'
       // §5: `welcome` carries the epoch, and `setMedia` sends it back.
       epoch = frame.epoch
+      // T03 / §4.4: the snapshot names the host too, so a window that reconnects
+      // during a transfer reads who has the room from the same frame as the film.
+      authorityMemberId = frame.room.authority.memberId
       // §4.2 + invariant 9: the snapshot also says which file; a window landing
       // here plays it and realigns below, so a late joiner or a reload arrives
       // where the room is (T9a3).
@@ -982,11 +995,16 @@
       // everyone is watching instead of waiting for the next change.
       // T26: and a snapshot that carries a file is a room with no page, so a
       // window that was already showing a site view takes it away (ADR-038).
+      // T03: and a welcome can arrive on a window that never left - a transfer
+      // re-seats this page over its own socket (§4.4 rule 2) without closing it.
+      // Moving the site view to the page already on screen would reload it, which
+      // is exactly the remount a transfer must not cause, so the address is
+      // compared before anything is asked of the host.
       const side = pageSide(frame.room)
+      if (side.kind === 'site' && side.page !== roomPage) moveSiteView(side.page)
+      else if (side.kind === 'file') hideSiteView()
       roomPage = side.kind === 'site' ? side.page : null
       pendingPreview = null
-      if (side.kind === 'site') moveSiteView(side.page)
-      else if (side.kind === 'file') hideSiteView()
       realign += 1
       // A late joiner's panel is the ring buffer the authority sent (R5).
       chat = [...frame.chatTail]
@@ -1189,6 +1207,29 @@
       if (sample === null) return
       estimate = estimateOffset(sample, estimate)
       clockSeen = { local: t3, authority: authorityNow(t3, estimate) }
+    } else if (frame.type === 'roomState') {
+      // T03 / ADR-061: the room as a value, and the only frame that names where
+      // its nodes answer (`nodes`). The window does not adopt the snapshot from
+      // it - `welcome` and `state` are the page's own copy of the film - but it
+      // does learn who holds the room and where that app can be dialled, which
+      // is what its invitation prints (§4.4).
+      authorityMemberId = frame.room.authority.memberId
+      epoch = frame.epoch
+      roomNodes = frame.nodes ?? []
+    } else if (frame.type === 'authorityChanged') {
+      // T03 / `spec.md` §4.4 rule 2, ADR-033: the room has a new host. One line,
+      // and nothing else moves - the player is not reloaded or remounted, and
+      // the film's position keeps advancing across the transfer.
+      epoch = frame.epoch
+      authorityMemberId = frame.memberId
+      const host = members.find((member) => member.id === frame.memberId)
+      notice(
+        'authority',
+        frame.memberId === selfId
+          ? 'You have the room now'
+          : `${host?.displayName ?? 'Another window'} has the room now`,
+        { until: performance.now() + AUTHORITY_NOTICE_MS },
+      )
     } else if (frame.type === 'roomOver') {
       // T98 / §14: the room's own last word, and the only thing that may end a
       // room. The sidecar closes every socket straight after this frame, so the
@@ -1322,12 +1363,30 @@
   )
 
   /**
+   * T03 / `spec.md` §4.4: where the room's current host answers, when that is a
+   * node this window can name (`roomState.nodes`). `null` before the room has
+   * said so - and `null` when the host is this very window's own room, whose
+   * invitation is already the address its own sidecar composed (the discovered
+   * one, not the LAN address a node dials).
+   */
+  function authorityOrigin(): string | null {
+    if (authorityMemberId === null) return null
+    const node = roomNodes.find((entry) => entry.memberId === authorityMemberId)
+    if (node === undefined) return null
+    if (inviteSurface === 'front-door' && authorityMemberId === selfId) return null
+    return `http://${node.address}`
+  }
+
+  /**
    * T185 / ADR-056: the room's one invitation, in the shape its screen shows.
    * The front door prints the sidecar's own composed address; a guest prints the
    * address it is connected by (an app window) or the origin of the page it was
    * served (a browser) - never its own sidecar's port, which a friend could
    * reach but which would lead to the guest's empty room. The rule, and why
    * each screen learns the address where it does, is `ui/invite-address.ts`.
+   *
+   * T03: after a transfer the app a guest dialled is gone, so the bar names the
+   * node that holds the room now - that address is the one that answers.
    */
   const inviteLink = $derived(
     invitationAddress({
@@ -1335,6 +1394,7 @@
       code: roomCode ?? payload?.roomCode ?? null,
       ownAddress: invite?.raw ?? null,
       roomOrigin: ownerOrigin,
+      authorityOrigin: authorityOrigin(),
       pageOrigin: location.origin,
     }),
   )
@@ -1606,6 +1666,12 @@
 
   /** ADR-050: the put-back line's own end, whichever comes first with "the room moved". */
   const PUT_BACK_NOTICE_MS = 30_000
+  /**
+   * T03 / §4.4: how long "Sam has the room now" stays. Long enough to be read by
+   * someone looking at the film, short enough that it is the transient line the
+   * milestone says it is - the roster badge is what keeps saying it.
+   */
+  const AUTHORITY_NOTICE_MS = 6_000
 
   /** T152: how long a refused `/name`'s reason stays before it goes by itself;
    *  the line can also be dismissed at once (ADR-049's notice store). */

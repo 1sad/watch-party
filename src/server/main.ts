@@ -88,6 +88,14 @@ const server = createSidecarServer({
 attachRoomSocket(server, room, {
   log,
   refusals,
+  // T03 / `spec.md` §4.4: the address this app answers on, so its `hello` can
+  // tell the room where its node is. The port is the listener's own and is only
+  // assigned inside `listen()` below, which is why this is a function.
+  address: () => {
+    const port = startState.localPort
+    if (port === 0) return null
+    return `${lanIp ?? '127.0.0.1'}:${port}`
+  },
   // Dev-only: one line per `state`, so a check can count them in the host log.
   // A production sidecar (`NODE_ENV=production`) passes nothing and logs none.
   debug: dev ? (line) => process.stdout.write(`[dev] ${line}\n`) : undefined,

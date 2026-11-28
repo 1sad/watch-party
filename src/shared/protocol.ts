@@ -191,6 +191,14 @@ export interface HelloFrame {
    */
   proof?: string
   lastEpoch?: number
+  /**
+   * T03 / ADR-061, `spec.md` §4.4: the address this node's listener answers on,
+   * `host:port`. The page does not know its own sidecar's dialable address (it
+   * loaded that sidecar on 127.0.0.1), so the node puts it on the hello it
+   * relays. A node that has not joined a room has none, and a seat with no
+   * address has no vote in the successor choice.
+   */
+  address?: string
 }
 
 export interface RenameFrame {
@@ -492,6 +500,48 @@ export interface RoomStateFrame {
   seats: RoomSeat[]
   chatTail: ChatMessage[]
   epoch: number
+  /**
+   * T03 / §4.4: where each seat's node can be dialled, `host:port`, as the node
+   * put it on its own `hello`. The successor choice reads it (a seat with no
+   * address cannot take the room) and so does the invitation: after a transfer
+   * every window names the room's current authority, not the port it dialled.
+   * It rides the replica rather than a second frame because it is a fact about
+   * the room's nodes, kept where the room's other facts are. Optional so a
+   * frame from an older sidecar still reads.
+   */
+  nodes?: NodeAddress[]
+}
+
+/** One node's dial address, keyed by the seat its link serves (T03, §4.4). */
+export interface NodeAddress {
+  memberId: string
+  /** `host:port`, exactly as the node's `hello` carries it. */
+  address: string
+}
+
+/**
+ * T03 / `spec.md` §4.4 rule 2, ADR-061: the room has a new host. Every window
+ * shows it as one line; every node that hears it knows which epoch is current,
+ * so a frame carrying the old one is refused `stale_host` (§4.3 invariant 6).
+ */
+export type AuthorityChangeReason = 'link_closed'
+
+export interface AuthorityChangedFrame {
+  type: 'authorityChanged'
+  /** The new epoch, one above the one it replaced. */
+  epoch: number
+  /** The seat that holds the room now; the window it belongs to reads "you". */
+  memberId: string
+  reason: AuthorityChangeReason
+}
+
+/** The one place an `authorityChanged` frame is made, for the reason `stateFrame()` is one. */
+export function authorityChangedFrame(change: {
+  epoch: number
+  memberId: string
+  reason: AuthorityChangeReason
+}): AuthorityChangedFrame {
+  return { type: 'authorityChanged', ...change }
 }
 
 /**
@@ -556,6 +606,7 @@ export type ServerFrame =
   | WelcomeFrame
   | MembersFrame
   | RoomStateFrame
+  | AuthorityChangedFrame
   | MediaFrame
   | PageCommittedFrame
   | StateFrame

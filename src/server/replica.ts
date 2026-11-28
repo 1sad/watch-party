@@ -59,6 +59,12 @@ export function replicateRoom(room: RoomState): RoomStateFrame {
     ),
     chatTail: room.chat.slice(-CHAT_BUFFER_SIZE),
     epoch: room.authority.epoch,
+    // T03 / §4.4: where each node answers, so a survivor can dial the successor
+    // it chose and a window can print the room's current host. Sorted by seat so
+    // two replicas of one room are the same list.
+    nodes: [...room.nodes]
+      .sort(([left], [right]) => (left < right ? -1 : 1))
+      .map(([memberId, address]) => ({ memberId, address })),
   }
 }
 
@@ -187,5 +193,49 @@ export function roomFromReplica(state: RoomStateFrame, now: () => number = Date.
     room.members.set(member.id, member)
     room.seatProofHashes.set(seat.id, seat.proofHash)
   }
+  for (const node of state.nodes ?? []) room.nodes.set(node.memberId, node.address)
   return room
+}
+
+/**
+ * T03 / ADR-061: the room **this app serves** becomes the room from the replica,
+ * in place. The sidecar handed this room to `attachRoomSocket()` before it ever
+ * joined anyone else's, so every listener, every timer and every seatless socket
+ * already holds this object; a promotion that made a second room would leave
+ * them all pointing at the empty one. So this is `roomFromReplica()`'s answer
+ * copied over the target, field for field, and nothing else.
+ *
+ * Two facts are deliberately dropped, both for a reason the room already gives:
+ *
+ * - the proof map, because this process never minted another process's proofs
+ *   and must not pretend to hold them (a re-seating seat proves itself against
+ *   the hash, ADR-053 rule 1);
+ * - the file, bytes living only in the owner's process (§14, ADR-024; T05 is
+ *   the ticket that says what a restored file room tells its windows).
+ *
+ * A pending page and an open ready gate do not travel either: both belong to the
+ * authority that died, and a window cannot answer a gate it never heard of.
+ */
+export function restoreRoomInto(target: RoomState, state: RoomStateFrame): void {
+  const restored = roomFromReplica(state)
+  target.code = restored.code
+  target.closed = false
+  target.owner = restored.owner
+  target.authority = { ...restored.authority }
+  target.controllers = [...restored.controllers]
+  target.page = restored.page
+  target.pendingPage = null
+  target.media = null
+  target.playback = { ...restored.playback }
+  target.gate = null
+  target.revision = restored.revision
+  target.members.clear()
+  for (const [id, member] of restored.members) target.members.set(id, member)
+  target.seatProofs.clear()
+  target.seatProofHashes.clear()
+  for (const [id, hash] of restored.seatProofHashes) target.seatProofHashes.set(id, hash)
+  target.nodes.clear()
+  for (const [id, address] of restored.nodes) target.nodes.set(id, address)
+  target.chat = restored.chat
+  target.chatSeq = restored.chatSeq
 }

@@ -1,0 +1,127 @@
+/**
+ * T03 / ADR-061, `spec.md` §4.4: the successor, and the address that makes it
+ * reachable.
+ *
+ * A node in website mode is an app: its sidecar relays its own window's frames
+ * to the room's authority and keeps the room's replica (T01, T02). When that
+ * link **closes** the room must move, and §4.4 rule 1 says who takes it with no
+ * vote: the online member with the smallest `joinedAt`, tie by id - the same
+ * answer on every replica. Until T04's mesh exists, a successor is only
+ * reachable if the room knows where its node answers, so a node puts its own
+ * `host:port` on the `hello` it relays and the authority keeps it in the replica
+ * (`roomState.nodes`).
+ *
+ * Everything here is a pure decision - no sockets, no timers - so the choice and
+ * the address shape are unit-testable without a room; `socket.ts` owns the
+ * waiting (`NODE_SETTLE_MS`), the promotion and the wire.
+ */
+
+import type { NodeAddress, RoomStateFrame } from '../shared/protocol.ts'
+
+/**
+ * How long a node waits after its link to the authority closed before it acts
+ * (`spec.md` §4.4's "after a 300 ms settle"). A close is a process death, not a
+ * silence, so this is not a presence timeout: it is only long enough that one
+ * dropped packet, or a socket the authority is still tearing down, cannot make
+ * two nodes promote themselves.
+ */
+export const NODE_SETTLE_MS = 300
+
+/** `host:port`, one colon, IPv4 or a DNS name - `relayTargetOf()`'s shape and an invite's. */
+const NODE_HOST_PATTERN = /^[A-Za-z0-9.-]+$/
+
+export interface DialAddress {
+  host: string
+  port: number
+}
+
+/**
+ * A `host:port` a node or a page named, or `null` when it cannot be read. One
+ * home for the shape: the page's `?node=` query and a `hello`'s `address` are
+ * the same value on two doors.
+ */
+export function parseDialAddress(text: unknown): DialAddress | null {
+  if (typeof text !== 'string' || text.length === 0) return null
+  const parts = text.split(':')
+  if (parts.length !== 2) return null
+  const [host, portText] = parts as [string, string]
+  if (!NODE_HOST_PATTERN.test(host)) return null
+  const port = Number(portText)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host, port }
+}
+
+/** The room's node address for one seat, or `null` when that seat has no node. */
+export function addressOf(state: RoomStateFrame, memberId: string): string | null {
+  return state.nodes?.find((node) => node.memberId === memberId)?.address ?? null
+}
+
+/**
+ * §4.4 rule 1 over a replica's roster: the online member with the smallest
+ * `joinedAt`, tie by id. The replica's rows carry no presence state (they are
+ * the authority's snapshot, not a heartbeat), so **online** here means what a
+ * successor needs: a seat whose node the room can dial - `roomState.nodes` is
+ * exactly the list of nodes that joined and said where they answer.
+ *
+ * `excludeMemberId` is the seat whose link just closed: it held the room and is
+ * now dead, and no node may hand the room back to it (§4.4 rule 3, a returning
+ * host never reclaims).
+ */
+export function successorOf(state: RoomStateFrame, excludeMemberId: string): NodeAddress | null {
+  const candidates = state.seats
+    .filter((seat) => seat.id !== excludeMemberId)
+    .slice()
+    .sort((left, right) => left.joinedAt - right.joinedAt || (left.id < right.id ? -1 : 1))
+  for (const seat of candidates) {
+    const address = addressOf(state, seat.id)
+    if (address === null || parseDialAddress(address) === null) continue
+    return { memberId: seat.id, address }
+  }
+  return null
+}
+
+/**
+ * The `hello` a node relays: the page's own frame, with this node's dial
+ * address on it (`spec.md` §4.4's "a node's `hello` names the address its
+ * listener answers on"). The page cannot know that address - it loaded its
+ * sidecar on 127.0.0.1, which is nobody else's door - so the node adds it, and
+ * a node with no address yet relays the frame untouched.
+ *
+ * Unreadable text is relayed as it came: the room's refusal is the page's, not
+ * this function's (the relay never drops what it does not understand).
+ */
+export function helloWithNodeAddress(text: string, address: string | null): string {
+  if (address === null || parseDialAddress(address) === null) return text
+  return rewriteHello(text, { address })
+}
+
+/**
+ * The same hello, stamped with the seat and the proof the room issued this page.
+ *
+ * A window's **first** hello carries neither: the id and the proof are the
+ * room's answer (`welcome`), and the page keeps them for its own re-dials. A
+ * transfer never closes the page's socket - that is the point of ADR-061's
+ * topology - so the node is the one that has to hold them and re-send them when
+ * it re-seats or re-dials the page. The proof is the page's own secret, which
+ * this node already carried when it relayed the page's hello; it is never
+ * written into the replica (that is `sha256` only, ADR-053 rule 1, ADR-061).
+ */
+export function helloWithSeat(text: string, seat: { id: string; proof: string | null }): string {
+  return rewriteHello(text, {
+    id: seat.id,
+    ...(seat.proof === null ? {} : { proof: seat.proof }),
+  })
+}
+
+/** One rewrite of a `hello`, and nothing else: any other frame comes back as it came. */
+function rewriteHello(text: string, fields: Record<string, string>): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return text
+  }
+  if (typeof parsed !== 'object' || parsed === null) return text
+  if ((parsed as { type?: unknown }).type !== 'hello') return text
+  return JSON.stringify({ ...(parsed as Record<string, unknown>), ...fields })
+}

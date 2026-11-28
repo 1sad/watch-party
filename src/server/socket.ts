@@ -6,18 +6,21 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { normalizeName } from '../shared/names.ts'
 import { admitChat, formatClock, newChatBudget, type ChatBudget } from '../shared/chat.ts'
 import {
+  authorityChangedFrame,
   errorFrame,
   pageCommittedFrame,
   ROOM_OVER_SENTENCE,
   sourceInfoFrame,
   stateFrame,
   warningFrame,
+  type AuthorityChangeReason,
   type ChatMessage,
   type ClientFrame,
   type ErrorCode,
   type Member,
   type Playback,
   type PlaybackReason,
+  type RoomStateFrame,
   type ServerFrame,
 } from '../shared/protocol.ts'
 import {
@@ -51,7 +54,15 @@ import {
   wireMembers,
   type RoomState,
 } from './room.ts'
-import { createReplica, replicateRoom, type RoomReplica } from './replica.ts'
+import {
+  helloWithNodeAddress,
+  helloWithSeat,
+  NODE_SETTLE_MS,
+  parseDialAddress,
+  successorOf,
+  type DialAddress,
+} from './node.ts'
+import { createReplica, replicateRoom, restoreRoomInto, type RoomReplica } from './replica.ts'
 
 /** Only what this file uses of a `ws` socket; the library's types are not installed. */
 interface PeerSocket {
@@ -97,6 +108,14 @@ export interface RoomSocketOptions {
    * shipped sidecar gets a fresh one.
    */
   replica?: RoomReplica
+  /**
+   * T03 / ADR-061, `spec.md` §4.4: the address this sidecar's listener answers
+   * on, `host:port` - what its `hello` puts on the wire and what makes this node
+   * a candidate for the room. A function, because the port is only known once
+   * the listener is up and `attachRoomSocket()` runs before that; `null` until
+   * then, and a node with no address has no vote in the successor choice.
+   */
+  address?: () => string | null
 }
 
 /**
@@ -142,18 +161,13 @@ function isLoopback(remoteAddress: string | undefined): boolean {
  */
 export const NODE_QUERY = 'node'
 
-/** IPv4 or a DNS name, the same shape the join box accepts (`ui/join.ts`). */
-const NODE_HOST_PATTERN = /^[A-Za-z0-9.-]+$/
-
-export interface RelayTarget {
-  host: string
-  port: number
-}
+export type RelayTarget = DialAddress
 
 /**
  * The room a page's `?node=` names, or `null` when the page named none or the
  * value cannot be read. Pure, so the rule is one exported function rather than
- * a condition buried in the upgrade handler.
+ * a condition buried in the upgrade handler; the `host:port` shape itself is
+ * `node.ts`'s, because a `hello`'s `address` carries the same value.
  */
 export function relayTargetOf(url: string | undefined): RelayTarget | null {
   if (typeof url !== 'string' || url.length === 0) return null
@@ -163,17 +177,7 @@ export function relayTargetOf(url: string | undefined): RelayTarget | null {
   } catch {
     return null
   }
-  const raw = parsed.searchParams.get(NODE_QUERY)
-  if (raw === null) return null
-
-  // `host:port`, one colon: IPv4 or a DNS name, exactly as an invite carries it.
-  const parts = raw.split(':')
-  if (parts.length !== 2) return null
-  const [host, portText] = parts as [string, string]
-  if (!NODE_HOST_PATTERN.test(host)) return null
-  const port = Number(portText)
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
-  return { host, port }
+  return parseDialAddress(parsed.searchParams.get(NODE_QUERY))
 }
 
 /**
@@ -291,6 +295,25 @@ export function attachRoomSocket(
    * never the room this process serves, whose facts it already holds.
    */
   const replica = options.replica ?? createReplica()
+  /**
+   * T03 / ADR-061, `spec.md` §4.4: this node's own half of the room's survival.
+   *
+   * - `ownAddress` is where other nodes dial this one (`host:port`); it rides the
+   *   `hello` this node relays.
+   * - `ownSeat` is the seat this node's own page holds, learned from the welcome
+   *   the relay carries: a node is not a member, its window is.
+   * - `servesRoom` is the promotion: this app holds the room now, so a page that
+   *   names a node on its own query is seated here instead of relayed.
+   * - `roomTarget` is where the room moved, while it moved to another node - the
+   *   successor a survivor dials after its own link died (§4.4 rule 2).
+   * - `transfer` is the one authority change this process made, told to every
+   *   seat that arrives after it so a window that reconnects still learns it.
+   */
+  const ownAddress = options.address ?? ((): string | null => null)
+  let ownSeat: string | null = null
+  let servesRoom = false
+  let roomTarget: RelayTarget | null = null
+  let transfer: { epoch: number; memberId: string; reason: AuthorityChangeReason } | null = null
   /** Sockets this file has ended for guessing; their late frames are ignored. */
   const closing = new Set<PeerSocket>()
   /**
@@ -353,6 +376,71 @@ export function attachRoomSocket(
         `position=${room.playback.position.toFixed(3)} startAt=${room.playback.startAt ?? 'none'} by=${by}`,
     )
     for (const socket of sockets.keys()) socket.send(text)
+  }
+
+  /**
+   * T03 / `spec.md` §4.4 rule 2, ADR-033: this app takes the room. The replica
+   * becomes the room this sidecar **serves**, in place (`restoreRoomInto`), the
+   * epoch goes up by one, and the seat this app's own window holds becomes the
+   * host: control travels with authority, so the new host is a controller even
+   * if it held no grant (rule 4). A returning host never reclaims - it is absent
+   * from the node list here, and a frame bearing the old epoch is `stale_host`.
+   *
+   * The node that died is dropped from the node list: the room cannot dial it,
+   * and every window's invitation must name a port that answers.
+   */
+  const promote = (state: RoomStateFrame): void => {
+    restoreRoomInto(room, state)
+    const host = ownSeat ?? ''
+    const epoch = state.epoch + 1
+    room.authority = { memberId: host, epoch }
+    if (host !== '' && !room.controllers.includes(host)) room.controllers.push(host)
+    const own = ownAddress()
+    if (host !== '' && own !== null) room.nodes.set(host, own)
+    room.nodes.delete(state.room.authority.memberId)
+    servesRoom = true
+    transfer = { epoch, memberId: host, reason: 'link_closed' }
+    const text = JSON.stringify(authorityChangedFrame(transfer))
+    for (const socket of sockets.keys()) socket.send(text)
+    broadcastRoomState()
+    log(`[node] promoted epoch=${epoch} seat=${host}`)
+  }
+
+  /**
+   * T03 / `spec.md` §4.4 rules 1-2: the link to the authority **closed**. That
+   * is a process death, not a silence, so this is not a presence timeout - the
+   * settle below is only long enough that one dropped packet cannot make two
+   * nodes act. Then §4.4 rule 1 reads the successor off the replica, and the node
+   * either takes the room itself or dials the node that did.
+   */
+  const linkLost = async (): Promise<LinkFailover> => {
+    if (servesRoom) return { kind: 'serve' }
+    const state = replica.latest()
+    if (state === null) return { kind: 'none' }
+    const successor = successorOf(state, state.room.authority.memberId)
+    if (successor === null) return { kind: 'none' }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, NODE_SETTLE_MS)
+      timer.unref?.()
+    })
+    if (successor.memberId === ownSeat) {
+      promote(state)
+      return { kind: 'serve' }
+    }
+    const target = parseDialAddress(successor.address)
+    if (target === null) return { kind: 'none' }
+    roomTarget = target
+    return { kind: 'redial', target }
+  }
+
+  /** What the relay can ask of the node it belongs to (`relayToRoom()`). */
+  const nodeLink: NodeHooks = {
+    address: ownAddress,
+    seat: (memberId) => {
+      ownSeat = memberId
+    },
+    lost: linkLost,
+    serve: handoff,
   }
 
   /**
@@ -608,6 +696,13 @@ export function attachRoomSocket(
       log(`[room] reseated id=${seated.id} addr=${address}`)
     }
     sockets.set(socket, result.member)
+    // T03 / `spec.md` §4.4: where this seat's node answers, if it said so. It is
+    // the room's fact, not the connection's: a survivor has to dial the successor
+    // after this socket is long gone, and every window prints the current host's
+    // address in its invitation. A hello with no readable address leaves the seat
+    // unlisted - and a seat with no node has no vote in the successor choice.
+    const nodeAddress = remoteAddressOf(frame)
+    if (nodeAddress !== null) room.nodes.set(result.member.id, nodeAddress)
     send(socket, {
       type: 'welcome',
       selfId: result.member.id,
@@ -626,6 +721,11 @@ export function attachRoomSocket(
     // gets the room's current answer, to itself, and only when there is one.
     const differing = membersWithDifferentSource(room)
     if (differing.length > 0) send(socket, sourceInfoFrame(differing))
+    // T03 / `spec.md` §4.4 rule 2: a room this app took from a replica tells
+    // every seat that arrives after the move - the page it is handing over
+    // included - who has it now, because that page's own connection never saw
+    // the transfer and its window must say so in one line.
+    if (transfer !== null) send(socket, authorityChangedFrame(transfer))
     // §4.3 invariant 9 has no separate frame here: the snapshot *is* the
     // command, and `room.revision` travels with it. A newcomer's arrival must
     // produce no `state` for anyone (T6b's Safety line), so the alignment is a
@@ -650,12 +750,40 @@ export function attachRoomSocket(
     // own origin and the room is one hop away. The target is read only from a
     // loopback caller: the window loads its page from 127.0.0.1, and a remote
     // caller must not be able to use this sidecar as a relay.
-    const relay = isLoopback(request.socket.remoteAddress) ? relayTargetOf(request.url) : null
-    if (relay !== null) {
-      relayToRoom(socket, relay, log, replica)
+    //
+    // T03 / ADR-061: two facts change where that page goes. `roomTarget` is the
+    // node the room moved to, so a survivor's re-dial reaches the room and not
+    // the process that died (§4.4). `servesRoom` is this node having taken the
+    // room: the room is here now, and the page is a seat of it - the query still
+    // names the app that is gone, which is exactly why it must not be followed.
+    const named = isLoopback(request.socket.remoteAddress) ? relayTargetOf(request.url) : null
+    if (named !== null && !servesRoom) {
+      relayToRoom(socket, request, roomTarget ?? named, log, replica, nodeLink)
       return
     }
+    seatConnection(socket, request)
+  })
 
+  /**
+   * T03 / `spec.md` §4.4 rule 2: the room moved to this app while its own
+   * window's page was relaying to the app that died. The page's socket is kept -
+   * its player is neither reloaded nor remounted, and the film's position keeps
+   * advancing - and becomes an ordinary seat of the room this process serves,
+   * seated by the `hello` it already sent, which carries its id and its proof
+   * (so the seat, its offset and its grant survive the move).
+   */
+  function handoff(socket: PeerSocket, request: IncomingMessage, hello: string | null): void {
+    seatConnection(socket, request)
+    const frame = hello === null ? null : parseFrame(hello)
+    if (frame === null || frame.type !== 'hello') {
+      fail(socket, 'bad_room')
+      return
+    }
+    joinMember(socket, frame, request.socket.remoteAddress)
+  }
+
+  /** One connection's seat and frames: the room's own handler, page or guest alike. */
+  function seatConnection(socket: PeerSocket, request: IncomingMessage): void {
     socket.on('message', (data) => {
       // T68: a socket this file ended for guessing is already closed; anything
       // still in flight from it must not be counted or answered.
@@ -1107,70 +1235,186 @@ export function attachRoomSocket(
       markOffline(room, member.id, now)
       broadcastMembers()
     })
-  })
+  }
 
   return wss
 }
 
 /**
  * T01 / ADR-061: one page socket, one link to the room, frames relayed both
- * ways. The page's `hello` (its seat id and proof) goes to the room untouched,
- * so the room seats it under the rules it already has; the room's `welcome` and
- * every broadcast come back untouched, so the page's apply path is the one it
- * always had. A link that closes closes the page's socket, which is exactly the
- * dropped connection M3's ladder re-dials.
+ * ways. The page's `hello` (its seat id and proof) goes to the room, so the room
+ * seats it under the rules it already has; the room's `welcome` and every
+ * broadcast come back untouched, so the page's apply path is the one it always
+ * had.
  *
  * T02 / ADR-061: on the way back the node **keeps the room** - it reads the
  * frames that carry the room's facts (`roomState`, `state`, `chat`) into its
  * replica and forwards every frame, those included, unchanged. Reading them
  * takes nothing from the page: a page ignores what it does not know (§5).
  *
+ * T03 / ADR-061, `spec.md` §4.4 rule 2: the node also does three things the page
+ * cannot. It puts its own dial address on the `hello` it relays, so the room
+ * knows where this node answers. It remembers that `hello`, because when the
+ * link **closes** the room has moved and the same hello - the seat id and the
+ * proof it holds - is what re-seats this window. And when the room moved to
+ * **this** node it hands the page to its own room instead of closing it, so a
+ * transfer neither reloads nor remounts the player. A link that dies with no
+ * successor at all still closes the page's socket: that is a lost connection,
+ * and M3's ladder re-dials it.
+ *
  * Frames the page sends before the link is up are held, not dropped: the page
  * sends `hello` in its own `onopen`, which beats this link's handshake.
  */
 function relayToRoom(
   page: PeerSocket,
-  target: RelayTarget,
+  request: IncomingMessage,
+  first: RelayTarget,
   log: (line: string) => void,
   replica: RoomReplica,
+  node: NodeHooks,
 ): void {
-  const room = new WebSocket(`ws://${target.host}:${target.port}/`)
-  /** The page's frames that arrived before the room's link was up, in order. */
-  const held: string[] = []
+  /** The one link that is current; an older one's events are its own business. */
+  let link: WebSocket | null = null
+  /** True while that link's handshake is done, so a page frame goes straight out. */
   let open = false
+  /** The page's frames that arrived while no link was up, in order. */
+  let held: string[] = []
+  /** The page's own `hello`, with this node's address on it: what a re-dial re-sends. */
+  let hello: string | null = null
+  /** The page is gone, or the room moved here: neither is a failover any more. */
+  let finished = false
+  /** One re-dial per link death; a second failure is the page's own ladder's. */
+  let failovers = 0
 
-  const flush = (): void => {
-    open = true
-    for (const text of held.splice(0)) room.send(text)
+  const dial = (target: RelayTarget): void => {
+    const opened = new WebSocket(`ws://${target.host}:${target.port}/`)
+    link = opened
+    open = false
+    opened.on('open', () => {
+      if (opened !== link) return
+      open = true
+      for (const text of held.splice(0)) opened.send(text)
+    })
+    opened.on('message', (data: unknown) => {
+      if (finished || opened !== link) return
+      // A frame is JSON text in both directions (§5); anything else is not ours.
+      const text = String(data)
+      const frame = parseServerFrame(text)
+      if (frame !== null) {
+        replica.observe(frame)
+        // §4.4: the seat this node's window holds is the seat that may take the
+        // room. The room answers every join with it, so this is where it is read.
+        if (frame.type === 'welcome') {
+          node.seat(frame.selfId)
+          // And the same frame is the one that says which seat and proof this
+          // page is: its first `hello` had neither, and a transfer never closes
+          // the page's socket for the page to send a second one (§4.4 rule 2).
+          if (hello !== null) hello = helloWithSeat(hello, { id: frame.selfId, proof: frame.proof ?? null })
+        }
+      }
+      page.send(text)
+    })
+    opened.on('close', () => {
+      if (finished || opened !== link) return
+      link = null
+      open = false
+      void failover()
+    })
+    opened.on('error', () => {
+      // `close` follows, and that is where the page is told (or the failover runs).
+    })
   }
 
-  room.on('open', flush)
-  room.on('message', (data: unknown) => {
-    // A frame is JSON text in both directions (§5); anything else is not ours.
-    const text = String(data)
-    const frame = parseServerFrame(text)
-    if (frame !== null) replica.observe(frame)
-    page.send(text)
-  })
-  // A link that dies is a lost connection for the page, never an error frame:
-  // the room did not refuse this window, it stopped being reachable.
-  room.on('close', () => page.close())
-  room.on('error', () => {
-    // `close` follows, and that is where the page is told.
-  })
+  /**
+   * §4.4 rules 1-2: the link to the authority closed with no goodbye. `node.lost`
+   * settles and reads the successor off the replica; then this node either serves
+   * the page itself or dials the node that took the room and re-sends the page's
+   * hello - one hop, and the page's socket never moved.
+   */
+  const failover = async (): Promise<void> => {
+    if (finished) return
+    if (failovers >= 1) {
+      // The successor refused or never answered. The room is unreachable from
+      // here, so the page is told the way it has always been told: its socket
+      // closes and its own ladder decides what to do next (§14 row 1).
+      finished = true
+      page.close()
+      return
+    }
+    failovers += 1
+    const decision = await node.lost()
+    if (finished) return
+    if (decision.kind === 'serve') {
+      finished = true
+      node.serve(page, request, hello)
+      return
+    }
+    if (decision.kind === 'redial') {
+      if (hello !== null) held = [hello, ...held]
+      dial(decision.target)
+      log(`[node] failover addr=${decision.target.host}:${decision.target.port}`)
+      return
+    }
+    finished = true
+    page.close()
+  }
 
   page.on('message', (data: unknown, isBinary: boolean) => {
-    if (isBinary) return
-    const text = String(data)
-    if (open) room.send(text)
+    if (isBinary || finished) return
+    let text = String(data)
+    const frame = parseFrame(text)
+    if (frame !== null && frame.type === 'hello') {
+      // §4.4: the address this node answers on rides the hello it relays. The
+      // page cannot name it - its own sidecar is 127.0.0.1, nobody else's door.
+      text = helloWithNodeAddress(text, node.address())
+      hello = text
+    }
+    const current = link
+    if (open && current !== null) current.send(text)
     else held.push(text)
   })
   page.on('close', () => {
-    if (open) room.close()
-    else room.terminate()
+    finished = true
+    const current = link
+    link = null
+    if (current === null) return
+    if (open) current.close()
+    else current.terminate()
   })
 
-  log(`[node] relay addr=${target.host}:${target.port}`)
+  dial(first)
+  log(`[node] relay addr=${first.host}:${first.port}`)
+}
+
+/** Where a node's page goes when its link to the room closed (`relayToRoom()`). */
+type LinkFailover =
+  /** The successor is another node: dial it and re-send the page's hello (§4.4 rule 2). */
+  | { kind: 'redial'; target: RelayTarget }
+  /** The room moved to this node: the page becomes a seat here (rule 2, ADR-033). */
+  | { kind: 'serve' }
+  /** Nothing to fail over to: the page's socket closes and its ladder takes it. */
+  | { kind: 'none' }
+
+/** What a relaying page socket may ask of the node it belongs to. */
+interface NodeHooks {
+  /** The address this node's listener answers on, or `null` before it knows. */
+  address(): string | null
+  /** The seat the room gave this node's page, read off the welcome the relay carried. */
+  seat(memberId: string): void
+  /** The link to the room closed: settle, then say where the page goes. */
+  lost(): Promise<LinkFailover>
+  /** Seat this page in the room this node now serves, with the hello it already sent. */
+  serve(socket: PeerSocket, request: IncomingMessage, hello: string | null): void
+}
+
+/**
+ * T03 / `spec.md` §4.4: the address a node put on its own `hello`, in the one
+ * `host:port` spelling the room stores and a survivor dials - or `null` when the
+ * hello named none this room can use (a page that is no node, or a typo).
+ */
+function remoteAddressOf(frame: { address?: unknown }): string | null {
+  const parsed = parseDialAddress(frame.address)
+  return parsed === null ? null : `${parsed.host}:${parsed.port}`
 }
 
 /** A frame is dispatchable only if it is an object carrying a string `type`. */

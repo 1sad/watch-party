@@ -34,18 +34,34 @@ export interface InviteAddressInput {
   roomOrigin: string | null
   /** The page's own origin, for a browser guest the room's sidecar served. */
   pageOrigin: string | null
+  /**
+   * T03 / `spec.md` §4.4: the origin of the node that holds the room now, when
+   * that is not the address this screen would otherwise print. After a transfer
+   * the app a guest dialled is gone, so its bar must name the app that has the
+   * room - otherwise the invitation leads to a dead port.
+   */
+  authorityOrigin?: string | null
 }
 
 /** The room's one invitation for this screen, or `null` while there is no address to print. */
 export function invitationAddress(input: InviteAddressInput): string | null {
+  const code = (input.code ?? '').trim().toUpperCase()
+  const joinOf = (origin: string | null | undefined): string | null => {
+    if (origin === null || origin === undefined || origin.length === 0) return null
+    if (code.length === 0) return null
+    return `${origin.replace(/\/+$/, '')}/join?c=${code}`
+  }
+
+  // T03: the room's current host outranks every screen's own answer, because
+  // after a transfer the address a guest dialled is the one that died.
+  const current = joinOf(input.authorityOrigin)
+  if (current !== null) return current
+
   // The owner's address is composed by the sidecar from its own discovery
   // verdict (`invite.ts`), so it is printed exactly as built: re-deriving it
   // here from `location` would print the owner's loopback port instead.
   if (input.surface === 'front-door') return input.ownAddress
 
-  const code = (input.code ?? '').trim().toUpperCase()
-  if (code.length === 0) return null
   const origin = input.surface === 'app-guest' ? input.roomOrigin : input.pageOrigin
-  if (origin === null || origin.length === 0) return null
-  return `${origin.replace(/\/+$/, '')}/join?c=${code}`
+  return joinOf(origin)
 }

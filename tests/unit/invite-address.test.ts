@@ -61,6 +61,35 @@ test('an app guest prints the room it joined, never its own sidecar port', () =>
   assert.doesNotMatch(address ?? '', /56313/)
 })
 
+test('T03: after a transfer the bar names the app that has the room, not the one that died', () => {
+  // The guest dialled 192.168.10.44:51390, and that app's process is gone. The
+  // room's replica now says the host is the node on 192.168.10.9:51420 (§4.4).
+  const moved = 'http://192.168.10.9:51420'
+  for (const surface of ['app-guest', 'front-door'] as const) {
+    const address = invitationAddress({
+      surface,
+      code: 'K3M9QR',
+      ownAddress: 'http://192.168.10.44:51390/join?c=K3M9QR',
+      roomOrigin: 'http://192.168.10.44:51390',
+      authorityOrigin: moved,
+      pageOrigin: 'http://192.168.10.44:51390',
+    })
+    assert.equal(address, `${moved}/join?c=K3M9QR`, surface)
+  }
+
+  // Before the room says who has it, every screen is what it always was: the
+  // owner's composed address, or the origin a guest dialled.
+  const before = invitationAddress({
+    surface: 'app-guest',
+    code: 'K3M9QR',
+    ownAddress: null,
+    roomOrigin: 'http://192.168.10.44:51390',
+    authorityOrigin: null,
+    pageOrigin: null,
+  })
+  assert.equal(before, 'http://192.168.10.44:51390/join?c=K3M9QR')
+})
+
 test('a refused copy makes the button report the refusal and never show the copied state', async () => {
   const address = 'http://192.168.10.44:51390/join?c=K3M9QR'
   const refused = {
