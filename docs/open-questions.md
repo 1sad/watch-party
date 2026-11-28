@@ -36,6 +36,11 @@ answer stands and at least one member has a working public route. What was not r
 a UPnP mapping or a forwarded port, and which version hosted. Untested: a plain browser opening the same room - a
 browser cannot open a `watchparty://` link at all.
 
+**Result (2026-11-28, the owner's answer):** that host's route needed **no setup** - the friend "didn't do anything to
+open a port", so the mapping was the router's own doing (UPnP or NAT-PMP). That is the case `spec.md` §14's start-up
+reachability test exists for, and it means no install guide owes a friend port-forwarding steps. What is still open is
+only the general question - how many of the group can host - and that is answered by building §14, not by asking.
+
 ### A2 — Does an embedded browser actually work for these sites?
 
 ADR-022 assumes our own window, on the engine Windows ships, can load the group's real pages, block ads, and drive
