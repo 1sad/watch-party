@@ -1,0 +1,134 @@
+/**
+ * Ticket 205: one body of code, two manifests.
+ *
+ * D8 is why this file exists at all: the Chrome half is loaded into a real
+ * browser and proved there, but Firefox is only installed at the gate, because
+ * a signed `.xpi` costs the owner's Mozilla account first. So in this session
+ * the Firefox manifest's existence and shape are checked here and nowhere else.
+ *
+ * The two manifests are meant to be identical except the background block and
+ * the Gecko id (spec section 10.5), and the safety claim is that the add-on
+ * asks for `<all_urls>` and `storage` and nothing else, and sends no request in
+ * this ticket. Each of those is an assertion below rather than a memory.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+type Manifest = {
+  manifest_version: number
+  name: string
+  version: string
+  permissions?: string[]
+  host_permissions?: string[]
+  content_scripts?: Array<{
+    matches?: string[]
+    js?: string[]
+    all_frames?: boolean
+    run_at?: string
+    match_about_blank?: boolean
+  }>
+  background?: { service_worker?: string; scripts?: string[] }
+  browser_specific_settings?: { gecko?: { id?: string; strict_min_version?: string } }
+}
+
+function read(name: string): Manifest {
+  return JSON.parse(readFileSync(new URL(`../../extension/${name}`, import.meta.url), 'utf8')) as Manifest
+}
+
+const chrome = read('manifest.chrome.json')
+const firefox = read('manifest.firefox.json')
+
+test('both manifests are Manifest V3', () => {
+  assert.equal(chrome.manifest_version, 3, 'the Chrome manifest must be manifest_version 3')
+  assert.equal(firefox.manifest_version, 3, 'the Firefox manifest must be manifest_version 3')
+})
+
+test('the two manifests describe the same add-on', () => {
+  assert.equal(firefox.name, chrome.name, 'the two manifests must carry the same name')
+  assert.equal(firefox.version, chrome.version, 'the two manifests must carry the same version')
+  assert.deepEqual(
+    firefox.permissions,
+    chrome.permissions,
+    'the two manifests must ask for the same permissions',
+  )
+  assert.deepEqual(
+    firefox.host_permissions,
+    chrome.host_permissions,
+    'the two manifests must ask for the same host permissions',
+  )
+})
+
+test('the add-on asks for <all_urls> and storage and nothing else', () => {
+  // The safety line in the ticket: two permissions, that is the whole list.
+  // A third one is a decision, and it belongs to a ticket that argues for it.
+  assert.deepEqual(chrome.permissions, ['storage'], 'permissions must be exactly ["storage"]')
+  assert.deepEqual(chrome.host_permissions, ['<all_urls>'], 'host_permissions must be exactly ["<all_urls>"]')
+})
+
+test('the content script runs in every frame, idle, on every page', () => {
+  for (const [which, manifest] of [['Chrome', chrome], ['Firefox', firefox]] as const) {
+    const script = manifest.content_scripts?.[0]
+    assert.ok(script, `${which} must carry one content_scripts entry`)
+    assert.deepEqual(script.matches, ['<all_urls>'], `${which}'s content script must match <all_urls>`)
+    assert.deepEqual(script.js, ['content.js'], `${which}'s content script must be content.js`)
+    // D4: every frame runs the bridge, so a film inside an iframe is reachable.
+    assert.equal(script.all_frames, true, `${which}'s content script must run in all frames`)
+    assert.equal(script.run_at, 'document_idle', `${which}'s content script must run at document_idle`)
+    // Deliberately absent (spec section 10's sketch still lists it): an
+    // about:blank frame has no film, so injecting into one gains nothing.
+    assert.equal(
+      'match_about_blank' in script,
+      false,
+      `${which}'s content script must not ask for match_about_blank`,
+    )
+  }
+})
+
+test('Chrome loads background.js as a service worker', () => {
+  assert.equal(
+    chrome.background?.service_worker,
+    'background.js',
+    'the Chrome manifest must load background.js as a service_worker',
+  )
+  assert.equal('scripts' in (chrome.background ?? {}), false, 'the Chrome manifest must not list background.scripts')
+})
+
+test('Firefox loads background.js as a background script', () => {
+  // D3 puts the room in the background; Firefox's MV3 loads it as a script,
+  // not a service worker, so this is the half the gate would otherwise find.
+  assert.deepEqual(
+    firefox.background?.scripts,
+    ['background.js'],
+    "the Firefox manifest must load background.scripts ['background.js']",
+  )
+  assert.equal(
+    'service_worker' in (firefox.background ?? {}),
+    false,
+    'the Firefox manifest must not carry a service_worker',
+  )
+})
+
+test('only Firefox carries the Gecko id', () => {
+  assert.deepEqual(
+    firefox.browser_specific_settings?.gecko,
+    { id: 'watchparty@example.invalid', strict_min_version: '121.0' },
+    'the Firefox manifest must carry the Gecko id and its minimum version',
+  )
+  assert.equal(
+    'browser_specific_settings' in chrome,
+    false,
+    'the Chrome manifest must carry no browser_specific_settings',
+  )
+})
+
+test('the background sends nothing yet', () => {
+  // The ticket's safety claim, as a check: the socket arrives in 208, so no
+  // WebSocket may appear here before the ticket that argues for it. Comments
+  // are stripped first, so this reads the code a browser would run rather than
+  // the prose that explains it.
+  const source = readFileSync(new URL('../../extension/src/background.ts', import.meta.url), 'utf8')
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+  assert.equal(/WebSocket/.test(code), false, 'the background must not open a socket before 208')
+  assert.equal(/\bfetch\(/.test(code), false, 'the background must send no request before 208')
+})
