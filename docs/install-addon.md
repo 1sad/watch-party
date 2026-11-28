@@ -1,7 +1,7 @@
 # Installing the Watch Party add-on
 
 The add-on puts the room's chat on the page you are already watching, and keeps the film in step with the host.
-There are two ways in: **Chrome takes a folder, Firefox takes a file**. Both come from the same release page.
+There are two ways in: **Chrome loads the folder you unzip, and Firefox loads one file from inside it**. Both come from the same release page.
 
 ## Chrome: a folder, loaded by hand
 
