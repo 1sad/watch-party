@@ -18,6 +18,7 @@ import { ANONYMOUS, displayNames } from '../shared/names.ts'
 import { pushChat } from '../shared/chat.ts'
 import { contentTypeFor } from '../shared/media.ts'
 import { canonicalPage, PAGE_STAGE_MS, playbackAfterPageCommit } from '../shared/page.ts'
+import { DIFFERENT_DURATION_THRESHOLD, durationDifference } from '../shared/room.ts'
 import {
   clampToMedia,
   expected,
@@ -455,6 +456,76 @@ export function markOnline(
   member.status = 'online'
   room.revision += 1
   return true
+}
+
+/**
+ * §4.5's free half (ticket 229): every position report already carries the
+ * member's `duration` and `origin`, so the room learns each copy without asking
+ * anyone. The **first** duration reported becomes the room's canonical
+ * `timelineDuration`; a later report that disagrees is flagged and never
+ * overwrites it - the room's timeline is the one the first reporter's copy
+ * makes, and moving that target under the room mid-film would misalign everyone
+ * to fix one person (§4.5's "duration delta can never tell a front logo from a
+ * tail credit roll").
+ *
+ * A report with no duration (a page whose player cannot say) changes nothing
+ * about the comparison: it is never flagged, and it can never set the canonical.
+ *
+ * Returns what the caller has to broadcast, and only when it is news: a report
+ * every 3 s says the same thing each time, so `sourceChanged` is false once the
+ * row holds this origin and duration, and `flaggedChanged` compares the two
+ * lists rather than trusting the membership. `revision` deliberately does not
+ * move: a report is a measurement, not a command (§4.3 invariant 1).
+ */
+export function recordSource(
+  room: RoomState,
+  memberId: string,
+  duration: number | undefined,
+  origin: string | undefined,
+): { sourceChanged: boolean; flaggedChanged: boolean } {
+  const member = room.members.get(memberId)
+  if (member === undefined) return { sourceChanged: false, flaggedChanged: false }
+
+  const before = membersWithDifferentSource(room)
+  const previous = member.source
+  // A report that omits `origin` has not said anything about it (§5 marks the
+  // field optional), so it keeps the origin the row already holds - only a
+  // duration the row does not have yet, or a value that really moved, is news.
+  const sourceChanged =
+    duration !== undefined &&
+    (previous === null ||
+      previous.duration !== duration ||
+      (origin !== undefined && previous.origin !== origin))
+  if (duration !== undefined) {
+    member.source = { origin: origin ?? previous?.origin ?? '', duration }
+  }
+  // The canonical is whatever the first reporter's copy is; nothing replaces it
+  // afterwards (§4.5), and a new film starts over (ADR-050's reset clears it).
+  if (duration !== undefined && room.playback.timelineDuration === undefined) {
+    room.playback = { ...room.playback, timelineDuration: duration }
+  }
+
+  const after = membersWithDifferentSource(room)
+  const flaggedChanged =
+    before.length !== after.length || before.some((id, index) => id !== after[index])
+  return { sourceChanged, flaggedChanged }
+}
+
+/**
+ * §4.5/§5: the members whose own copy's duration is more than
+ * `DIFFERENT_DURATION_THRESHOLD` from the room's canonical one, in roster order.
+ * A member with no known duration is never in the list, and an empty room (no
+ * canonical yet) has nobody to compare. The number is `durationDifference`'s, so
+ * the threshold is stated once.
+ */
+export function membersWithDifferentSource(room: RoomState): string[] {
+  const canonical = room.playback.timelineDuration
+  return [...room.members.values()]
+    .filter((member) => {
+      const difference = durationDifference(member.source?.duration, canonical)
+      return difference !== null && difference > DIFFERENT_DURATION_THRESHOLD
+    })
+    .map((member) => member.id)
 }
 
 /**

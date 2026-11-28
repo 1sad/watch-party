@@ -371,6 +371,28 @@ export interface ReadyAckFrame {
   type: 'readyAck'
 }
 
+/**
+ * a→m: §5's `sourceInfo`, "after reports" - the members whose own copy's
+ * duration is more than §4.5's 2.5 s from the room's canonical
+ * `timelineDuration`. It is the **room's** frame, so a member who reported no
+ * duration of its own still learns who differs (ticket 229); §4.5's
+ * `timelineDuration` itself travels in `playback`, and each row's own `duration`
+ * in `members`, so the frame carries the ids and nothing else - the roster reads
+ * the gap off the two numbers it already holds.
+ *
+ * It is never a chat line and nothing is drawn over the picture (R34): a length
+ * mismatch is a fact about a copy, not news for the room's log.
+ */
+export interface SourceInfoFrame {
+  type: 'sourceInfo'
+  membersWithDifferentSource: string[]
+}
+
+/** The one place a `sourceInfo` frame is made, for the reason `readyFrame()` is one. */
+export function sourceInfoFrame(membersWithDifferentSource: readonly string[]): SourceInfoFrame {
+  return { type: 'sourceInfo', membersWithDifferentSource: [...membersWithDifferentSource] }
+}
+
 export type ClientFrame =
   | HelloFrame
   | RenameFrame
@@ -487,3 +509,4 @@ export type ServerFrame =
   | PongFrame
   | NudgeFrame
   | ReadyFrame
+  | SourceInfoFrame

@@ -457,7 +457,12 @@ test('a raw report moves nothing: no state, no revision change, no writer but co
     })
     await settle()
     assert.equal(fixture.room.revision, before.revision, 'a report is not a command')
-    assert.deepEqual(fixture.room.playback, before.playback, 'and `playback` has no second writer')
+    // T229 / §4.5: the one field a report *does* write is the room's canonical
+    // duration - that is what makes mismatch detection free - and everything the
+    // playhead is made of is still the one writer's alone.
+    const { timelineDuration, ...playhead } = fixture.room.playback
+    assert.deepEqual(playhead, before.playback, 'and `playback` has no second writer')
+    assert.equal(timelineDuration, 600, 'the first duration reported is the room’s (§4.5)')
     assert.equal(
       owner.inbox.filter((frame) => frame.type === 'state').length,
       0,

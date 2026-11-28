@@ -9,6 +9,7 @@ import {
   errorFrame,
   pageCommittedFrame,
   ROOM_OVER_SENTENCE,
+  sourceInfoFrame,
   stateFrame,
   warningFrame,
   type ChatMessage,
@@ -38,10 +39,12 @@ import {
   joinRoom,
   markOffline,
   markOnline,
+  membersWithDifferentSource,
   postChat,
   postSystemChat,
   releaseReadyGate,
   renameMember,
+  recordSource,
   setMedia,
   snapshot,
   stagePage,
@@ -385,6 +388,20 @@ export function attachRoomSocket(
     )
   }
 
+  /**
+   * §5's `sourceInfo`, to everyone including the member it names (§5's echo
+   * rule, and ticket 229's "the frame is the room's, not the reporter's"): a
+   * member who has reported no duration of its own still learns who differs. It
+   * goes out only when the list actually changed, so a report every 3 s is not
+   * a frame every 3 s.
+   */
+  const broadcastSourceInfo = (): void => {
+    const ids = membersWithDifferentSource(room)
+    const text = JSON.stringify(sourceInfoFrame(ids))
+    for (const socket of sockets.keys()) socket.send(text)
+    debug(`source differs=${ids.length} canonical=${room.playback.timelineDuration ?? 'none'}`)
+  }
+
   const releaseGate = (by: string): void => {
     stopGateTimer()
     const released = releaseReadyGate(room, now())
@@ -520,6 +537,12 @@ export function attachRoomSocket(
       // its cookie and prove the seat on its next load. Never broadcast.
       proof: result.proof,
     })
+    // §5: `sourceInfo` is "after reports", but a window that joins a room where
+    // the flag is already up would otherwise read it only at the next report -
+    // and a paused room reports nothing. The frame is the room's, so the newcomer
+    // gets the room's current answer, to itself, and only when there is one.
+    const differing = membersWithDifferentSource(room)
+    if (differing.length > 0) send(socket, sourceInfoFrame(differing))
     // §4.3 invariant 9 has no separate frame here: the snapshot *is* the
     // command, and `room.revision` travels with it. A newcomer's arrival must
     // produce no `state` for anyone (T6b's Safety line), so the alignment is a
@@ -649,6 +672,26 @@ export function attachRoomSocket(
           // §6.4: the authority's `maxRtt` input arrives on every report (T8).
           member.rtt = Math.max(0, frame.rtt)
 
+          // §4.5's free half (ticket 229): `duration`/`origin` are the room's
+          // only way to learn this member's copy, and a length mismatch is not
+          // drift - so the copy is recorded *before* the gate's early return
+          // below, or a room that spends a gate waiting would forget who is
+          // watching a different one. The first duration reported becomes the
+          // room's canonical `timelineDuration`; a later, disagreeing one is
+          // flagged and never replaces it.
+          const duration =
+            typeof frame.duration === 'number' && Number.isFinite(frame.duration) && frame.duration > 0
+              ? frame.duration
+              : undefined
+          const origin =
+            typeof frame.origin === 'string' && frame.origin.length > 0 ? frame.origin : undefined
+          const source = recordSource(room, member.id, duration, origin)
+          // The rows carry each member's own duration, so `members` is what lets
+          // every window work out the gap it shows beside the flag (§4.5). One
+          // broadcast per real change of a copy, not one per report.
+          if (source.sourceChanged) broadcastMembers()
+          if (source.flaggedChanged) broadcastSourceInfo()
+
           // §6.5: while the gate is open the room is paused at the seek's target
           // and every window is moving to it, so a report is not evidence of
           // drift — the ladder issues no rate nudge, no seek and no snap until the
@@ -664,10 +707,6 @@ export function attachRoomSocket(
           // is the media's own end, not a seek's bound - §4.5's quarter second
           // is where a *seek* stops, and using it here read a film sitting at its
           // end as exactly the deadband of drift and snapped that member for ever.
-          const duration =
-            typeof frame.duration === 'number' && Number.isFinite(frame.duration) && frame.duration > 0
-              ? frame.duration
-              : undefined
           const target =
             duration === undefined
               ? targetFor(room.playback, member, at)

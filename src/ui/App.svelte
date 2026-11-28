@@ -179,8 +179,34 @@
    * different things.
    */
   const present = $derived(members.filter((member) => member.status !== 'offline'))
+  /**
+   * T229 / §4.5: the badge a flagged member's roster row carries, or `null` for
+   * everyone else. The **fact** is the room's - `differentCopies` is exactly
+   * §5's `sourceInfo` list, so this page never decides who differs - and the
+   * number is the gap between that member's own `source.duration` and the room's
+   * canonical `timelineDuration`, which travel on their own frames. A page not
+   * yet told the canonical says the copy differs and invents no seconds: §4.5's
+   * trap is that the delta flags and never aligns.
+   */
+  function differentCopyBadge(member: WireMember): string | null {
+    if (!differentCopies.includes(member.id)) return null
+    const words = member.id === selfId ? 'your copy differs' : 'copy differs'
+    const own = member.source?.duration
+    const canonical = playback?.timelineDuration
+    if (own === undefined || canonical === undefined) return words
+    return `${words}: ${Number(Math.abs(own - canonical).toFixed(1))} s`
+  }
   /** ADR-049: the names are closed until a press opens them. */
   let rosterOpen = $state(false)
+  /**
+   * T229 / §4.5 / §5: the members the room has flagged as watching a different
+   * copy, exactly as the authority's `sourceInfo` frame names them. Nothing here
+   * works the list out - the threshold is the room's (2.5 s), and a page that
+   * derived its own answer could disagree with it. The badge's *number* is the
+   * one thing read off what this page already holds: the member's own
+   * `source.duration` and the room's canonical `timelineDuration` in `playback`.
+   */
+  let differentCopies = $state<string[]>([])
   /**
    * ADR-033 + ADR-049: the crown marks the room's **owner**, which is the
    * snapshot's `owner` and never `controllers` - control can be granted, so a
@@ -854,6 +880,10 @@
       rememberSeat({ id: frame.selfId, proof: frame.proof ?? null })
       roomCode = frame.room.code
       members = frame.members
+      // T229: a fresh snapshot is a fresh room view, so a flag from the
+      // connection this one replaced is not this room's until it says so. The
+      // authority sends `sourceInfo` to a newcomer when the flag is already up.
+      differentCopies = []
       // T154: the crown comes from the snapshot's owner, never `controllers`.
       roomOwner = frame.room.owner
       // §4.3 invariant 9: a fresh welcome is a new room view. `realign` tells
@@ -954,6 +984,10 @@
       // window moves on this frame and on nothing else — the bar's countdown is
       // a label, so no client timer can commit early or late (ADR-032).
       const wasPending = pendingPreview !== null
+      // T229: a new page is a new film, so the room's canonical duration goes
+      // and every copy is measured again - the flag starts empty here and comes
+      // back only from a later `sourceInfo`.
+      differentCopies = []
       // This window's site view is already on the page when the frame is its own
       // preview's: navigating again would reload the page it just loaded, which
       // is the visible revert ADR-032 exists to avoid.
@@ -1023,6 +1057,9 @@
       // player gets a new source and is put on the room's position (invariant 9),
       // exactly as a `welcome` that carried the same field would.
       media = frame.media
+      // T229: a picked file is the room's one copy, so no member differs on it
+      // (§4.5's scope line: file mode hides the offset and the flag with it).
+      differentCopies = []
       // T26 / ADR-038: a pick is the room turning into a file. `setMedia` cleared
       // the page and the frame above is the only one that says so, so the page
       // side goes here — no committed page — and the host takes the site view
@@ -1043,6 +1080,11 @@
       // through the bridge (T14); with none elected that path writes nothing.
       nudge = frame
       applySiteNudge(frame)
+    } else if (frame.type === 'sourceInfo') {
+      // T229 / §4.5 / §5: who is watching a different copy, as the room decided.
+      // It is a roster row and nothing else: no chat line, no notice, nothing
+      // over the picture (R34).
+      differentCopies = frame.membersWithDifferentSource
     } else if (frame.type === 'members') {
       members = frame.members
     } else if (frame.type === 'chat') {
@@ -2821,9 +2863,18 @@
                    moves either. -->
               <ul class="names" id="chat-names">
                 {#each present as member (member.id)}
+                  {@const differs = differentCopyBadge(member)}
                   <li>
                     <span class="dot {member.status}" title={member.status}></span>
                     <span class="name">{member.displayName}</span>
+                    {#if differs !== null}
+                      <!-- T229: one plain badge, on the member's own row, for
+                           everyone - never a chat line, never anything over the
+                           picture (R34). -->
+                      <span class="differs" title="This member's copy is a different length from the room's"
+                        >{differs}</span
+                      >
+                    {/if}
                     {#if member.id === roomOwner}
                       <span class="crown" role="img" aria-label="the room's owner" title="the room's owner"
                         >&#9819;</span
@@ -3672,6 +3723,23 @@
   .names .crown {
     color: #e0b34a;
     font-size: 0.95rem;
+  }
+
+  /* T229 / §4.5: the different-copy flag, on the member's own row. It is one
+     plain badge and it shrinks and wraps inside the row, so it stays legible in
+     the chat column's 380 px (R40) instead of pushing the name out of the
+     column. */
+  .names .differs {
+    flex: 0 1 auto;
+    min-width: 0;
+    padding: 0 0.35rem;
+    border: 1px solid #e0b34a;
+    border-radius: 0.4rem;
+    color: #e0b34a;
+    font-size: 0.75rem;
+    line-height: 1.5;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   /* ADR-049: the messages are the column's only scroller. The bar is thin and
