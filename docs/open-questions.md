@@ -64,6 +64,18 @@ stranded member. Many sites tie segment addresses to the browser's cookies or se
 **If wrong:** the rescue is offered only on sites that allow it, and the UI says so per site rather than promising
 it everywhere.
 
+### A5 — Could a room exist with no app running at all?
+
+Asked by the owner on 2026-11-28, while M5 was planned: can the add-on host, so that nobody runs the host's program for
+the evening? A browser cannot accept a connection, so a room with no app needs either a signalling rendezvous - a server,
+which ADR-023 forbids for hosting, networking and signalling - or each pair of friends exchanging connection details by
+hand, which is ten hand-made exchanges for five people. Either route rests on E1, which is still unmeasured.
+
+**Settle:** nothing in v1. It is a requirement reversal before it is an engineering question, and it belongs in front of
+the owner before M6 rather than inside M5.
+**If chosen anyway:** one friend's app still runs the room and everyone else installs only the add-on - which is what
+M5 already delivers.
+
 ---
 
 ## B. Assumptions we are making without hard evidence
