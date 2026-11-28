@@ -1966,3 +1966,39 @@ copies, not a preference, and a wrong choice would be chased for ever.
 the report side subtracts nothing now, and the target side adds the offset once. The add-on's panel has no offset
 controls yet, so an add-on member cannot align itself (§4.5's scope reaches it in session 2 of M3).
 
+---
+
+## ADR-061 - The app's sidecar is a node in the room, and the mesh is node to node
+
+**Decision.** In website mode every running app is a **node**: its sidecar is the room's client for its own window,
+and every node holds a link to every other node. The window's room socket goes to its own origin and the node relays
+the page's frames to the authority's node and the authority's frames back - one hop, never through a third node. One
+node holds authority at a time (ADR-024). Every node keeps the room's replica (`roomState`: room, seats, chat tail,
+epoch), and a seat's proof is replicated only as `sha256(proof)`, so a node that becomes the authority can recognise
+a re-dialling seat without being able to quote it. A node link is gated by the room code in `hello` (ADR-044) and is
+never a roster member. A browser guest and the add-on, which have no node, stay direct clients of the authority's app
+and end with it: one plain sentence, no retry loop. File mode is unchanged - a file room ends when the owner's app
+goes (§14).
+
+**Why.** The milestone's line is that the owner closes their app mid-film and nobody's picture stops (R22). The room
+lives in the host's sidecar, so it must be able to move to another app's sidecar, and a page cannot accept a
+connection; only a node can. Once each window talks to its own sidecar, a transfer is invisible: the page's socket
+never closes, the picture is never remounted, and the mesh already holds the link to the successor. That is ADR-024's
+argument made true. Replicating the hash of a proof, not the proof, keeps ADR-053's amendment honest: no member can
+quote another's seat.
+
+**Rejected.** (a) Pages carrying the mesh - a page cannot listen, and a browser page's address is the host's origin.
+(b) A page-seeded room (the candidate's page pushing its state to its own sidecar) - the page never holds the other
+seats' proofs, so the first hello for a seat would have to be trusted, which is the shared-proof hole ADR-053's
+amendment closed. (c) Replicating the proof itself - any node could then act as any seat. (d) A browser guest
+following the room - its page was served by the dead app and its seat cookie belongs to that origin; that needs its
+own phase and ADR, and one plain sentence is the honest answer now.
+
+**Amends.** ADR-053 rule 1: a seat is proved across a transfer by the hash of its own proof. ADR-024 is realised, not
+changed. ADR-046 stands: a file room still ends with its owner.
+
+**Cost.** This is the largest topology change in the project: every window's room connection is one local hop longer,
+each app now holds the room's chat tail (plain text, the same trust the room's HTTP already assumes - ADR-023), and a
+mesh of N apps is N(N-1)/2 links. E7's cross-network half (three machines, three networks) is the owner's check; one
+machine can rehearse the kill.
+
