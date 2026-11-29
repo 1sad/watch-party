@@ -34,13 +34,17 @@
  * attempts are one line.
  *
  * It is not a `Notice`: its end is not a timer or a condition the person's own
- * dismiss answers, but the host's confirmation of an allow, and its one action
+ * dismiss answers, but **the host's word about the allow**, and its one action
  * sends that allow rather than dismissing the line. So it keeps its own small
  * state, with the same arrangement: a pure fold the page calls and a unit test
  * can hold, the shape `popup-notice.ts` established one refusal at a time.
  *
- * T231 already keeps the host's side: it blocks, remembers, and reports once per
- * navigation. This module only decides what the app view says back.
+ * T231 keeps the host's side - it blocks, remembers, and reports once per
+ * navigation - and T232b made it answer the switch (`{kind:'peerAllowed',site,
+ * ok}`). So elapsed time no longer ends anything: `PEER_ALLOW_WAIT_MS` is only
+ * the point at which the line stops claiming the allow is in flight and starts
+ * saying the window has not answered yet. It stays either way, because the one
+ * thing this line must never do is claim a site was allowed when nothing said so.
  */
 export const PEER_ALLOW_WAIT_MS = 4_000
 
@@ -52,12 +56,24 @@ export interface PeerBlockedEvent {
   nav: number
 }
 
-/** The line as it is shown: which site blocked, and whether the switch was pressed. */
+/** The host's answer to an allow: the same site back, and whether it took. */
+export interface PeerAllowedEvent {
+  /** The site the allow named, as the page sent it. */
+  site: string
+  /** `true`: the file is written and the guard is installed again; `false`: not remembered. */
+  ok: boolean
+}
+
+/** `blocked`: waiting for the press; `allowing`: sent, the host has not answered yet;
+ *  `waiting`: the wait ran out and it still has not; `refused`: the host could not
+ *  remember the site, so the block stays on. */
+export type PeerLinePhase = 'blocked' | 'allowing' | 'waiting' | 'refused'
+
+/** The line as it is shown: which site blocked, and what the host last said. */
 export interface PeerLine {
   site: string
   nav: number
-  /** `blocked`: waiting for the press; `allowing`: sent, not yet answered. */
-  phase: 'blocked' | 'allowing'
+  phase: PeerLinePhase
   /** When the current phase began (this page's clock). */
   at: number
 }
@@ -90,7 +106,8 @@ export function notePeerBlocked(state: PeerLineState, event: PeerBlockedEvent, n
 
 /**
  * The switch pressed: the allow has gone to the host and nothing has come back
- * yet, so the line says so rather than claiming the site is allowed.
+ * yet, so the line says so rather than claiming the site is allowed. The same
+ * press is the answer to a refusal and to a window that never answered.
  */
 export function peerAllowAsked(state: PeerLineState, now: number): PeerLineState {
   const line = state.line
@@ -99,17 +116,35 @@ export function peerAllowAsked(state: PeerLineState, now: number): PeerLineState
 }
 
 /**
- * One tick of the line's life. `blocked` waits for the person. `allowing` waits
- * for the host: T231's host answers an allow with no message of its own, so the
- * page gives the answer `PEER_ALLOW_WAIT_MS` to arrive and then drops the line -
- * it never turns into "allowed", because nothing confirmed it. The site is kept
- * in `said` either way, so a page that keeps trying is not a second line.
+ * One tick of the line's life. `blocked` waits for the person, and every other
+ * phase waits for the host. A wait that runs out stops the claim but **not the
+ * line**: `allowing` becomes `waiting`, which still names the site and says the
+ * window has not answered. T232b: the line never goes on elapsed time alone.
  */
 export function settlePeerLine(state: PeerLineState, now: number): PeerLineState {
   const line = state.line
   if (line === null || line.phase !== 'allowing') return state
   if (now - line.at < PEER_ALLOW_WAIT_MS) return state
-  return { ...state, line: null }
+  return { ...state, line: { ...line, phase: 'waiting', at: now } }
+}
+
+/**
+ * The host's word about the allow, which is now the line's only end. A yes
+ * clears it: the file is written and the guard re-installed, so the next
+ * document the site view loads is the allowed one. A no keeps the line and makes
+ * it say the site could not be remembered - the block is still on, and the
+ * person needs to know why their click did nothing. An answer naming another
+ * site is not about this line, so it changes nothing.
+ */
+export function peerAllowAnswered(
+  state: PeerLineState,
+  event: PeerAllowedEvent,
+  now: number,
+): PeerLineState {
+  const line = state.line
+  if (line === null || line.site !== event.site) return state
+  if (event.ok) return { ...state, line: null }
+  return { ...state, line: { ...line, phase: 'refused', at: now } }
 }
 
 /**
@@ -120,6 +155,24 @@ export function settlePeerLine(state: PeerLineState, now: number): PeerLineState
  */
 export function peerSentence(site: string): string {
   return `${site} tried to connect directly to other computers, so Watch Party blocked it.`
+}
+
+/**
+ * The line's sentence in the phase it is in. `waiting` says so rather than
+ * vanishing (T232b), and `refused` names what failed: the allow list is a file
+ * beside the app, and a file this copy cannot write leaves the block on.
+ */
+export function peerLineSentence(line: PeerLine): string {
+  if (line.phase === 'refused') {
+    return (
+      `${line.site} is still blocked: this window could not remember the site, ` +
+      'so the allow list it keeps beside the app could not be written.'
+    )
+  }
+  if (line.phase === 'waiting') {
+    return `${peerSentence(line.site)} The window has not answered yet.`
+  }
+  return peerSentence(line.site)
 }
 
 /** One line between the messages and the input. */

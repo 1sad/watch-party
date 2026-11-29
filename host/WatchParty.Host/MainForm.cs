@@ -2058,10 +2058,16 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// T231: the app view's allow message (<c>{kind:'peerAllow',site}</c>) - the
-    /// command that grows the list, sent by T232's switch or from the console.
+    /// T231/T232b: the app view's allow message (<c>{kind:'peerAllow',site}</c>) -
+    /// the command that grows the list, sent by T232's switch or from the console.
     /// The host is the only writer: the file is in the app folder, so every
     /// window of the same copy answers the same way.
+    ///
+    /// T232b: every allow that names a site is answered, because T232's switch
+    /// ends on the word rather than on a timer. <c>{kind:"peerAllowed",site,ok}</c>
+    /// goes back after the file is written and the guard re-installed; a site the
+    /// file could not hold is answered with <c>ok:false</c> rather than silence,
+    /// so the page can say the site was not remembered while the block stays on.
     /// </summary>
     private async void AllowPeerSite(string json)
     {
@@ -2085,7 +2091,19 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (_peerAllow.TryAllow(site)) await InstallPeerGuardAsync();
+        bool allowed = _peerAllow.TryAllow(site);
+        if (allowed) await InstallPeerGuardAsync();
+
+        try
+        {
+            PostToPage(new { kind = "peerAllowed", site, ok = allowed });
+        }
+        catch (Exception error)
+        {
+            // The page missed the word, never the protection: the file is the
+            // record, and a reload still shows the site as this copy has it.
+            HostLog.Write($"peer: the allow answer could not reach the app view: {error.Message}");
+        }
     }
 
     /// <summary>

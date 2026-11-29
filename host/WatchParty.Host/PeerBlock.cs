@@ -73,6 +73,9 @@ internal sealed class PeerBlock
     /// Remembers one site for this app folder. The file is written first and the
     /// list is grown only when that worked, so a copy that cannot write the file
     /// keeps blocking instead of forgetting the answer at the next launch.
+    /// <c>false</c> is the answer T232b's switch is told about: the host posts
+    /// <c>{kind:"peerAllowed",site,ok:false}</c> rather than leaving the page to
+    /// claim a site it could not remember.
     /// </summary>
     public bool TryAllow(string site)
     {

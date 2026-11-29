@@ -87,12 +87,14 @@
     dismissNotice,
     noPeerLine,
     notePeerBlocked,
+    peerAllowAnswered,
     peerAllowAsked,
-    peerSentence,
+    peerLineSentence,
     raiseNotice,
     reapNotices,
     settlePeerLine,
     type Notice,
+    type PeerLinePhase,
     type PeerLineState,
   } from './notices.ts'
   import { CHAT_MUTE_MS, parseChatCommand } from '../shared/chat.ts'
@@ -1802,6 +1804,16 @@
       return
     }
 
+    if (kind === 'peerAllowed') {
+      // T232b: T231's host now answers an allow. This message is the line's only
+      // end - a yes clears it, a no leaves it up saying nothing was remembered.
+      const site = (message as { site?: unknown }).site
+      const ok = (message as { ok?: unknown }).ok
+      if (typeof site !== 'string' || site.length === 0) return
+      notePeerAllowed(site, ok === true)
+      return
+    }
+
     if (kind === 'failed') {
       const sentence = (message as { sentence?: unknown }).sentence
       refusePick(typeof sentence === 'string' ? sentence : 'The app could not read the file it chose.')
@@ -2715,11 +2727,10 @@
 
   /**
    * ADR-031's one switch: 231's allow message, and the line waits for the host
-   * rather than claiming the site is allowed. T231's host answers an allow with
-   * nothing the page can hear, so the wait is bounded (`PEER_ALLOW_WAIT_MS` in
-   * `ui/notices.ts`) and the line then goes without a word of success; the
-   * reload the person makes next shows whether it took, and `peer-allow.txt`
-   * keeps the answer for every window of this copy.
+   * rather than claiming the site is allowed. T232b made that wait answerable:
+   * the host's `{kind:'peerAllowed',site,ok}` ends the line, so the press only
+   * starts it. The reload the person makes next is still what shows the site
+   * playing; `peer-allow.txt` keeps the answer for every window of this copy.
    */
   function allowPeerSite(): void {
     const line = peer.line
@@ -2729,8 +2740,27 @@
     if (dev) console.info(`[peer] allow site=${line.site}`)
   }
 
-  // The wait's own end: nothing else reaps the line, because only the host could
-  // answer sooner and it says nothing. Runs only while a press is in flight.
+  /**
+   * T232b: the host's word about an allow, which is now the only thing that ends
+   * the line - a yes clears it, a no makes it say the site was not remembered.
+   */
+  function notePeerAllowed(site: string, ok: boolean): void {
+    const next = peerAllowAnswered(peer, { site, ok }, Date.now())
+    if (next === peer) return
+    peer = next
+    if (dev) console.info(`[peer] allowed site=${site} ok=${ok}`)
+  }
+
+  /** The switch's one word per phase: it never claims more than the host said. */
+  function peerButtonLabel(phase: PeerLinePhase): string {
+    if (phase === 'allowing') return 'Allowing…'
+    if (phase === 'refused') return 'Try again'
+    if (phase === 'waiting') return 'Ask again'
+    return 'Allow this site'
+  }
+
+  // T232b: the wait's end is the claim's end, not the line's. After it the line
+  // says the window has not answered yet and stays until that answer arrives.
   $effect(() => {
     const line = peer.line
     if (line === null || line.phase !== 'allowing') return
@@ -3019,9 +3049,11 @@
       <!-- T232 / R35, ADR-031: the site's `host:port` and what it tried, with the
            one switch that allows it. In the bar's notice slot, not the chat: the
            block is this window's business, and the line is the whole interface
-           ADR-031 asks for - no settings screen, no second switch, no mute. -->
-      <p class="bar-peer" role="status" data-peer-line>
-        <span class="peer-text">{peerSentence(peer.line.site)}</span>
+           ADR-031 asks for - no settings screen, no second switch, no mute.
+           T232b: `data-peer-phase` is how the phase is read back without the
+           words; only the host's answer takes the line away. -->
+      <p class="bar-peer" role="status" data-peer-line data-peer-phase={peer.line.phase}>
+        <span class="peer-text">{peerLineSentence(peer.line)}</span>
         <button
           type="button"
           class="peer-allow"
@@ -3029,7 +3061,7 @@
           disabled={peer.line.phase === 'allowing'}
           onclick={allowPeerSite}
         >
-          {peer.line.phase === 'allowing' ? 'Allowing…' : 'Allow this site'}
+          {peerButtonLabel(peer.line.phase)}
         </button>
       </p>
     {/if}
