@@ -311,6 +311,20 @@ public sealed class MainForm : Form
     /// navigation, so the log has exactly one line per navigation and site.
     /// </summary>
     private readonly HashSet<string> _peerReported = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// T241, spec §14 ("The page cannot load at all"): the address the site view
+    /// is loading. A failed completion reports the engine's own error page as its
+    /// source, so the address the person asked for is remembered here instead.
+    /// </summary>
+    private string? _siteNavigating;
+
+    /// <summary>
+    /// T241: the addresses this window has already reported a failed load for. A
+    /// retry of the same address says nothing more, and the set survives the
+    /// navigation so a paste of the same dead address stays one report.
+    /// </summary>
+    private readonly HashSet<string> _failedLoadsReported = new(StringComparer.OrdinalIgnoreCase);
 #if DEBUG
     /// <summary>
     /// T8d: whether this window is the measuring one — the window <c>dev:debug</c>
@@ -1576,6 +1590,9 @@ public sealed class MainForm : Form
             case "peerAllow":
                 AllowPeerSite(e.WebMessageAsJson);
                 break;
+            case "openInBrowser":
+                OpenInBrowser(e.WebMessageAsJson);
+                break;
         }
     }
 
@@ -2107,6 +2124,38 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
+    /// T241, spec §14's "open in your normal browser": the app view names the
+    /// address it could not load, and the host hands it to the person's own
+    /// browser through <see cref="LaunchLink"/>. Nothing else happens: the site
+    /// view and the room are not touched, and a refused hand-off is one log line.
+    /// </summary>
+    private void OpenInBrowser(string json)
+    {
+        string? address = null;
+        try
+        {
+            using JsonDocument message = JsonDocument.Parse(json);
+            JsonElement root = message.RootElement;
+            if (root.ValueKind == JsonValueKind.Object) address = StringField(root, "url");
+        }
+        catch (JsonException)
+        {
+            // Falls through to the one line below: a page is the sender.
+        }
+
+        if (address is null || address.Length == 0)
+        {
+            HostLog.Write("site: an open-in-browser request named no address");
+            return;
+        }
+
+        bool opened = LaunchLink.OpenInBrowser(address);
+        HostLog.Write(opened
+            ? $"site: opened {HostLog.Ascii(address)} in the default browser"
+            : $"site: could not open {HostLog.Ascii(address)} in a browser");
+    }
+
+    /// <summary>
     /// T231, ADR-031: one line per navigation and site, naming the frame's URL,
     /// plus the same news to the app view as <c>{kind:'peerBlocked',site,href,nav}</c>
     /// - the channel the popup notice already uses. The guard has already thrown,
@@ -2453,6 +2502,9 @@ public sealed class MainForm : Form
         // T26: the blank document HideSiteView loads is the host's own teardown,
         // not a site navigation, so it borrows no popup's count and writes nothing.
         if (_siteCleared) return;
+        // T241: the completion reports the engine's error page as its source, so
+        // the address the person asked for is kept from here.
+        _siteNavigating = e.Uri;
         // T04: a navigation is the unit the count is reported in, so the tally
         // restarts here, before the new document asks for anything.
         _siteCancelled = 0;
@@ -2476,10 +2528,40 @@ public sealed class MainForm : Form
         // dozens of things and the names are the useful part, not the total.
         string hosts = _siteCancelledHosts.Count == 0 ? "none" : string.Join(",", _siteCancelledHosts);
         HostLog.Write($"site: navigation cancelled={_siteCancelled} host(s)={hosts}");
+        // T241, spec §14: a completion the engine calls a failure is reported to
+        // the app view as its own message, naming the address and the error.
+        if (!e.IsSuccess) ReportLoadFailure(e);
 #if DEBUG
         _siteLoaded = true;
         MaybeRunRelaySelfTest();
 #endif
+    }
+
+    /// <summary>
+    /// T241, spec §14's "The page cannot load at all" row: one plain report to the
+    /// app view naming the address that failed and the error the engine gave, so
+    /// the page can offer the way out (T241b). The split is T232's: the host has
+    /// one log line, the page draws. At most once per address; a superseded
+    /// navigation (OperationCanceled) is not a page that will not load.
+    /// </summary>
+    private void ReportLoadFailure(CoreWebView2NavigationCompletedEventArgs e)
+    {
+        string? address = _siteNavigating;
+        if (address is null || !LaunchLink.IsWebAddress(address)) return;
+        if (e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+        if (!_failedLoadsReported.Add(address)) return;
+
+        string error = e.WebErrorStatus.ToString();
+        HostLog.Write($"site: load failed {HostLog.Ascii(address)} error={error} status={e.HttpStatusCode}");
+        try
+        {
+            PostToPage(new { kind = "siteLoadFailed", url = address, error, status = e.HttpStatusCode, nav = _siteNav });
+        }
+        catch (Exception failure)
+        {
+            // The page missed the way out, never the failed load itself.
+            HostLog.Write($"site: the failed load could not reach the app view: {failure.Message}");
+        }
     }
 
     /// <summary>

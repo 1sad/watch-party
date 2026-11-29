@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace WatchParty.Host;
 
 /// <summary>
@@ -8,7 +10,9 @@ namespace WatchParty.Host;
 /// <c>h</c>, <c>p</c> and <c>c</c> belong to the join box (T3b, ADR-034).
 ///
 /// Twin of <c>src/shared/launch.ts</c>, whose table <c>npm test</c> checks, in
-/// the same way <see cref="PortLine"/> is the twin of <c>port.ts</c>.
+/// the same way <see cref="PortLine"/> is the twin of <c>port.ts</c>. T241's
+/// hand-off to the person's own browser is the host's alone and is deliberately
+/// not part of that table: no page may make it happen.
 /// </summary>
 internal static class LaunchLink
 {
@@ -75,5 +79,42 @@ internal static class LaunchLink
 
         string separator = baseUrl.Contains('?') ? "&" : "?";
         return $"{baseUrl}{separator}join={Uri.EscapeDataString(invite)}";
+    }
+
+    /// <summary>
+    /// True when <paramref name="text"/> is an absolute <c>http</c> or <c>https</c>
+    /// address: the only two the site view may load (<c>MainForm.NavigateSite</c>)
+    /// and so the only two T241 reports, opens, or treats as a page at all.
+    /// </summary>
+    public static bool IsWebAddress(string text)
+    {
+        return Uri.TryCreate(text, UriKind.Absolute, out Uri? uri)
+            && (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// T241, spec §14's "open in your normal browser": hands one http(s) address to
+    /// whatever the person's system has registered for it (<c>UseShellExecute</c>,
+    /// so the shell picks the browser - the app starts no browser of its own and
+    /// holds no handle to one). Returns false when the address is not web or the
+    /// shell refused; the caller logs which.
+    /// </summary>
+    public static bool OpenInBrowser(string address)
+    {
+        if (!IsWebAddress(address)) return false;
+
+        try
+        {
+            // A null Process means the shell handed the address to a browser that
+            // was already running; the hand-off still happened.
+            using Process? opened = Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
+            return true;
+        }
+        catch (Exception)
+        {
+            // A refusal is the caller's one log line; the door stays the person's.
+            return false;
+        }
     }
 }
