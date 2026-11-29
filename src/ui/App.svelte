@@ -490,13 +490,12 @@
   let panel = $state<string | null>(null)
 
   /**
-   * T235 / R28: the two ways to watch, and the fade. `cinemaOffered` is the
-   * page's own picture - a file's (R11, ADR-038) - because the site view's own
-   * dock is the workspace's (ticket 236), and a page the host docked as the chat
-   * column draws no picture at all (T99). Nothing about this choice reaches the
-   * room: it is this member's, kept where ADR-062 says.
+   * T235 / R28: the two ways to watch, and the fade. `cinemaOffered` is a picture
+   * to float the chat over: the file's own (R11, ADR-038) or, in website mode,
+   * the host's site view - a `chat` column or T236's cinema dock. Nothing about
+   * this choice reaches the room: it is this member's, kept where ADR-062 says.
    */
-  const cinemaOffered = $derived(media !== null && panel !== 'chat')
+  const cinemaOffered = $derived(media !== null || panel === 'chat' || panel === 'cinema')
 
   /**
    * ADR-062: the choice is kept in a cookie on the app's own host - `wp_layout`,
@@ -558,6 +557,21 @@
       cinemaVisible = untrack(() => panelVisible(facts, cinemaClock()))
     }, CINEMA_TICK_MS)
     return () => clearInterval(tick)
+  })
+
+  /**
+   * T236 / R28: in website mode the picture is the host's site view, so the panel
+   * is not a rectangle this page can draw - the host floats the whole app view
+   * over it and this page fills that dock (`data-panel="cinema"`). One message
+   * carries the two facts the host needs: whether cinema is on (dock, or put the
+   * column back) and whether the panel is faded (shrink the dock to the hidden
+   * size, so the picture's own controls stay clickable). A page with no site view
+   * asks for nothing: in file mode the app view is the whole window and the panel
+   * is this page's own (T235).
+   */
+  $effect(() => {
+    if (panel !== 'chat' && panel !== 'cinema') return
+    postToHost({ kind: 'cinemaDock', on: cinemaMode, faded: !cinemaVisible })
   })
 
   /** T95: Start a room enters the room that is already live; it creates nothing. */
@@ -3158,8 +3172,10 @@
       <!-- T99 / ADR-047 ("the host's dock wins"): while the host docks the app
            view as a column the page is the chat column alone, so there is no
            picture element at all - not an empty one - whatever `data-layout`
-           says. In file mode the picture is ours and stays. -->
-      {#if panel !== 'chat'}
+           says. T236: the same is true of the cinema dock, where the picture is
+           the site view's and this page is the panel alone. In file mode the
+           picture is ours and stays. -->
+      {#if panel !== 'chat' && panel !== 'cinema'}
         <div class="picture">
           <!-- T227 / R8: the gate's one plain line above the picture, naming how
                many members the room is waiting for. It is drawn for this window
@@ -4221,6 +4237,59 @@
   .watch.cinema .room-body.faded {
     opacity: 0;
     pointer-events: none;
+  }
+
+  /* T236 / R28: the host's cinema dock. In website mode the picture is the site
+     view - a second control beside this one (ADR-038) - so the panel cannot be a
+     rectangle this page draws inside itself: the host floats the whole app view
+     over the picture's lower corner and this page fills that dock. It draws the
+     one column the `chat` dock draws (the bar, the invitation, the chat) and no
+     picture of its own, and the document itself is transparent, so the site
+     view's picture shows through the gaps between the panel's own cards. */
+  :global(html[data-panel='cinema']) {
+    background: transparent;
+  }
+
+  :global(html[data-panel='cinema']) :global(body) {
+    background: transparent;
+  }
+
+  :global(html[data-panel='cinema']) .watch {
+    /* One column, the invitation above the chat, as the `chat` dock has - a grid
+       of two rows, not the picture-and-column shape T235's cinema draws. The
+       height is the dock's own (the host sized the window to the panel), so the
+       chat's row is the space the invitation leaves rather than the whole card's
+       content: without it the panel hangs out of the dock and over the picture. */
+    height: 100%;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas:
+      'invite'
+      'body';
+    gap: 0.5rem 0;
+  }
+
+  :global(html[data-panel='cinema']) .invite-bar {
+    flex: 0 0 auto;
+    border-color: rgba(255, 255, 255, 0.14);
+    background: rgba(20, 21, 26, 0.72);
+  }
+
+  :global(html[data-panel='cinema']) .room-body {
+    /* T235's panel, filling the dock instead of floating over a picture of this
+       page's own: the host's rectangle is the panel's size now, and `.faded`
+       still steps it out of the way. */
+    position: static;
+    flex: 1 1 0;
+    width: auto;
+    height: auto;
+    min-height: 0;
+    padding: 0.55rem 0.7rem;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    background: rgba(20, 21, 26, 0.72);
+    backdrop-filter: blur(6px);
+    overflow: hidden;
   }
 
   /* T154b / ADR-049: the Chat heading and the count are one row - `Chat` and

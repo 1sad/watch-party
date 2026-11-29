@@ -66,6 +66,25 @@ public sealed class MainForm : Form
     private const int NarrowDockMinHeight = 240;
 
     /// <summary>
+    /// T236 / R28: in website mode the picture is the host's own site view
+    /// (ADR-038), so cinema's panel cannot be a rectangle this page draws inside
+    /// itself - the host floats the whole app view over the picture's lower
+    /// corner. It is the column's width (the chat is what the panel is), this
+    /// share of the form's client height with the same floor the narrow dock has,
+    /// and a margin so the picture shows around it.
+    /// </summary>
+    private const double CinemaDockHeightShare = 0.6;
+    private const int CinemaDockMinHeight = 240;
+    private const int CinemaDockMargin = 14;
+
+    /// <summary>
+    /// T236: how small the dock becomes while the panel is faded. R28's panel
+    /// stays in the page (it comes back), so the view and its engine stay; only
+    /// the rectangle that would eat the picture's own presses shrinks.
+    /// </summary>
+    private const int CinemaDockHiddenSize = 8;
+
+    /// <summary>
     /// T08 item 3: how long an <c>enter</c> that arrives while the layout is
     /// already full is read as the echo of the press that filled it rather than
     /// as a second press. One press can be named twice — by the page's intent
@@ -160,6 +179,20 @@ public sealed class MainForm : Form
     /// even when the window's width did not change.
     /// </summary>
     private string? _publishedPanel;
+    /// <summary>
+    /// T236 / R28: the page asked for cinema and the host docked the app view over
+    /// the site view (<c>kind:'cinemaDock'</c>). The choice is the page's - a
+    /// personal one, never room state (ADR-030) - and this is only where the dock
+    /// is. False in file mode, where the app view is the whole window and the
+    /// panel is the page's own rectangle.
+    /// </summary>
+    private bool _cinemaDock;
+    /// <summary>
+    /// T236: the page says the panel has faded, so the dock is shrunk to
+    /// <see cref="CinemaDockHiddenSize"/> - the picture's own controls stay
+    /// clickable instead of sitting under an invisible panel.
+    /// </summary>
+    private bool _cinemaFaded;
     /// <summary>
     /// T121: which layout read is the newest. Reading the page's own width is a
     /// round trip, so a resize can overtake the one before it; a read that is no
@@ -996,6 +1029,16 @@ public sealed class MainForm : Form
             return;
         }
 
+        // T236 / R28: a pointer movement or a keypress in the site view is the
+        // cinema panel's wake, and the panel is the app view's, so it crosses as a
+        // kind of its own. The bridge that sends it is T236b's; nothing else of
+        // the site's traffic changes.
+        if (kind == "input")
+        {
+            RelaySiteInput(source, json);
+            return;
+        }
+
         if (!IsRelayable(kind))
         {
             // A page that posts junk every second would otherwise fill the log:
@@ -1064,11 +1107,46 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
+    /// T236 / R28: one input event from the site view, forwarded to the app view
+    /// as its own kind - <c>{kind:'siteInput', source, payload}</c>, the shape a
+    /// site event has. No sequence number: this is a fact ("a person is there"),
+    /// not a report a status is read from, and the page only needs the newest one.
+    /// The payload is not read (ADR-034): the page decides what a pointer or a key
+    /// means, and the host has no opinion on either.
+    /// </summary>
+    private void RelaySiteInput(string source, string json)
+    {
+        string relayed;
+        try
+        {
+            using JsonDocument message = JsonDocument.Parse(json);
+            relayed = "{\"kind\":\"siteInput\",\"source\":" + JsonSerializer.Serialize(source)
+                + ",\"payload\":" + message.RootElement.GetRawText() + "}";
+        }
+        catch (JsonException)
+        {
+            HostLog.Write("relay: an input event from the site was not JSON, so it was not relayed");
+            return;
+        }
+
+        try
+        {
+            _page.CoreWebView2.PostWebMessageAsJson(relayed);
+        }
+        catch (Exception error)
+        {
+            // A missed wake costs the panel's arrival, never the picture.
+            HostLog.Write($"relay: a site input event could not reach the app view: {error.Message}");
+        }
+    }
+
+    /// <summary>
     /// Whether a site message may cross to the app view. This is the line the
     /// ticket's Safety claim rests on: nothing else leaves a frame.
     /// </summary>
     private bool IsRelayable(string? kind)
     {
+
 #if DEBUG
         if (_selfTestArmed && kind == "relaySelfTest") return true;
 #endif
@@ -1479,6 +1557,9 @@ public sealed class MainForm : Form
                 break;
             case "hideSite":
                 HideSiteView();
+                break;
+            case "cinemaDock":
+                ReadCinemaDock(e.WebMessageAsJson);
                 break;
             case "ownRoom":
                 ReadOwnRoom(e.WebMessageAsJson);
@@ -2089,6 +2170,18 @@ public sealed class MainForm : Form
         // the site view is gone, so the exit is taken first and logged as one.
         if (_siteFull) SetFullscreenLayout(false);
 
+        // T236: cinema's dock was a rectangle over the site view; with no site
+        // view there is nothing to float over, and the app view is the whole
+        // window again - opaque, and behind the (hidden) site view in z-order, so
+        // the column dock that follows a later page is laid out in its own order.
+        if (_cinemaDock)
+        {
+            _cinemaDock = false;
+            _cinemaFaded = false;
+            _page.DefaultBackgroundColor = Color.White;
+            _page.SendToBack();
+        }
+
         _site.Visible = false;
         // The app view takes the whole window back (ADR-038's file-mode picture).
         _page.Dock = DockStyle.Fill;
@@ -2116,6 +2209,117 @@ public sealed class MainForm : Form
         // navigates it again (`NavigateSite`).
         _siteCleared = true;
         _site.CoreWebView2?.Navigate("about:blank");
+    }
+
+    /// <summary>
+    /// T236 / R28: the page's one message about cinema. <c>on</c> says the choice
+    /// is cinema and <c>faded</c> says the panel has stepped out of the way, and
+    /// those two facts are all the host reads - the choice is the person's, never
+    /// room state (ADR-030), and the panel itself is the page's. A message that
+    /// arrives with no site view to float over (file mode is the whole window and
+    /// the page's own panel) leaves the layout where it is.
+    ///
+    /// The engine's background is asked for here, and read back, because a panel
+    /// that is not translucent is not R28's panel: the log says which of the two
+    /// this engine gave.
+    /// </summary>
+    private void ReadCinemaDock(string json)
+    {
+        bool on = false;
+        bool faded = false;
+        try
+        {
+            using JsonDocument message = JsonDocument.Parse(json);
+            if (message.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                if (message.RootElement.TryGetProperty("on", out JsonElement onValue))
+                {
+                    on = onValue.ValueKind == JsonValueKind.True;
+                }
+
+                if (message.RootElement.TryGetProperty("faded", out JsonElement fadedValue))
+                {
+                    faded = fadedValue.ValueKind == JsonValueKind.True;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Not one of ours: the layout is left as it is.
+            return;
+        }
+
+        if (!_site.Visible) on = false;
+        if (_cinemaDock == on && _cinemaFaded == (on && faded)) return;
+
+        bool entering = on && !_cinemaDock;
+        bool leaving = !on && _cinemaDock;
+        _cinemaDock = on;
+        _cinemaFaded = on && faded;
+
+        // Color.Transparent is the only translucent value the engine takes (an
+        // alpha between 0 and 255 is refused), and the default it comes back to is
+        // the engine's white - the page paints its own background in every mode.
+        _page.DefaultBackgroundColor = on ? Color.Transparent : Color.White;
+        if (entering)
+        {
+            Color applied = _page.DefaultBackgroundColor;
+            HostLog.Write(applied.A == 0
+                ? "layout: cinema dock - the engine accepted a transparent background (alpha=0)"
+                : $"layout: cinema dock - the engine kept the background opaque (alpha={applied.A}); "
+                    + "an opaque panel is not R28's panel");
+        }
+
+        // One line per change of the dock's state, so a check can read where the
+        // app view is from the log: the two facts the page sent, and what they do
+        // to the picture's own controls.
+        if (leaving) HostLog.Write("layout: cinema dock off - the app view is the column again");
+        else if (on)
+        {
+            HostLog.Write(_cinemaFaded
+                ? "layout: cinema dock hidden - the panel is faded, so the dock is the hidden size and the picture's controls are clear"
+                : "layout: cinema dock over - the app view floats over the site view's lower corner");
+        }
+
+        // The column dock and the cinema dock are two shapes of the same page
+        // mode, so leaving cinema puts the panel behind the site view again before
+        // the column is laid out around it.
+        if (!on) _page.SendToBack();
+
+        // One publish names the dock (T99) and applies it; the settle tick has the
+        // last word on the width, as it does for every dock change.
+        PublishLayout(fromHostWidth: true);
+        SettleLayout();
+    }
+
+    /// <summary>
+    /// T236 / R28: the app view over the picture's lower corner. It is not docked
+    /// against an edge - the site view keeps the whole client area behind it - so
+    /// the rectangle is set here and the view is put in front of the site view.
+    /// While the panel is faded the rectangle is
+    /// <see cref="CinemaDockHiddenSize"/> square at that same corner: the engine
+    /// still draws the page, but nothing of it covers the picture's own controls.
+    /// </summary>
+    private void ApplyCinemaDock()
+    {
+        int width = _cinemaFaded ? CinemaDockHiddenSize : ColumnDeviceWidth();
+        int height = _cinemaFaded
+            ? CinemaDockHiddenSize
+            : Math.Max(CinemaDockMinHeight, (int)Math.Round(ClientSize.Height * CinemaDockHeightShare));
+        int margin = _cinemaFaded ? 0 : CinemaDockMargin;
+
+        // The site view takes the client area first (it is the Fill control), then
+        // the panel is put over its lower corner; the second layout pass is what
+        // makes the first true after the dock was the column.
+        _page.Dock = DockStyle.None;
+        PerformLayout();
+        _page.Bounds = new Rectangle(
+            Math.Max(0, ClientSize.Width - width - margin),
+            Math.Max(0, ClientSize.Height - height - margin),
+            width,
+            height);
+        _page.BringToFront();
+        PerformLayout();
     }
 
     /// <summary>
@@ -2390,6 +2594,17 @@ public sealed class MainForm : Form
         // share and is laid out again when it is restored.
         if (!_site.Visible || WindowState == FormWindowState.Minimized) return false;
 
+        // T236 / R28: cinema is not a column shape at all - the app view floats
+        // over the site view - so the column's shape is forgotten here. Leaving
+        // cinema then applies and names the column again on the next publish.
+        if (_cinemaDock)
+        {
+            ApplyCinemaDock();
+            _pageDockShape = null;
+            _pageDockLogged = null;
+            return false;
+        }
+
         if (layout == "narrow")
         {
             int height = Math.Max(
@@ -2550,8 +2765,10 @@ public sealed class MainForm : Form
 
         // The host's dock, not the width, decides the panel (ADR-047): a page-mode
         // window is the column at every width, so the page must not fall back to
-        // its picture-and-chat layout because the window is narrow.
-        string? panel = _site.Visible ? "chat" : null;
+        // its picture-and-chat layout because the window is narrow. T236: the dock
+        // has two names there - the column (`chat`) and the panel floated over the
+        // site view (`cinema`) - and the page draws the same chat for both.
+        string? panel = !_site.Visible ? null : _cinemaDock ? "cinema" : "chat";
         if (!afterLoad && layout == _publishedLayout && panel == _publishedPanel) return;
 
         // Claimed before the await: a second change while this one runs publishes
