@@ -28,9 +28,11 @@ import assert from 'node:assert/strict'
 import { connectRoom, DOCUMENT_TOKEN, type ChromeRuntime } from '../../extension/src/content.ts'
 import { ReportSender, type VideoLike } from '../../extension/src/report.ts'
 import {
+  followRoomPage,
   handleTabRequest,
   type RoomControl,
   type TabDeps,
+  type TabsLike,
 } from '../../extension/src/background.ts'
 import {
   JOINED_TAB_KEY,
@@ -309,4 +311,65 @@ test('a woken worker knows the room\'s tab from storage, with no port open (T257
   // No `chrome.permissions` here, so nothing is granted and nothing is completed:
   // the one joined tab is still the one this worker woke up with.
   assert.deepEqual(joinedTabOf(session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
+})
+
+/** `chrome.tabs`, as the wake path uses it: an address per tab, every move recorded (T261). */
+class RecordingTabs implements TabsLike {
+  readonly here: Record<number, string>
+  readonly updated: Array<{ tabId: number; url: string }> = []
+
+  constructor(here: Record<number, string>) {
+    this.here = here
+  }
+
+  async get(tabId: number): Promise<{ url?: string } | undefined> {
+    const url = this.here[tabId]
+    return url === undefined ? undefined : { url }
+  }
+
+  async update(tabId: number, properties: { url: string }): Promise<unknown> {
+    this.updated.push({ tabId, url: properties.url })
+    this.here[tabId] = properties.url
+    return undefined
+  }
+}
+
+/**
+ * T261 / D3: which tab the room's page follows. The record in
+ * `chrome.storage.session` is the only answer, and it is read at the moment of
+ * following (`followRoomPage`, which `applyRoomEvent`'s `page` case and
+ * `restoreRoom`'s ending both use) - never the tabs this worker happens to have
+ * ports in, which is what a woken worker has none of and an old site's leftover
+ * tab would have supplied.
+ */
+test('a woken worker follows the stored joined tab, and no tab it only holds a port in (T261)', async () => {
+  const SITE = 'http://10.0.0.9:8123/*'
+  const PAGE = 'https://fixture.test/watch?v=1'
+  const ELSEWHERE = 'https://fixture.test/elsewhere'
+  // What a worker that went to sleep and woke up holds: storage, and no memory.
+  const local = area()
+  const session = area({ [JOINED_TAB_KEY]: { tabId: 7, sitePattern: SITE } })
+  const deps: TabDeps = {
+    local: local.store,
+    session: session.store,
+    scripting: null,
+    permissions: null,
+    family: 'chrome',
+  }
+
+  // Tab 7 is the room's, as the record says. Tab 8 is the tab the room's page
+  // used to be followed to as well - a tab this add-on had a port in - and the
+  // record names only one tab, so tab 8 is not moved.
+  const tabs = new RecordingTabs({ 7: ELSEWHERE, 8: ELSEWHERE })
+  await followRoomPage(PAGE, deps, tabs, new Map())
+  assert.deepEqual(tabs.updated.map((one) => one.tabId), [7])
+  assert.equal(tabs.here[8], ELSEWHERE, 'a tab that only holds a port is left alone')
+
+  // A worker woken with no joined record follows nothing at all, whatever the tab
+  // it lives in is showing.
+  const blank = area()
+  const nothing: TabDeps = { ...deps, session: blank.store }
+  const none = new RecordingTabs({ 7: ELSEWHERE, 8: ELSEWHERE })
+  await followRoomPage(PAGE, nothing, none, new Map())
+  assert.deepEqual(none.updated, [])
 })

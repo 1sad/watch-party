@@ -314,25 +314,25 @@ const sentTo = new Map<number, string>()
 /**
  * T257 / D3: the tab the room belongs to, as this worker remembers it. It is a
  * cache, never the truth - `chrome.storage.session` holds the record, and every
- * verb and every wake reads it back (`refreshJoinedTab`) - but the room's `page`
- * event has to decide, synchronously, which tab follows, and that one decision
- * needs a number. `null` means "nobody has told this worker yet": the room then
- * follows the tabs it has ports in, exactly as it did before this ticket.
+ * verb and every wake reads it back (`refreshJoinedTab`) - and the room's `page`
+ * event reads it back again before it moves anything (`followRoomPage`). `null`
+ * means the record names no tab: the room then follows nothing (T261), because a
+ * tab that merely holds a port is not a tab anyone joined.
  */
 let joinedTabId: number | null = null
 
-/** The tab ids current ports are open in, once each. */
-function openTabs(): Set<number> {
-  return new Set(tabs.values())
-}
-
 /**
- * The tabs the room's page may move: the joined tab alone once one is known
- * (T257, "the room belongs to one tab"), and the ports' tabs before that, which
- * is the pre-T257 behaviour a not-yet-joined worker keeps.
+ * The tabs the room's page may move: the joined tab and no other (T257, "the
+ * room belongs to one tab"; T261, "the boundary is the stored tab, everywhere").
+ *
+ * It used to fall back to every tab holding a port, which made the room's page
+ * follow an old site's leftover tab, and a woken worker's memory was never read
+ * back - so a tab the person never joined could be navigated. With no joined
+ * record there is nothing to follow, and `followRoomPage` refreshes the record
+ * from storage before every decision, so this can never be a stale answer.
  */
 function tabsToFollow(): Set<number> {
-  return joinedTabId === null ? openTabs() : new Set([joinedTabId])
+  return joinedTabId === null ? new Set<number>() : new Set([joinedTabId])
 }
 
 /**
@@ -376,6 +376,24 @@ export async function followTabs(
       // The tab closed under us: nothing to follow, and nothing to report.
     }
   }
+}
+
+/**
+ * Send the room's page where it belongs, with the **stored** joined tab as the
+ * only thing that says where (T261, D3). This is the one path a `page` event and
+ * a just-completed join both take, and it reads the joined tab from
+ * `chrome.storage.session` first: a woken worker has no memory of it, and a
+ * worker whose memory is the join of an hour ago must not move a tab the record
+ * no longer names. With no joined record, nothing is followed at all.
+ */
+export async function followRoomPage(
+  page: string,
+  deps: TabDeps = tabDeps(),
+  api: TabsLike | null = tabsApi(),
+  sent: Map<number, string> = sentTo,
+): Promise<void> {
+  await refreshJoinedTab(deps)
+  await followTabs(page, tabsToFollow(), api, sent)
 }
 
 /**
@@ -484,8 +502,11 @@ export function applyRoomEvent(event: RoomEvent): void {
       }
       // T257: kept, because the room's own tab may only become known after this
       // page was announced - a Join still waiting on the browser's prompt.
+      // T261: which tab follows is read from storage at the moment of following,
+      // never from this worker's memory: a woken worker and an old site's tab
+      // are exactly what the fallback used to get wrong.
       roomPage = event.page
-      void followTabs(event.page, tabsToFollow(), tabsApi(), sentTo)
+      void followRoomPage(event.page)
       return
     case 'refused':
       // A bad_room is not a member: nothing is seated, and the panel keeps the
@@ -579,6 +600,11 @@ export async function restoreRoom(): Promise<void> {
       await restored.start()
       // A Join landed while this was dialling: the person's room wins.
       if (client !== restored) restored.stop()
+      // T261 / D3: the wake ends by reading the joined tab back from storage, so
+      // the room's next `page` event has an answer that is the record's and not a
+      // sleeping worker's guess. A worker woken with no joined tab follows
+      // nothing at all.
+      await refreshJoinedTab(tabDeps())
     } finally {
       restoring = null
     }
@@ -687,6 +713,15 @@ export const CONTENT_SCRIPT_FILE = 'content.js'
 export const SCRIPT_NOT_REGISTERED =
   'That site was granted, but the add-on could not switch itself on for it. Press Join again.'
 
+/**
+ * T261: the site is on, but the tab that was already showing it did not take the
+ * one injection this join makes - so the room is joined and no panel is drawn
+ * until the page is loaded again. Said in words, because the alternative is a
+ * join that looks like it worked and shows nothing.
+ */
+export const SCRIPT_NOT_INJECTED =
+  'The room is joined, but this tab would not take the add-on\'s panel; reload the page to see the room.'
+
 /** A verb that names no tab at all - the card could not read its own tab's id. */
 export const NO_TAB_SENTENCE = 'The add-on could not tell which tab this card belongs to.'
 
@@ -704,10 +739,21 @@ export interface DynamicScript {
   persistAcrossSessions: boolean
 }
 
-/** The bits of `chrome.scripting` this file uses (T257, D1's `scripting` permission). */
+/**
+ * One injection, as `chrome.scripting.executeScript` takes it (T261): the tab the
+ * join belongs to, every frame it has, and the one file the registration names
+ * (`CONTENT_SCRIPT_FILE`) - never a second copy of the content script.
+ */
+export interface Injection {
+  target: { tabId: number; allFrames: boolean }
+  files: string[]
+}
+
+/** The bits of `chrome.scripting` this file uses (T257's registration, T261's one injection). */
 export interface ScriptingLike {
   registerContentScripts(scripts: DynamicScript[]): Promise<void> | void
   unregisterContentScripts(filter?: { ids?: string[] }): Promise<void> | void
+  executeScript?(injection: Injection): Promise<unknown> | void
 }
 
 /** `chrome.permissions.onAdded`'s argument: what a person just granted (D2). */
@@ -845,11 +891,13 @@ export interface JoinDone {
  * already granted - the card cannot be the one that decides, because Chrome
  * closes it the moment its own prompt is answered.
  *
- * It does three things and in this order: put the site's content script in place
+ * It does four things and in this order: put the site's content script in place
  * (one id, so a second join for the same site replaces the first), clear the
- * pending record, and record the joined tab. A register that fails is said in
- * words rather than swallowed, and leaves no joined tab behind - the person
- * presses Join once more, which is a fresh pending record and another try.
+ * pending record, record the joined tab, and inject that tab's current document
+ * once - a tab already on the room's page would otherwise wait for a reload, and
+ * a tab the record already names is skipped so no document is booted twice. A register that fails is said in words rather than swallowed, and
+ * leaves no joined tab behind - the person presses Join once more, which is a
+ * fresh pending record and another try.
  */
 export async function completeJoin(deps: TabDeps, granted: readonly string[]): Promise<JoinDone> {
   const pending = pendingJoinOf(await deps.session.get(PENDING_JOIN_KEY))
@@ -871,14 +919,32 @@ export async function completeJoin(deps: TabDeps, granted: readonly string[]): P
     return { ok: false, sentence: failure, joined: null }
   }
   const joined: JoinedTab = { tabId: pending.tabId, sitePattern: reading.pattern }
+  // T261: one injection per tab, never one per press. A record that already names
+  // this tab is a tab whose document was injected by the join that wrote it (or
+  // loaded after the registration): booting the content script a second time in
+  // one document would be a second panel's worth of listeners.
+  const previous = joinedTabOf(await deps.session.get(JOINED_TAB_KEY))
   await deps.session.set(JOINED_TAB_KEY, joined)
   joinedTabId = joined.tabId
+  // T261: the registration reaches only documents loaded after it, and the tab a
+  // person joins from is often already on the room's page. That one document is
+  // injected here; a document loaded later is the registration's.
+  const notInjected =
+    previous !== null && previous.tabId === joined.tabId ? null : await injectInto(deps.scripting, joined.tabId)
+  if (notInjected !== null) {
+    // The join itself stands - the room, the registration and the joined tab are
+    // all in place - so this is a sentence beside a room that is joined, not a
+    // failed join.
+    view = { ...view, sentence: notInjected }
+    publish()
+  }
   // §10.3 / T218: the room's page may have been announced while this join was
   // still waiting for its grant - the `welcome` arrives long before a person
   // answers a prompt. The tab that is the room's now gets the page the room is
-  // on, which is the whole point of the card's Join.
-  if (roomPage !== null) void followTabs(roomPage, tabsToFollow(), tabsApi(), sentTo)
-  return { ok: true, joined }
+  // on, which is the whole point of the card's Join. T261: read from storage as
+  // it is followed, not from what this worker remembers.
+  if (roomPage !== null) void followRoomPage(roomPage, deps)
+  return notInjected === null ? { ok: true, joined } : { ok: true, joined, sentence: notInjected }
 }
 
 /**
@@ -923,6 +989,32 @@ async function switchSiteOn(scripting: ScriptingLike | null, pattern: string): P
     const reason = error instanceof Error ? error.message : String(error)
     console.warn(`wp-addon: registerContentScripts failed: ${reason}`)
     return SCRIPT_NOT_REGISTERED
+  }
+}
+
+/**
+ * Put the content script into the joined tab's **current** document, once
+ * (T261). A dynamic registration only reaches documents loaded after it, and the
+ * tab a person joins from may already be sitting on the room's page - so without
+ * this the room is joined, the panel never appears, and only a reload shows it.
+ *
+ * One injection, one file: the same `CONTENT_SCRIPT_FILE` the registration names,
+ * every frame of that tab. No document **load** ever injects - a document the
+ * registration reached is never handed a second copy of the script - and
+ * `completeJoin` skips the call altogether for a tab the record already names.
+ *
+ * Returns the sentence to show, or null when the document took it.
+ */
+async function injectInto(scripting: ScriptingLike | null, tabId: number): Promise<string | null> {
+  if (scripting === null || typeof scripting.executeScript !== 'function') return SCRIPT_NOT_INJECTED
+  const injection: Injection = { target: { tabId, allFrames: true }, files: [CONTENT_SCRIPT_FILE] }
+  try {
+    await scripting.executeScript(injection)
+    return null
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    console.warn(`wp-addon: executeScript failed: ${reason}`)
+    return SCRIPT_NOT_INJECTED
   }
 }
 
@@ -981,7 +1073,10 @@ export async function handleTabRequest(
     // means no `onAdded`: the join finishes here instead of waiting for it.
     if ((await hasSite(deps.permissions, reading.pattern)).kind === 'held') {
       const done = await completeJoin(deps, [reading.pattern])
-      return done.ok ? { ok: true } : { ok: false, sentence: done.sentence }
+      // T261: a join that stands but whose one injection was refused keeps its
+      // `ok` and carries the sentence, so the card can show it.
+      if (done.ok && done.sentence === undefined) return { ok: true }
+      return { ok: done.ok, sentence: done.sentence }
     }
     return { ok: true }
   }

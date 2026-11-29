@@ -40,14 +40,18 @@ import {
   completeJoin,
   CONTENT_SCRIPT_ID,
   endRoom,
+  followRoomPage,
   handleTabRequest,
+  SCRIPT_NOT_INJECTED,
   SCRIPT_NOT_REGISTERED,
   storedRoom,
   tabIsJoined,
   type DynamicScript,
+  type Injection,
   type RoomControl,
   type ScriptingLike,
   type TabDeps,
+  type TabsLike,
 } from '../../extension/src/background.ts'
 import type { PermissionsLike } from '../../extension/src/permission.ts'
 import { emptyView, isJoinTarget, isTabRequest, isViewMessage, viewMessage } from '../../extension/src/bridge.ts'
@@ -558,8 +562,12 @@ class Area {
 class FakeScripting implements ScriptingLike {
   readonly registered: DynamicScript[] = []
   readonly unregistered: string[] = []
+  /** T261: every `executeScript`, in order - the one a Join makes into the tab. */
+  readonly injected: Injection[] = []
   /** What Chrome does when the site will not take a content script. */
   refuse = false
+  /** T261: what Chrome does when a tab's document will not take the injection. */
+  refuseInjection = false
 
   registerContentScripts(scripts: DynamicScript[]): void {
     if (this.refuse) throw new Error('Cannot access contents of the page')
@@ -577,6 +585,11 @@ class FakeScripting implements ScriptingLike {
       if (at === -1) throw new Error(`Nonexistent script ID '${id}'`)
       this.registered.splice(at, 1)
     }
+  }
+
+  executeScript(injection: Injection): void {
+    if (this.refuseInjection) throw new Error('Cannot access contents of the page')
+    this.injected.push(injection)
   }
 }
 
@@ -615,6 +628,27 @@ class FakeRoom implements RoomControl {
     this.leaves += 1
     // The real one, so "the room is cleared" is the seat going with it.
     endRoom(local)
+  }
+}
+
+/** `chrome.tabs`, as the background uses it: an address per tab, and every move recorded (T261). */
+class RecordingTabs implements TabsLike {
+  readonly here: Record<number, string>
+  readonly updated: Array<{ tabId: number; url: string }> = []
+
+  constructor(here: Record<number, string>) {
+    this.here = here
+  }
+
+  async get(tabId: number): Promise<{ url?: string } | undefined> {
+    const url = this.here[tabId]
+    return url === undefined ? undefined : { url }
+  }
+
+  async update(tabId: number, properties: { url: string }): Promise<unknown> {
+    this.updated.push({ tabId, url: properties.url })
+    this.here[tabId] = properties.url
+    return undefined
   }
 }
 
@@ -668,6 +702,11 @@ test('the joined tab is the room\'s, read from storage before and after a wake (
   assert.equal(done.ok, true)
   assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
   assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false, 'the pending join is cleared, not left behind')
+  // T261: the tab that is already on the room's page is handed the panel now,
+  // once, with the same file the registration names.
+  assert.deepEqual(rig.scripting.injected, [
+    { target: { tabId: 7, allFrames: true }, files: ['content.js'] },
+  ])
 
   assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 7 }, rig.deps, rig.room), {
     ok: true,
@@ -854,4 +893,100 @@ test('a join never depends on a live port: the request alone carries the tab (T2
   })
   assert.equal(rig.room.joins.length, 0, 'and no room is joined on a verb that cannot say whose it is')
   assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+})
+
+/* -------------------------------------------------------------------------- *
+ * T261 / D3: the boundary is the stored tab, everywhere.
+ *
+ * Two faults the phase review found, both a tab that was never joined treated as
+ * though it were: a Join into a tab already sitting on the room's page left no
+ * panel (a dynamic registration only reaches documents loaded after it), and the
+ * room's `page` event followed every tab holding a port when the worker did not
+ * know the joined tab - which a woken worker never does.
+ * -------------------------------------------------------------------------- */
+
+/** A page the room can move a tab to, and one it is nowhere near. */
+const ROOM_PAGE = 'https://fixture.test/watch?v=1'
+const ELSEWHERE = 'https://fixture.test/elsewhere'
+
+test('a join into a tab already on the room\'s page injects once, there, every frame (T261)', async () => {
+  const rig = tabRig()
+  // The browser already holds the site, so no prompt and no `onAdded`: the join
+  // finishes on the verb itself.
+  rig.sites.request({ origins: [SITE] })
+  const tabs = new RecordingTabs({ 4: ROOM_PAGE, 8: ELSEWHERE })
+
+  assert.deepEqual(
+    await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 4 }, rig.deps, rig.room),
+    { ok: true },
+  )
+  // One injection: the joined tab, every frame, and the very file the
+  // registration names - never a second copy of the content script.
+  assert.deepEqual(rig.scripting.injected, [
+    { target: { tabId: 4, allFrames: true }, files: ['content.js'] },
+  ])
+  assert.deepEqual(rig.scripting.registered.map((one) => one.js), [['content.js']])
+
+  // A later page event - a document loading into that tab - is the
+  // registration's, never another injection.
+  await followRoomPage(ROOM_PAGE, rig.deps, tabs, new Map())
+  assert.equal(rig.scripting.injected.length, 1, 'a second load is served by the registration')
+  assert.deepEqual(tabs.updated, [], 'the joined tab is already on the room\'s page')
+})
+
+test('an injection the tab refuses is one sentence, not a silent no-op (T261)', async () => {
+  const rig = tabRig()
+  rig.scripting.refuseInjection = true
+
+  // The join waiting on the browser's own prompt, finished by the grant the
+  // prompt answers. The room, the site and the joined tab all stand: what failed
+  // is the one injection into the document that was already there.
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 5 }, rig.deps, rig.room)
+  const done = await completeJoin(rig.deps, [SITE])
+  assert.equal(done.ok, true)
+  assert.equal(done.sentence, SCRIPT_NOT_INJECTED)
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 5, sitePattern: SITE })
+
+  // A site the browser now holds finishes on the verb, and the card is told the
+  // same sentence there rather than a join that silently shows nothing.
+  rig.sites.request({ origins: [SITE] })
+  assert.deepEqual(
+    await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 6 }, rig.deps, rig.room),
+    { ok: true, sentence: SCRIPT_NOT_INJECTED },
+  )
+  assert.equal(SCRIPT_NOT_INJECTED.includes('\n'), false, 'one sentence, and it is the one the view carries')
+  assert.equal(rig.scripting.injected.length, 0, 'nothing was injected, and nothing pretends it was')
+
+  // And a record that already names the tab is not injected a second time: one
+  // injection per tab, not one per press of Join.
+  assert.deepEqual(
+    await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 6 }, rig.deps, rig.room),
+    { ok: true },
+  )
+  assert.equal(rig.scripting.injected.length, 0, 'a tab the record already names is not injected again')
+})
+
+test('after leave, a page event navigates neither the old joined tab nor a tab holding a port (T261)', async () => {
+  const rig = tabRig()
+  rig.sites.request({ origins: [SITE] })
+  const tabs = new RecordingTabs({ 7: ELSEWHERE, 8: ELSEWHERE })
+
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  // The room's page arrives: the joined tab goes there, and only the joined tab -
+  // tab 8 is the tab this worker has a port in, and it stays where it is.
+  await followRoomPage(ROOM_PAGE, rig.deps, tabs, new Map())
+  assert.deepEqual(tabs.updated.map((one) => one.tabId), [7])
+
+  // Leave: the room, the record and the registration are gone.
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), false)
+
+  // The page event after it: with no joined record nothing is followed, so a tab
+  // that still holds a port is not navigated by a later page.
+  const after = new RecordingTabs({ 7: ELSEWHERE, 8: ELSEWHERE })
+  await followRoomPage(ROOM_PAGE, rig.deps, after, new Map())
+  assert.deepEqual(after.updated, [])
 })
