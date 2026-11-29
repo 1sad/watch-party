@@ -1,33 +1,34 @@
 /**
- * Ticket 205: one body of code, two manifests.
+ * Ticket 255: both manifests ask for nothing until a person grants a site.
  *
- * D8 is why this file exists at all: the Chrome half is loaded into a real
- * browser and proved there, but Firefox is only installed at the gate, because
- * a signed `.xpi` costs the owner's Mozilla account first. So in this session
- * the Firefox manifest's existence and shape are checked here and nowhere else.
+ * T205 wrote the first version of these checks, when the add-on declared
+ * `<all_urls>` and a `document_start` content script on every page. ADR-065 and
+ * the phase's D1 reverse that: the manifests declare no host permission and no
+ * content script, so a fresh install touches no page at all, and the one site
+ * access is the optional grant the toolbar card asks for when a person presses
+ * Join (D2).
  *
- * The two manifests are meant to be identical except the background block and
- * the Gecko id (spec section 10.5), and the safety claim is that the add-on
- * asks for `<all_urls>` and `storage` and nothing else, and sends no request in
- * this ticket. Each of those is an assertion below rather than a memory.
+ * The two manifests are still meant to be identical except three things - the
+ * background block, the Gecko keys and the optional-grant key - and this file is
+ * where that difference is named rather than assumed, because the Firefox half
+ * is unit-checked only (phase 8's D8) and a key that browser rejects would first
+ * show up at the owner's gate.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 
 type Manifest = {
   manifest_version: number
   name: string
   version: string
+  description?: string
   permissions?: string[]
+  optional_host_permissions?: string[]
+  optional_permissions?: string[]
   host_permissions?: string[]
-  content_scripts?: Array<{
-    matches?: string[]
-    js?: string[]
-    all_frames?: boolean
-    run_at?: string
-    match_about_blank?: boolean
-  }>
+  content_scripts?: unknown[]
+  action?: { default_popup?: string; default_title?: string }
   background?: { service_worker?: string; scripts?: string[] }
   browser_specific_settings?: { gecko?: { id?: string; strict_min_version?: string } }
 }
@@ -52,41 +53,101 @@ test('the two manifests describe the same add-on', () => {
     chrome.permissions,
     'the two manifests must ask for the same permissions',
   )
+})
+
+test('the safety line: no host permission and no content script, in either manifest', () => {
+  // D1 and Accept's first box: a fresh install touches no page. `host_permissions`
+  // (static host access) and `content_scripts` (declarative injection) are the two
+  // keys that would make it read pages nobody asked about, so their absence - the
+  // key itself, not an empty value - is the assertion. Dropping it and adding it
+  // back empty is not a way round this.
+  for (const [which, manifest] of [['Chrome', chrome], ['Firefox', firefox]] as const) {
+    assert.equal('host_permissions' in manifest, false, `${which} must declare no host_permissions`)
+    assert.equal('content_scripts' in manifest, false, `${which} must declare no content_scripts`)
+  }
+})
+
+test('permissions are storage and scripting, and nothing else', () => {
+  // `storage` is the seat's one home (section 10.2); `scripting` is what registers
+  // the joined tab's script after the person grants that site (D2, D3). A third
+  // entry is a decision, and it belongs to a ticket that argues for it.
+  assert.deepEqual(chrome.permissions, ['storage', 'scripting'], 'permissions must be exactly ["storage", "scripting"]')
+  assert.deepEqual(firefox.permissions, ['storage', 'scripting'], 'permissions must be exactly ["storage", "scripting"]')
+})
+
+test("the optional grant is each browser's own key: optional_host_permissions vs optional_permissions", () => {
+  // Chrome: this is the key a site is asked for in, one press at a time.
+  // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/optional_host_permissions
   assert.deepEqual(
-    firefox.host_permissions,
-    chrome.host_permissions,
-    'the two manifests must ask for the same host permissions',
+    chrome.optional_host_permissions,
+    ['<all_urls>'],
+    'Chrome must offer <all_urls> as the optional host grant',
+  )
+  assert.equal(
+    'optional_permissions' in chrome,
+    false,
+    'Chrome must not carry the Firefox key - it has optional_host_permissions',
+  )
+
+  // Firefox 121 has no `optional_host_permissions` (that key arrived in 128), so
+  // its grant lives in `optional_permissions`, which still accepts host patterns
+  // in MV3. Same permission, different key: the two manifests are not identical.
+  // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/optional_permissions
+  assert.deepEqual(
+    firefox.optional_permissions,
+    ['<all_urls>'],
+    'Firefox must offer <all_urls> as the optional host grant',
+  )
+  assert.equal(
+    'optional_host_permissions' in firefox,
+    false,
+    'Firefox 121 has no optional_host_permissions key - it arrived in 128',
   )
 })
 
-test('the add-on asks for <all_urls> and storage and nothing else', () => {
-  // The safety line in the ticket: two permissions, that is the whole list.
-  // A third one is a decision, and it belongs to a ticket that argues for it.
-  assert.deepEqual(chrome.permissions, ['storage'], 'permissions must be exactly ["storage"]')
-  assert.deepEqual(chrome.host_permissions, ['<all_urls>'], 'host_permissions must be exactly ["<all_urls>"]')
+test('the two manifests are identical except the background block, the Gecko keys and the optional-grant key', () => {
+  // The three known differences, removed here so anything else that drifts apart
+  // shows up as a failure instead of a puzzle at the gate.
+  function shared(manifest: Manifest): Manifest {
+    const copy: Manifest = { ...manifest }
+    delete copy.optional_host_permissions
+    delete copy.optional_permissions
+    delete copy.background
+    delete copy.browser_specific_settings
+    return copy
+  }
+
+  assert.deepEqual(
+    shared(firefox),
+    shared(chrome),
+    'the two manifests must differ only in background, the Gecko keys and the optional-grant key',
+  )
 })
 
-test('the content script runs in every frame, at document_start, on every page', () => {
+test("the toolbar card's page is a file the build writes", () => {
+  // T254: `npm run addon` copies the card's page beside the bundles and refuses
+  // the build when it is missing (scripts/build-addon.mjs's CARD). Pointing
+  // `default_popup` at that same name is the whole of the card's address, so a
+  // renamed page would otherwise be a popup that opens nothing.
+  const page = 'popup.html'
+  assert.match(
+    readFileSync(new URL('../../scripts/build-addon.mjs', import.meta.url), 'utf8'),
+    /CARD = 'popup\.html'/,
+    `scripts/build-addon.mjs must build ${page}`,
+  )
+  assert.equal(
+    existsSync(new URL(`../../extension/${page}`, import.meta.url)),
+    true,
+    `extension/${page} must exist - it is the page the build copies`,
+  )
   for (const [which, manifest] of [['Chrome', chrome], ['Firefox', firefox]] as const) {
-    const script = manifest.content_scripts?.[0]
-    assert.ok(script, `${which} must carry one content_scripts entry`)
-    assert.deepEqual(script.matches, ['<all_urls>'], `${which}'s content script must match <all_urls>`)
-    assert.deepEqual(script.js, ['content.js'], `${which}'s content script must be content.js`)
-    // D4: every frame runs the bridge, so a film inside an iframe is reachable.
-    assert.equal(script.all_frames, true, `${which}'s content script must run in all frames`)
-    // T211b: `document_start` is what puts the panel's window-capture key guard
-    // ahead of the page's own window-capture shortcut listener. Listener order
-    // within one target is registration order, so an idle script would be
-    // second and the fixture's window-capture row would fill with the panel's
-    // typing. The panel itself still waits for `documentElement`.
-    assert.equal(script.run_at, 'document_start', `${which}'s content script must run at document_start`)
-    // Deliberately absent (spec section 10's sketch still lists it): an
-    // about:blank frame has no film, so injecting into one gains nothing.
+    assert.equal(manifest.action?.default_popup, page, `${which}'s toolbar button must open ${page}`)
     assert.equal(
-      'match_about_blank' in script,
-      false,
-      `${which}'s content script must not ask for match_about_blank`,
+      typeof manifest.action?.default_title,
+      'string',
+      `${which}'s action must carry a default_title for the toolbar button`,
     )
+    assert.notEqual(manifest.action?.default_title, '', `${which}'s default_title must not be empty`)
   }
 })
 
@@ -161,4 +222,3 @@ test('the add-on dials the pasted room and fetches nothing else', () => {
   assert.equal(/new WebSocket\(/.test(addonCode('background.ts')), false, 'background.ts dials through room.ts')
   assert.equal(/new WebSocket\(/.test(addonCode('content.ts')), false, 'content.ts holds no socket')
 })
-
