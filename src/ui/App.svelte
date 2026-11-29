@@ -85,15 +85,21 @@
   import {
     PEER_ALLOW_WAIT_MS,
     dismissNotice,
+    loadFailedSentence,
+    noLoadFailed,
     noPeerLine,
+    noteLoadFailed,
     notePeerBlocked,
+    pageLoaded,
     peerAllowAnswered,
     peerAllowAsked,
     peerLineSentence,
     raiseNotice,
     reapNotices,
     refusalNotice,
+    settleLoadFailure,
     settlePeerLine,
+    type LoadFailedState,
     type Notice,
     type PeerLinePhase,
     type PeerLineState,
@@ -311,6 +317,14 @@
    * can hold it. Nothing of this is chat.
    */
   let peer = $state<PeerLineState>(noPeerLine())
+
+  /**
+   * T241b / §14: the failed load's line, in the same bar slot and under the same
+   * rule - the host says one report per address (T241), the page decides when the
+   * line goes (`ui/notices.ts`). It names the address and the reason, and carries
+   * the one way out: T241's `openInBrowser`. None of this is chat.
+   */
+  let loadFailed = $state<LoadFailedState>(noLoadFailed())
 
   /**
    * T03c: the room's committed page, as `welcome` or the last `pageCommitted`
@@ -1827,6 +1841,24 @@
       return
     }
 
+    if (kind === 'siteLoadFailed') {
+      // T241b: T241's one report per address, naming the address the person
+      // asked for and the engine's reason. The page decides how often that is
+      // worth saying, exactly as it does for a popup and a block.
+      const url = (message as { url?: unknown }).url
+      const error = (message as { error?: unknown }).error
+      const status = (message as { status?: unknown }).status
+      const nav = (message as { nav?: unknown }).nav
+      if (typeof url !== 'string' || url.length === 0) return
+      noteLoadFailedReport(
+        url,
+        typeof error === 'string' ? error : '',
+        typeof status === 'number' ? status : 0,
+        typeof nav === 'number' ? nav : 0,
+      )
+      return
+    }
+
     if (kind === 'failed') {
       const sentence = (message as { sentence?: unknown }).sentence
       refusePick(typeof sentence === 'string' ? sentence : 'The app could not read the file it chose.')
@@ -2684,6 +2716,11 @@
     const side = siteAfterPreview(roomPage)
     if (side.kind === 'show') moveSiteView(side.page)
     else hideSiteView()
+    // T241b: the site view is being taken off the address that failed - back to
+    // the room's page, or away for a file - so the line about it goes. The room's
+    // page does not change here, which is why the tick alone cannot see this.
+    const next = pageLoaded(loadFailed, side.kind === 'show' ? side.page : null)
+    if (next !== loadFailed) loadFailed = next
   }
 
   /**
@@ -2805,6 +2842,43 @@
     if (phase === 'refused') return 'Try again'
     if (phase === 'waiting') return 'Ask again'
     return 'Allow this site'
+  }
+
+  /**
+   * T241b / §14: one failed load, recorded in the bar's notice slot. `roomPage`
+   * is what the line is raised against - the page the site view was on before the
+   * address that failed - so the commit of that address is not mistaken for a
+   * page that loaded (the end rule is `ui/notices.ts`). The same address again
+   * comes back as the same state object and leaves the line exactly where it is.
+   */
+  function noteLoadFailedReport(url: string, error: string, status: number, nav: number): void {
+    const next = noteLoadFailed(loadFailed, { url, error, status, nav }, roomPage)
+    if (next === loadFailed) return
+    loadFailed = next
+    if (dev) console.info(`[page] load failed url=${url} error=${error} status=${status}`)
+  }
+
+  /**
+   * T241b: the line's end. A page the room moves to that is neither the address
+   * that failed nor the one it was raised against is a page that loaded, so the
+   * line goes and the error it named is no longer what the site view shows. A
+   * room that went to a file has no site view left, so that clears it too.
+   */
+  $effect(() => {
+    const page = roomPage
+    const line = loadFailed.line
+    if (line !== null && page !== line.url && page !== line.page) {
+      loadFailed = settleLoadFailure(loadFailed, page)
+    }
+  })
+
+  /** T241's way out: the host opens the address in the person's own browser and
+   *  nothing else changes - the site view, the room and this line all stay. */
+  function openFailedLoadInBrowser(): void {
+    const line = loadFailed.line
+    if (line === null) return
+    postToHost({ kind: 'openInBrowser', url: line.url })
+    if (dev) console.info(`[page] open in browser url=${line.url}`)
   }
 
   // T232b: the wait's end is the claim's end, not the line's. After it the line
@@ -3110,6 +3184,24 @@
           onclick={allowPeerSite}
         >
           {peerButtonLabel(peer.line.phase)}
+        </button>
+      </p>
+    {/if}
+    {#if loadFailed.line !== null}
+      <!-- T241b / §14: the address that would not load, the engine's reason, and
+           the one way out T241 gives the host. In the bar's notice slot, not the
+           chat: it is this window's own view, and the line names the address so a
+           person can see which paste failed. Nothing else - no retry, no second
+           button, no settings (ADR-026's rescue is v2). -->
+      <p class="bar-failed" role="status" data-load-failed-line>
+        <span class="failed-text">{loadFailedSentence(loadFailed.line)}</span>
+        <button
+          type="button"
+          class="failed-open"
+          data-open-in-browser
+          onclick={openFailedLoadInBrowser}
+        >
+          Open in your normal browser
         </button>
       </p>
     {/if}
@@ -3950,6 +4042,31 @@
   .bar-peer .peer-allow:disabled {
     opacity: 0.6;
     cursor: default;
+  }
+
+  /* T241b / §14: the failed-load line, in the peer line's own quiet grey because
+     it is information with one way out, not a refusal. The sentence takes the
+     room the button does not, so the address stays whole in a 380 px column. */
+  .bar-failed {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0;
+    font-size: 0.8rem;
+    line-height: 1.25;
+    color: #c9ccd8;
+  }
+
+  .failed-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .bar-failed .failed-open {
+    flex: 0 0 auto;
+    padding: 0.2rem 0.6rem;
+    font-size: 0.8rem;
   }
 
   /* T03c: the countdown row — the committed address on the left, the seconds and

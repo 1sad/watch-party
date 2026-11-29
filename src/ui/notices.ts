@@ -177,6 +177,129 @@ export function peerLineSentence(line: PeerLine): string {
   return peerSentence(line.site)
 }
 
+/**
+ * T241b, spec §14's "The page cannot load at all" row: the site view's own line -
+ * the address that would not load and the reason the engine gave, with one way
+ * out, "Open in your normal browser". T241 keeps the host's side (one report per
+ * address, `{kind:'siteLoadFailed',url,error,status,nav}`, and it opens the
+ * address on `{kind:'openInBrowser',url}`); the page draws, as T232's split does.
+ *
+ * It is not a `Notice`: a notice ends on a timer or a condition, and always
+ * carries a Dismiss - but dismissing this line would take away the only way out
+ * of a dead address, so its one action is the way out itself. It keeps its own
+ * small state instead, the arrangement the peer line above established: a pure
+ * fold the page calls, and the same state object back when the news is not new,
+ * so a retry of the same address is still one line.
+ *
+ * The end here is the one a picture cannot check twice: **the site view is no
+ * longer on the failed address**. The page has no word from the host about a
+ * load that worked, so the fold is given the room's page on every tick: the line
+ * stays while that page is the address that failed **or** the page the report was
+ * raised against (the failed navigation is the person's own preview, so it
+ * completes while the room is still on the previous page - the commit that
+ * follows must not take the line away), and goes the first tick the room is on
+ * any other page. That is what "loading a good page afterwards" looks like from
+ * here, and a room that has gone to a file (`null`) has no site view left to
+ * show the error.
+ */
+export interface SiteLoadFailedEvent {
+  /** The address the person asked for, as the host remembered it. */
+  url: string
+  /** The engine's own word for why (`ConnectionRefused`, `HostNameNotResolved`). */
+  error: string
+  /** The engine's HTTP status, `0` when the load never answered. */
+  status: number
+  /** The host's count of site-view navigations, so a line can name its own. */
+  nav: number
+}
+
+/** The failed load as it is shown: the address, why, and the page it was raised against. */
+export interface LoadFailedLine {
+  url: string
+  error: string
+  status: number
+  nav: number
+  /** The room's page when the report arrived; the line stays while the room is still on it. */
+  page: string | null
+}
+
+/** What the app view knows about failed loads: what it already said, and the line up now. */
+export interface LoadFailedState {
+  /** Addresses this run has already said would not load, so a retry says nothing more. */
+  said: string[]
+  /** The line on screen, or `null` between failures. */
+  line: LoadFailedLine | null
+}
+
+/** Nothing failed yet: the state a window starts in. */
+export function noLoadFailed(): LoadFailedState {
+  return { said: [], line: null }
+}
+
+/**
+ * One failed load folded into the state. `page` is the room's page at the moment
+ * the report arrived - the page the site view was showing before the address that
+ * failed. The same object comes back for an address already said, so a retry and
+ * the host's own repeat are still one line.
+ */
+export function noteLoadFailed(
+  state: LoadFailedState,
+  event: SiteLoadFailedEvent,
+  page: string | null,
+): LoadFailedState {
+  if (event.url.length === 0 || state.said.includes(event.url)) return state
+  return {
+    said: [...state.said, event.url],
+    line: { url: event.url, error: event.error, status: event.status, nav: event.nav, page },
+  }
+}
+
+/**
+ * One tick of the line's life: it goes the first time the room is on a page that
+ * is neither the address that failed nor the page it was raised against. A room
+ * still on the failed address keeps the line - that is what the person is looking
+ * at - and the commit of the failed address itself is not a page that loaded.
+ */
+export function settleLoadFailure(state: LoadFailedState, page: string | null): LoadFailedState {
+  const line = state.line
+  if (line === null || page === line.url || page === line.page) return state
+  return { ...state, line: null }
+}
+
+/**
+ * The other half of "a page loads": the site view is *sent* somewhere else while
+ * the room's page stays put - Cancel takes it back to the committed page, the
+ * put-back returns it there, T26 hides it for a file - so the tick above cannot
+ * see it. `address` is where the site view is going, `null` when it is taken
+ * away; either way the line about the address that failed goes, unless that is
+ * the address being loaded again (its own retry, which the host does not repeat).
+ */
+export function pageLoaded(state: LoadFailedState, address: string | null): LoadFailedState {
+  const line = state.line
+  if (line === null || address === line.url) return state
+  return { ...state, line: null }
+}
+
+/**
+ * §14's sentence, with the address first and the engine's reason after it. The
+ * HTTP status is added when the engine gave one, because "HTTP 404" is a reason a
+ * person can act on and the engine's own name for it is not. `Unknown` is the
+ * engine's word for having none (measured: `127.0.0.1:59999/` completes as
+ * `error=Unknown status=0`), so the line says that rather than showing a person a
+ * status name that tells them nothing.
+ */
+export function loadFailedSentence(line: LoadFailedLine): string {
+  const reason =
+    line.status > 0
+      ? line.error.length > 0
+        ? `${line.error} (HTTP ${line.status})`
+        : `HTTP ${line.status}`
+      : line.error.length > 0 && line.error !== 'Unknown'
+        ? line.error
+        : 'the browser engine gave no reason'
+  return `This window could not load ${line.url}: ${reason}.`
+}
+
 /** One line between the messages and the input. */
 export interface Notice {
   /** Stable name for this line (`mute`, `flood`, `align`, `putback`): raising
