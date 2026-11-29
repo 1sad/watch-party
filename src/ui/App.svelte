@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte'
+  import { onDestroy, onMount, untrack } from 'svelte'
 
   import {
     ERROR_SENTENCES,
@@ -38,6 +38,17 @@
   import { siteViewAddress, youtubeVideoId, isYouTubeEmbedAddress } from '../shared/youtube.ts'
   import { previewHolds, type PendingPreview } from './preview.ts'
   import { PRESS_PLAY_BUTTON, gateWaitingLine, pictureFor, pressPlaySentence } from './picture-area.ts'
+  import {
+    arrived,
+    initialFacts,
+    layoutCookie,
+    layoutFromCookie,
+    otherLayout,
+    panelVisible,
+    woke,
+    type CinemaFacts,
+    type Layout,
+  } from './cinema.ts'
   import { EMBED_POLL_MS, createEmbedSite, embedFrameOf, type EmbedSite } from '../shared/embed-site.ts'
   import {
     closeOutcome,
@@ -477,6 +488,77 @@
    * picture (the narrow dock that makes it narrow is ticket 107).
    */
   let panel = $state<string | null>(null)
+
+  /**
+   * T235 / R28: the two ways to watch, and the fade. `cinemaOffered` is the
+   * page's own picture - a file's (R11, ADR-038) - because the site view's own
+   * dock is the workspace's (ticket 236), and a page the host docked as the chat
+   * column draws no picture at all (T99). Nothing about this choice reaches the
+   * room: it is this member's, kept where ADR-062 says.
+   */
+  const cinemaOffered = $derived(media !== null && panel !== 'chat')
+
+  /**
+   * ADR-062: the choice is kept in a cookie on the app's own host - `wp_layout`,
+   * beside ADR-053's seat - because the page's origin dies with the sidecar's
+   * port and this has to survive a run. A browser that refuses the cookie leaves
+   * the column, which is R28's default.
+   */
+  let layout = $state<Layout>(layoutFromCookie(document.cookie))
+  const cinemaMode = $derived(layout === 'cinema' && cinemaOffered)
+
+  /** The fade's facts (T235): the pin, the last wake, the last message. */
+  let facts = $state<CinemaFacts>(initialFacts(performance.now()))
+  /** Whether cinema's floating panel is on screen. R28: it fades, it comes back. */
+  let cinemaVisible = $state(true)
+
+  /** How often the fade is re-read while cinema is up. Cheap, and invisible. */
+  const CINEMA_TICK_MS = 100
+
+  /** The fade's clock, in the one shape `cinema.ts` reads. */
+  function cinemaClock(): number {
+    return performance.now()
+  }
+
+  /** The toggle, both ways, remembered (R28, ADR-062). */
+  function toggleCinema(): void {
+    layout = otherLayout(layout)
+    document.cookie = layoutCookie(layout)
+    // The press that brings cinema in arms the panel: it arrives whole and
+    // earns its own idle period, rather than fading under the person's hand.
+    if (layout === 'cinema') {
+      facts = woke(facts, cinemaClock())
+      cinemaVisible = true
+    }
+  }
+
+  /** R28: any pointer movement or keypress brings the panel back. */
+  function wakePanel(): void {
+    if (!cinemaMode) return
+    facts = woke(facts, cinemaClock())
+    cinemaVisible = true
+  }
+
+  /** R28: the pin holds the panel up; unpinning lets it fade from this press. */
+  function togglePin(): void {
+    facts = { ...facts, pinned: !facts.pinned, lastActivity: cinemaClock() }
+    cinemaVisible = panelVisible(facts, cinemaClock())
+  }
+
+  /**
+   * The fade's one tick. The instant is read outside the effect's dependencies,
+   * so a pointer moving ten times a second does not restart the interval: the
+   * facts are the page's, the timer is one. `cinema.ts` owns the arithmetic and
+   * the numbers; this effect only asks it again.
+   */
+  $effect(() => {
+    if (!cinemaMode) return
+    cinemaVisible = untrack(() => panelVisible(facts, cinemaClock()))
+    const tick = setInterval(() => {
+      cinemaVisible = untrack(() => panelVisible(facts, cinemaClock()))
+    }, CINEMA_TICK_MS)
+    return () => clearInterval(tick)
+  })
 
   /** T95: Start a room enters the room that is already live; it creates nothing. */
   function enterRoom(): void {
@@ -1274,6 +1356,10 @@
       const stick = pinned
       chat = [...chat, frame]
       if (frame.kind === 'user') chatAccepted += 1
+      // T235 / R28: a new line shows cinema's panel for its own short stretch,
+      // whether or not the pointer has moved. A `welcome`'s history is not a
+      // message arriving: only here does the log grow while the page is up.
+      facts = arrived(facts, cinemaClock())
       followNewest(stick)
     } else if (frame.type === 'pong') {
       // §6.1: t0 is ours (echoed untouched), t1/t2 the authority's, t3 this
@@ -2838,6 +2924,11 @@
   })
 </script>
 
+<!-- T235 / R28: the panel's two wakes, on the window so they reach it wherever
+     the pointer is - over the picture, over the panel, or nowhere - and from a
+     keypress wherever focus is. `cinema.ts` decides what they mean. -->
+<svelte:window onpointermove={wakePanel} onkeydown={wakePanel} />
+
 {#if showAddressBar}
   <!-- T03b: R29's address bar, the page's own element drawn inside the app view
        (ADR-047). The host reserves no strip above the site view and owns no
@@ -3055,7 +3146,7 @@
          element; the column's width is `--chat-column`, also the host's. Neither
          number is written in this file - the fallbacks in the CSS are for a
          browser or a test. -->
-    <div class="watch">
+    <div class="watch" class:cinema={cinemaMode}>
       <!-- T227 / R8: while §6.5's gate is open the room says who it is waiting
            for, and the count is the authority's `ready` frame. In this layout the
            app view is the chat column beside the host's site view (ADR-047), so
@@ -3196,26 +3287,54 @@
       </section>
 
       {#if selfId !== null}
-        <div class="room-body">
+        <!-- T235 / R28: in cinema this same element is the floating panel over
+             the picture (`class:faded` is the fade), so the message list, the
+             notices, the input and the toggle back are one set of elements in
+             both ways to watch - never a second copy that could disagree. -->
+        <div class="room-body" class:faded={cinemaMode && !cinemaVisible}>
           <section class="chat" aria-label="Chat">
             <!-- T154b / ADR-049: the count sits on the Chat heading's own line,
                  where the owner asked for it ("on top where it says Chat"). The
                  names open under that row, above the message list, so the room's
-                 size is read in one place and one set of names is on the screen. -->
+                 size is read in one place and one set of names is on the screen.
+                 T235: the way to watch sits at that row's right end too - the
+                 toggle (R28) and, in cinema, the pin that keeps the panel up. -->
             <div class="chat-head">
               <h2>Chat</h2>
-              {#if present.length > 0 && !roomEnded}
-                <button
-                  type="button"
-                  class="roster-toggle"
-                  aria-expanded={rosterOpen}
-                  aria-controls="chat-names"
-                  onclick={() => (rosterOpen = !rosterOpen)}
-                >
-                  <span class="chevron" aria-hidden="true"></span>
-                  <span class="count">{present.length} online</span>
-                </button>
-              {/if}
+              <div class="head-actions">
+                {#if cinemaOffered}
+                  <button
+                    type="button"
+                    class="cinema-toggle"
+                    data-cinema-toggle
+                    aria-pressed={cinemaMode}
+                    title={cinemaMode ? 'Put the chat back in its column' : 'Float the chat over the picture'}
+                    onclick={toggleCinema}>{cinemaMode ? 'Column' : 'Cinema'}</button
+                  >
+                {/if}
+                {#if cinemaMode}
+                  <button
+                    type="button"
+                    class="cinema-pin"
+                    data-cinema-pin
+                    aria-pressed={facts.pinned}
+                    title={facts.pinned ? 'Let the panel fade again' : 'Keep the panel on screen'}
+                    onclick={togglePin}>{facts.pinned ? 'Unpin' : 'Pin'}</button
+                  >
+                {/if}
+                {#if present.length > 0 && !roomEnded}
+                  <button
+                    type="button"
+                    class="roster-toggle"
+                    aria-expanded={rosterOpen}
+                    aria-controls="chat-names"
+                    onclick={() => (rosterOpen = !rosterOpen)}
+                  >
+                    <span class="chevron" aria-hidden="true"></span>
+                    <span class="count">{present.length} online</span>
+                  </button>
+                {/if}
+              </div>
             </div>
 
             {#if rosterOpen && present.length > 0 && !roomEnded}
@@ -4055,6 +4174,55 @@
     overflow: hidden;
   }
 
+  /* T235 / R28, spec §1 lines 81-85: cinema. The chat column goes, the picture
+     takes the window's whole width, and the chat becomes one translucent panel
+     over the picture's lower corner - its list, its notices, its input and the
+     two controls in its head. It is the same `.room-body`, moved and made
+     transparent; there is never a second chat. `.faded` is the fade: the panel
+     stays in the DOM (R28 says it comes back) and only steps out of the way, so
+     the pointer reaches the picture through it. The invite bar keeps its row:
+     R40 wants the room's invitation reachable at every moment. */
+  .watch.cinema {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'invite'
+      'picture';
+  }
+
+  /* The picture owns the window's width in either shape the window is in: these
+     two rules are one class heavier than the narrow ones above, so a narrow
+     window does not bound the picture at 60% while the panel floats over it. */
+  .watch.cinema .picture {
+    flex: 1 1 auto;
+    max-height: none;
+  }
+
+  .watch.cinema .room-body {
+    position: absolute;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 6;
+    box-sizing: border-box;
+    width: min(24rem, calc(100% - 2rem));
+    /* A definite height, not a maximum: the chat inside is `flex: 1 1 0` on
+       ADR-049's rule, so an auto-height panel would compute the list to nothing
+       (measured 2026-11-29: a 19 px panel). */
+    height: min(60%, 22rem);
+    padding: 0.55rem 0.7rem;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    background: rgba(20, 21, 26, 0.72);
+    backdrop-filter: blur(6px);
+    overflow: hidden;
+    transition: opacity 240ms ease;
+  }
+
+  .watch.cinema .room-body.faded {
+    opacity: 0;
+    pointer-events: none;
+  }
+
   /* T154b / ADR-049: the Chat heading and the count are one row - `Chat` and
      `N online` - and the names open under that row, above the messages. The row
      and the rows are `flex: 0 0 auto`, so a message can never move them and the
@@ -4119,6 +4287,43 @@
 
   .roster-toggle[aria-expanded='true'] .chevron {
     transform: rotate(90deg);
+  }
+
+  /* T235 / R28: the way to watch sits at the Chat row's right end, beside the
+     count - the head's second child, so `space-between` keeps the heading on
+     the left whether or not the count is drawn. The pin appears only in cinema,
+     where there is a panel to hold up, and it is the only one that shows a
+     state: the toggle's own label is the way back ("Column"). */
+  .head-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex: 0 0 auto;
+  }
+
+  .cinema-toggle,
+  .cinema-pin {
+    padding: 0.15rem 0.5rem;
+    border: 1px solid #2c2d36;
+    border-radius: 6px;
+    background: #1a1b22;
+    color: #c8c8d2;
+    font: inherit;
+    font-size: 0.9rem;
+    cursor: pointer;
+  }
+
+  .cinema-toggle:hover,
+  .cinema-toggle:focus-visible,
+  .cinema-pin:hover,
+  .cinema-pin:focus-visible {
+    border-color: #4a4b57;
+    color: #e9e9ef;
+  }
+
+  .cinema-pin[aria-pressed='true'] {
+    border-color: #7fd0a5;
+    color: #7fd0a5;
   }
 
   /* T154b: the rows are the count's own list, opened under the heading row and
