@@ -19,6 +19,7 @@ import assert from 'node:assert/strict'
 
 import { RoomClient, type AddonStore, type RoomEvent, type SocketLike, type Timers } from '../../extension/src/room.ts'
 import { GateAnswer } from '../../extension/src/bridge.ts'
+import { askJoinedTab, beginFrame, JOINED_TAB_ASK, joinedAnswer, type ChromeRuntime } from '../../extension/src/content.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
 import { GATE_DEADLINE_MS } from '../../src/shared/timing.ts'
 
@@ -238,4 +239,85 @@ test('no player, no ack at all (T233: the 8 s deadline releases the room, §6.5)
   }
 
   assert.deepEqual(socket.frames('readyAck'), [], 'the room waited its deadline, as it would with no add-on')
+})
+
+/**
+ * T258 / D3: the boundary is the joined tab, and the page half asks about it
+ * once at start.
+ *
+ * A frame asks the background `isJoinedTab` and does nothing at all unless the
+ * answer is a plain yes - no panel, no attribute, no port, no report. The
+ * cases below are the answers a fake `chrome` can give: a no, nothing at all,
+ * a throw, and the one yes. `{ok: false}` is deliberately **not** a yes: it is
+ * the background saying it could not read a tab (`NO_TAB_SENTENCE`), and D3's
+ * rule is that a page which cannot be told it is the room's draws nothing rather
+ * than guessing.
+ */
+function fakeChrome(reply: () => Promise<unknown>): { runtime: ChromeRuntime; asked: unknown[]; connects: number } {
+  const asked: unknown[] = []
+  const state = { connects: 0 }
+  const runtime = {
+    // A frame that is not the room's tab opens no port, so any connect is a fault.
+    connect: (): unknown => {
+      state.connects += 1
+      throw new Error('no port is opened by a frame whose tab is not the room\'s')
+    },
+    sendMessage: (message: unknown): Promise<unknown> => {
+      asked.push(message)
+      return reply()
+    },
+  }
+  return {
+    runtime: runtime as unknown as ChromeRuntime,
+    asked,
+    get connects(): number {
+      return state.connects
+    },
+  }
+}
+
+test('the ask is the one verb the page has about itself, and only a plain yes is one (T258)', async () => {
+  assert.equal(joinedAnswer({ ok: true, joined: true }), true)
+  assert.equal(joinedAnswer({ ok: true, joined: false }), false, 'a definite no is a no')
+  assert.equal(joinedAnswer({ ok: false, joined: false }), false, 'a background that could not read a tab is not a yes')
+  for (const nothing of [undefined, null, 'yes', true, 1, [], {}]) {
+    assert.equal(joinedAnswer(nothing), false, `${JSON.stringify(nothing)} must not count as yes`)
+  }
+
+  const yes = fakeChrome(async () => ({ ok: true, joined: true }))
+  assert.equal(await askJoinedTab(yes.runtime), true)
+  assert.deepEqual(yes.asked, [JOINED_TAB_ASK], 'one ask, and it names no tab: a content script has none to name')
+
+  // No `sendMessage` at all is the same no as a message nothing answers.
+  assert.equal(await askJoinedTab({}), false)
+  assert.equal(await askJoinedTab(null), false)
+  assert.equal(await askJoinedTab({ sendMessage: async () => undefined }), false)
+  assert.equal(await askJoinedTab({ sendMessage: async () => Promise.reject(new Error('no worker')) }), false)
+})
+
+test('a frame whose tab is not the room\'s begins nothing at all (T258)', async () => {
+  let began = 0
+  const begin = (): void => {
+    began += 1
+  }
+
+  // A definite no, and a background that answers nothing at all.
+  for (const reply of [async (): Promise<unknown> => ({ ok: true, joined: false }), async (): Promise<unknown> => undefined]) {
+    const chrome = fakeChrome(reply)
+    assert.equal(await beginFrame(chrome.runtime, begin), false)
+    assert.equal(began, 0, 'the half that reads the page never ran: no panel, no attribute, no port, no report')
+    assert.equal(chrome.connects, 0, 'no port was opened')
+    assert.equal(chrome.asked.length, 1, 'the background was asked once, not polled')
+  }
+})
+
+test('a frame whose tab is the room\'s begins its half, once (T258)', async () => {
+  let began = 0
+  const chrome = fakeChrome(async () => ({ ok: true, joined: true }))
+
+  assert.equal(await beginFrame(chrome.runtime, (): void => {
+    began += 1
+  }), true)
+  assert.equal(began, 1, 'the joined tab\'s half is what runs')
+  assert.equal(chrome.asked.length, 1)
 })

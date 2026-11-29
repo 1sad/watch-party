@@ -96,6 +96,7 @@ import {
   entryFocused,
   FALLBACK_SIZE,
   hostHomeOf,
+  JOIN_FROM_ICON,
   minimalMessages,
   MINIMAL_MAX,
   newMessagesSince,
@@ -111,7 +112,6 @@ import {
   type Viewport,
 } from './panel.ts'
 import { PLAYER_REPORT_TTL_MS, reportIsNewer, type FrameReport } from '../../src/shared/player.ts'
-import { readJoinLink, UNREACHABLE_ROOM } from '../../src/ui/join.ts'
 import {
   GateAnswer,
   isGateMessage,
@@ -122,10 +122,8 @@ import {
   isSnapshotMessage,
   isViewMessage,
   ROOM_PORT,
-  type RoomRequest,
   type RoomView,
 } from './bridge.ts'
-import { chromeStore, SEAT_KEY, storedSeat } from './room.ts'
 import { ReportSender } from './report.ts'
 import { ObeyPlayer } from './obey.ts'
 import { installKeyGuard, innerTarget, pathHasHost } from './keys.ts'
@@ -690,29 +688,22 @@ const PANEL_CSS = `
   cursor: pointer;
 }
 .wp-sendbutton:hover { background: #4a7eea; }
-.wp-join {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
+/* T258 / D4: where the join box was. One line and no controls, because a join
+   cannot start in the page at all - permissions.request is not a content
+   script's to call, so the toolbar card is the only door. */
+.wp-hint {
+  display: block;
+  margin: 0;
+  padding: 8px 10px;
   border-top: 1px solid #3b3f48;
   background: #22252c;
+  color: #b9bec8;
+  font-size: 12px;
+  line-height: 1.35;
 }
-.wp-join .wp-input { flex: none; width: 100%; }
-/* The hidden attribute alone is not enough: the rules above set display, which
+/* The hidden attribute alone is not enough: the rule above sets display, which
    beats the user agent's own [hidden] rule. These two put it back. */
-.wp-join[hidden], .wp-send[hidden] { display: none; }
-.wp-joinbutton {
-  appearance: none;
-  border: 1px solid #5a8dee;
-  background: #3b6fd4;
-  color: #ffffff;
-  font: inherit;
-  padding: 6px 12px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-.wp-joinbutton:hover { background: #4a7eea; }
+.wp-hint[hidden], .wp-send[hidden] { display: none; }
 .wp-error {
   display: block;
   margin: 0;
@@ -740,7 +731,7 @@ const PANEL_CSS = `
 :host([collapsed]) .wp-bubble { display: block; }
 /* T224: the minimal overlay. Stepped back, the panel keeps its place and its
    newest messages and loses everything that makes it a layout: no header (so no
-   name, no roster, no collapse), no entry field, no join box. */
+   name, no roster, no collapse), no entry field, no line about joining. */
 :host([stepped]) .wp-panel {
   width: auto;
   max-width: 260px;
@@ -751,7 +742,7 @@ const PANEL_CSS = `
 }
 :host([stepped]) .wp-head,
 :host([stepped]) .wp-send,
-:host([stepped]) .wp-join,
+:host([stepped]) .wp-hint,
 :host([stepped]) .wp-error { display: none; }
 :host([stepped]) .wp-log { padding: 7px 9px; gap: 4px; font-size: 12px; }
 /* Nothing new to show: a small pill where the panel is, so there is something
@@ -829,17 +820,13 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: strin
 }
 
 /**
- * Whether an Enter belongs to the join box (T213): joining, or sending the
- * typed message. `node` is the field the key was typed in (`innerTarget`), not
- * the host the event was retargeted to - judged by the host, both boxes look the
- * same and Enter in the join box sent an empty message and did nothing.
+ * What one key means to the panel (T211b, T213): read before the guard stops it.
+ *
+ * T258 took the `join` answer away with the join box (D4): a press in the page
+ * cannot ask the browser for a site, so the panel has one text field and Enter
+ * in it always sends.
  */
-export function enterFromJoinBox(node: Node | null, joinBox: Node): boolean {
-  return node !== null && joinBox.contains(node)
-}
-
-/** What one key means to the panel (T211b, T213): read before the guard stops it. */
-export type PanelKeyAction = 'join' | 'send' | 'collapse' | 'activate' | 'none'
+export type PanelKeyAction = 'send' | 'collapse' | 'activate' | 'none'
 
 /**
  * The panel's own keys as a decision, so the routing can be checked without a
@@ -848,10 +835,10 @@ export type PanelKeyAction = 'join' | 'send' | 'collapse' | 'activate' | 'none'
  *
  * The target is read through `innerTarget`, because this runs at `window` in the
  * capture phase: a key event out of the shadow root has been retargeted to the
- * host there, where the join box and the message input are the same node
- * (T213). Enter in the join box joins; Enter in the message input sends.
+ * host there (T213), and the composed path's first entry is the field the person
+ * was typing in.
  */
-export function panelKeyAction(event: Event, joinBox: Node): PanelKeyAction {
+export function panelKeyAction(event: Event): PanelKeyAction {
   if (event.type !== 'keydown') return 'none'
   const key = (event as KeyboardEvent).key
   const target = innerTarget(event)
@@ -859,11 +846,7 @@ export function panelKeyAction(event: Event, joinBox: Node): PanelKeyAction {
   // `Element` exists in the page, not under `node --test` (this module stays
   // importable there), so a target that is not an element is not a button.
   if (typeof Element !== 'undefined' && target instanceof Element && target.closest('button') !== null) return 'activate'
-  if (key === 'Enter') {
-    // A key event's target is a node; narrowed by hand because `Node` is not a
-    // global under `node --test`.
-    return enterFromJoinBox(target as Node | null, joinBox) ? 'join' : 'send'
-  }
+  if (key === 'Enter') return 'send'
   if (key === 'Escape' || key === 'Esc') return 'collapse'
   return 'none'
 }
@@ -873,17 +856,20 @@ export function panelKeyAction(event: Event, joinBox: Node): PanelKeyAction {
  * root, one adopted constructed stylesheet. Nothing here writes outside the
  * shadow root except the position record (the ticket's safety line).
  *
- * The room arrives through two callbacks the bridge sets - `onJoin` and
- * `onSend` - and leaves as a `RoomView` (`setJoined`, `setRoom`, `setMessages`,
- * `setSentence`). With no bridge (a test, or a browser without `chrome.runtime`)
- * Send appends locally, so the panel can still be judged on its own.
+ * The room arrives through the bridge's callbacks - `onSend` for a message and
+ * `onPin` for the session's pin - and leaves as a `RoomView` (`setJoined`,
+ * `setRoom`, `setMessages`, `setSentence`). With no bridge (a test, or a browser
+ * without `chrome.runtime`) Send appends locally, so the panel can still be
+ * judged on its own.
+ *
+ * T258 / D4: the panel has no join box. A content script cannot ask the browser
+ * for a site (`chrome.permissions.request` is an extension page's alone), so the
+ * card in the toolbar is the one door and the panel says so in one line.
  */
 export class Panel {
   /** The one element in the page's own DOM. */
   readonly host: HTMLElement
 
-  /** What Join does with the box's two values. Set by the bridge. */
-  onJoin: ((address: string, name: string) => void) | null = null
   /** What Send does with the typed message. Set by the bridge. */
   onSend: ((text: string) => void) | null = null
   /**
@@ -900,9 +886,7 @@ export class Panel {
   private readonly members: HTMLElement
   private readonly input: HTMLInputElement
   private readonly form: HTMLFormElement
-  private readonly joinBox: HTMLFormElement
-  private readonly joinInput: HTMLInputElement
-  private readonly joinName: HTMLInputElement
+  private readonly hint: HTMLElement
   private readonly error: HTMLParagraphElement
   private readonly head: HTMLElement
   private readonly pin: HTMLButtonElement
@@ -1001,29 +985,11 @@ export class Panel {
     // A refusal, in the app's own sentence, above the box it came from.
     this.error = element('p', 'wp-error')
 
-    // The join box (T208): the room's link and this person's name. Parsed by
-    // `src/ui/join.ts` in the bridge, never here - one parser, both surfaces.
-    this.joinBox = document.createElement('form')
-    this.joinBox.className = 'wp-join'
-    this.joinInput = element('input', 'wp-input wp-join-link')
-    this.joinInput.type = 'text'
-    this.joinInput.autocomplete = 'off'
-    this.joinInput.placeholder = "Paste the room's link"
-    this.joinInput.setAttribute('aria-label', "The room's link")
-    this.joinName = element('input', 'wp-input wp-join-name')
-    this.joinName.type = 'text'
-    this.joinName.autocomplete = 'off'
-    this.joinName.placeholder = 'Your name'
-    this.joinName.setAttribute('aria-label', 'Your name')
-    const joinButton = element('button', 'wp-joinbutton', 'Join')
-    joinButton.type = 'submit'
-    this.joinBox.append(this.joinInput, this.joinName, joinButton)
-    this.joinBox.addEventListener('submit', (event: Event) => {
-      // The browser's own Enter-in-a-field default action lands here too, so
-      // the box needs no `keydown` listener of its own.
-      event.preventDefault()
-      this.join()
-    })
+    // T258 / D4: the join box's place, and one short line instead of it. The
+    // words are `panel.ts`'s (`JOIN_FROM_ICON`), because they are a value a unit
+    // case can read without a browser - and because a press in the page could
+    // never have asked the browser for a site in the first place.
+    this.hint = element('p', 'wp-hint', JOIN_FROM_ICON)
 
     // The input and Send.
     this.form = document.createElement('form')
@@ -1042,7 +1008,7 @@ export class Panel {
     })
 
     const body = element('div', 'wp-body')
-    body.append(this.error, this.log, this.joinBox, this.form)
+    body.append(this.error, this.log, this.hint, this.form)
 
     // The unread bubble the collapse control leaves behind: the panel's place,
     // shrunk to a circle, with how many messages arrived while it was hidden.
@@ -1176,33 +1142,15 @@ export class Panel {
     this.input.focus()
   }
 
-  /** Take the join box's two values out to whoever parses them. */
-  join(): void {
-    const address = this.joinInput.value.trim()
-    if (address === '' || this.onJoin === null) return
-    this.onJoin(address, this.joinName.value.trim())
-  }
-
-  /**
-   * Put the room's address in the join box (T215). The add-on already knows the
-   * room it was in - the seat carries its address - so a rejoin must not ask a
-   * person to paste what the add-on has stored. An address already typed is
-   * never overwritten.
-   */
-  setJoinAddress(address: string): void {
-    if (address === '' || this.joinInput.value !== '') return
-    this.joinInput.value = address
-  }
-
   /**
    * The background went away (T215): the panel keeps the room it was showing -
-   * the name, the count and the log - and offers Join again in its own words,
-   * because a press is the only thing that can bring the room back and a silent
+   * the name, the count and the log - and says where the way back is, because
+   * the toolbar card is the one press that can bring the room back and a silent
    * freeze is the fault this repairs (D11).
    */
   setReconnect(sentence: string): void {
     this.joined = false
-    this.joinBox.hidden = false
+    this.hint.hidden = false
     this.form.hidden = true
     this.members.textContent = this.memberText(this.memberCount)
     this.setSentence(sentence)
@@ -1448,12 +1396,12 @@ export class Panel {
   }
 
   /**
-   * Whether there is a room behind the panel. Before one: the join box and no
-   * count. After one: the messages, the input, and how many are here.
+   * Whether the panel shows a room. T258 / D4: the hint where the join box was
+   * is shown while there is no room to show, and the entry field while there is.
    */
   setJoined(joined: boolean): void {
     this.joined = joined
-    this.joinBox.hidden = joined
+    this.hint.hidden = joined
     this.form.hidden = !joined
     this.members.textContent = joined ? this.memberText(this.memberCount) : ''
   }
@@ -1503,9 +1451,8 @@ export class Panel {
    * typing in rather than the retargeted host (T213).
    */
   handleKey(event: Event): boolean {
-    const action = panelKeyAction(event, this.joinBox)
-    if (action === 'join') this.join()
-    else if (action === 'send') this.send()
+    const action = panelKeyAction(event)
+    if (action === 'send') this.send()
     else if (action === 'collapse') this.collapse()
     else return false
     return true
@@ -1824,22 +1771,74 @@ function tellTopHosts(): void {
 }
 
 /**
- * Put the room's address in the join box from the seat the add-on holds (T215).
- * A worker that went to sleep leaves the panel with a Join to press and nothing
- * typed; the address is already in the add-on's own storage, so asking a person
- * to paste it again would be asking them to remember what the add-on knows. A
- * session with no storage simply has an empty box, which still takes a link.
+ * The one question a page asks about itself, and what its answer means
+ * (T258 / D3).
+ *
+ * The boundary this phase draws is the **joined tab**, and the browser's grant
+ * is per origin, so the page has to be told which tab it is in. `isJoinedTab`
+ * is that verb (`bridge.ts`): the background reads the joined tab out of
+ * `chrome.storage.session` on every ask, so a worker that woke with nothing in
+ * memory answers exactly as one that never slept.
+ *
+ * The message names no tab, and cannot: a content script has no `chrome.tabs`,
+ * so the only side that can say which tab asked is the background, from the
+ * message's own sender. An answer that is not a plain yes - `{ok: false}`, a
+ * throw, or no answer at all - is read as "not the room's tab": a page draws
+ * nothing rather than guessing (D3's "a frame that is not the joined tab does
+ * nothing at all").
  */
-async function prefillJoinBox(): Promise<void> {
-  const panel = currentPanel
-  const store = chromeStore()
-  if (panel === null || store === null) return
+export const JOINED_TAB_ASK = { type: 'isJoinedTab' } as const
+
+/** Whether the background's answer to {@link JOINED_TAB_ASK} is a yes (T258). */
+export function joinedAnswer(reply: unknown): boolean {
+  if (typeof reply !== 'object' || reply === null) return false
+  const answer = reply as { ok?: unknown; joined?: unknown }
+  return answer.ok === true && answer.joined === true
+}
+
+/**
+ * Ask the background once whether this document's tab is the room's own (T258).
+ *
+ * No `sendMessage` at all (a stand-in, a browser without the add-on), a message
+ * that never answers and a throw all read as no. `sendMessage` is called on the
+ * runtime rather than copied out of it, because the browser's own API throws
+ * "Illegal invocation" when it is called detached.
+ */
+export async function askJoinedTab(runtime: { sendMessage?: (message: unknown) => Promise<unknown> } | null): Promise<boolean> {
+  if (runtime === null || typeof runtime.sendMessage !== 'function') return false
   try {
-    const seat = storedSeat(await store.get(SEAT_KEY))
-    if (seat !== null) panel.setJoinAddress(seat.address)
+    return joinedAnswer(await runtime.sendMessage(JOINED_TAB_ASK))
   } catch {
-    // No storage, no prefill: the box still takes a pasted link.
+    return false
   }
+}
+
+/** Every attribute the page half writes on a document, so Leave can take them all away (T258). */
+export const PANEL_MARKS: readonly string[] = [
+  'wpAddon',
+  'wpAddonFilm',
+  'wpAddonSent',
+  'wpAddonRoom',
+  'wpAddonPanel',
+  'wpAddonFramePanel',
+  'wpAddonFullscreen',
+]
+
+/**
+ * Take this document's half away (T258, R62's Leave): the panel goes, and every
+ * attribute the page half wrote on this document goes with it, so the tab is the
+ * person's plain page again.
+ *
+ * `panel` is anything that can remove itself - the real one is `Panel.destroy`,
+ * and a unit case stands a one-method object in (D2). The marks are written on
+ * `documentElement` and nowhere else, which is what a check reads.
+ */
+export function leaveDocument(panel: { destroy(): void } | null, root: Document = document): void {
+  panel?.destroy()
+  const element = root.documentElement
+  if (element === null) return
+  const dataset = element.dataset as unknown as Record<string, string | undefined>
+  for (const mark of PANEL_MARKS) delete dataset[mark]
 }
 
 /** The bits of a `chrome.runtime.Port` this file uses. */
@@ -1847,6 +1846,8 @@ type ChromePort = {
   postMessage(message: unknown): void
   onMessage: { addListener(listener: (message: unknown) => void): void }
   onDisconnect: { addListener(listener: () => void): void }
+  /** T258: a page the add-on has left closes its port rather than letting it die. */
+  disconnect?(): void
 }
 
 /** The bits of `chrome.runtime` this file uses. */
@@ -1868,7 +1869,7 @@ export function chromeRuntime(): ChromeRuntime | null {
  * sentence, not the room's - the room never said anything, the worker died
  * (§10.2).
  */
-export const REJOIN_SENTENCE = 'The room went quiet: press Join to come back.'
+export const REJOIN_SENTENCE = 'The room went quiet: join again from the watch-party toolbar icon.'
 
 /**
  * Paint the panel from the room's one view: whether there is a room, its name
@@ -1933,6 +1934,12 @@ export interface RoomBridgeHost {
   sender: ReportSender | null
   /** T210: the elected frame's obeying half, or null in a frame that has none. */
   obey: ObeyPlayer | null
+  /**
+   * T258 / D3: the room ended on this page - Leave, or the room's last member
+   * going. The frame takes its panel and its attributes away here; the bridge has
+   * already closed the port by the time this is called.
+   */
+  onEnded?: () => void
 }
 
 /** What a page can ask of its bridge besides sending on it (T221b3). */
@@ -1952,10 +1959,16 @@ export interface RoomBridge {
    * while no gate is open or this document holds no player.
    */
   gate(): void
+  /**
+   * T258 / D3: stop carrying this document's verbs. The one port is closed and
+   * never reopened, so a tab the add-on has left holds nothing on the add-on's
+   * side; `wake` does nothing afterwards.
+   */
+  close(): void
 }
 
 export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null = chromeRuntime()): RoomBridge {
-  if (runtime === null) return { wake: (): void => {}, gate: (): void => {} }
+  if (runtime === null) return { wake: (): void => {}, gate: (): void => {}, close: (): void => {} }
   const sender = host.sender
   const obey = host.obey
 
@@ -1994,20 +2007,14 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
   /**
    * This document's panel, wired the first time it exists. The frame's is built
    * after its port (T223); the top document's exists before it.
+   *
+   * T258 / D4: there is no Join here any more. A content script cannot ask the
+   * browser for a site, so the panel's two verbs are Send and the pin.
    */
   const panelNow = (): Panel | null => {
     const panel = host.panel()
     if (panel !== null && panel !== wired) {
       wired = panel
-      panel.onJoin = (address: string, name: string): void => {
-        const reading = readJoinLink(address)
-        if (reading.kind === 'refused') {
-          panel.setSentence(reading.sentence)
-          return
-        }
-        panel.setSentence(null)
-        void ask({ type: 'join', target: reading.target, name })
-      }
       panel.onSend = (text: string): void => {
         openPort()?.postMessage({ type: 'chat', text })
       }
@@ -2024,6 +2031,41 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
   /** The port in hand, or null once the background went away. */
   let port: ChromePort | null = null
 
+  /** T258: the room ended here - no port is ever opened again. */
+  let closed = false
+
+  /**
+   * T258 / D3: the room ended here - Leave (R62), or the room's last member
+   * going. This document is no longer the room's tab: the port closes, and the
+   * frame takes the panel and every attribute away (`onEnded`).
+   */
+  const end = (): void => {
+    closed = true
+    const open = port
+    port = null
+    if (open !== null) {
+      try {
+        open.disconnect?.()
+      } catch {
+        // A port the browser already took away: there is nothing to close.
+      }
+    }
+    host.onEnded?.()
+  }
+
+  /**
+   * T258: a view that says there is no room is either the room ending here
+   * (Leave) or a worker that has just woken and not yet rebuilt its room
+   * (§10.2). Asking again tells them apart: after a Leave the joined record is
+   * gone, and after a wake it is still there - so only the first takes this
+   * document's panel and attributes away.
+   */
+  const stillJoined = async (): Promise<void> => {
+    if (closed) return
+    if (await askJoinedTab(runtime)) return
+    end()
+  }
+
   /** Wire one port: what comes in on it, and what happens when it dies. */
   const attach = (opened: ChromePort): void => {
     opened.onMessage.addListener((message: unknown) => {
@@ -2031,6 +2073,7 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
         lastView = message.view
         const panel = panelNow()
         if (panel !== null) applyView(panel, message.view)
+        if (!message.view.joined) void stillJoined()
         return
       }
       if (isPanelHomeMessage(message)) {
@@ -2137,6 +2180,7 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
 
   /** Open a port. A stopped worker is started by the connect itself (§10.2). */
   const openPort = (): ChromePort | null => {
+    if (closed) return null
     if (port !== null) return port
     try {
       const opened = runtime.connect({ name: ROOM_PORT })
@@ -2160,38 +2204,13 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
     openPort()
   }
 
-  /**
-   * Hand one request to the background the way that wakes it: `sendMessage` is
-   * answered by the worker itself, so a Join cannot vanish into a dead port
-   * (D11). When there is no `sendMessage` to call (a stand-in, a test), the port
-   * carries it and the view is the answer.
-   */
-  const ask = async (request: RoomRequest): Promise<void> => {
-    const opened = openPort()
-    if (runtime.sendMessage === undefined) {
-      opened?.postMessage(request)
-      return
-    }
-    let reply: unknown
-    try {
-      reply = await runtime.sendMessage(request)
-    } catch {
-      // No worker answered: the press did not happen, and it says so.
-      panelNow()?.setSentence(UNREACHABLE_ROOM)
-      return
-    }
-    const answer = reply as { ok?: unknown; sentence?: unknown } | null
-    if (answer === null || typeof answer !== 'object' || answer.ok !== false) return
-    panelNow()?.setSentence(typeof answer.sentence === 'string' ? answer.sentence : UNREACHABLE_ROOM)
-  }
-
-  // The panel's own two verbs are wired by `panelNow`, the first time a panel
+  // The panel's own verbs are wired by `panelNow`, the first time a panel
   // exists - which for a frame is after its port (T223).
   panelNow()
 
   openPort()
 
-  return { wake, gate: answerGate }
+  return { wake, gate: answerGate, close: end }
 }
 
 /** The panel this page's script made, for the resize clamp and the key guard. */
@@ -2248,13 +2267,42 @@ function whenDocumentElement(start: () => void): void {
   document.addEventListener('readystatechange', ready)
 }
 
-/** Where this script does its work, when it is running in a page. */
+/**
+ * Where this script does its work, when it is running in a page.
+ *
+ * T258 / D3: the order is the ticket's. The key guard goes on **synchronously,
+ * first** - it is the one thing that must not arrive late, or a page's own
+ * capture listener would hear the person typing (ticket 211b's measured fault).
+ * Everything that reads the page waits for one answer from the background: is
+ * this tab the room's own? A frame whose tab is not joined builds no panel,
+ * writes no attribute, opens no port and sends no report.
+ */
 export function run(): void {
   // Every frame, not only the top one (T223): the panel can be drawn in a
   // cross-origin player frame, and the guard has to be registered before that
   // frame's own scripts, which run after this one at `document_start`.
   installPanelKeyGuard()
-  whenDocumentElement(start)
+  whenDocumentElement(() => {
+    void beginFrame()
+  })
+}
+
+/**
+ * This document's half, begun only when the background says this tab is the
+ * room's own (T258 / D3). Every frame asks, not only the top one, because the
+ * bridge runs in the player's frame too - and the ask is the page's one question
+ * about itself, so a tab that is not the room's draws nothing at all.
+ *
+ * `begin` is `start` in the page and a one-call stand-in in a unit case; the
+ * answer is whether this document began anything at all.
+ */
+export async function beginFrame(
+  runtime: ChromeRuntime | null = chromeRuntime(),
+  begin: () => void = start,
+): Promise<boolean> {
+  if (!(await askJoinedTab(runtime))) return false
+  begin()
+  return true
 }
 
 function start(): void {
@@ -2273,6 +2321,30 @@ function start(): void {
     obey.setFilm(mine)
   }
 
+  let bridge: RoomBridge | null = null
+  let interval: ReturnType<typeof setInterval> | null = null
+
+  /**
+   * T258 / R62: the room ended on this page - Leave, or the room's last member
+   * going. This document is the person's plain page again: the port closes, the
+   * poll stops (so a page the add-on has left sends no report), the panel goes,
+   * and every attribute the page half wrote goes with it. Idempotent, because the
+   * bridge's own end comes back through `onEnded`.
+   */
+  let ended = false
+  const end = (): void => {
+    if (ended) return
+    ended = true
+    if (interval !== null) clearInterval(interval)
+    bridge?.close()
+    sender.stop()
+    obey.stop()
+    leaveDocument(currentPanel ?? framePanel)
+    currentPanel = null
+    framePanel = null
+    guardPanel = null
+  }
+
   if (top) {
     // Nothing has been sent yet; a read before the first report says 0 rather
     // than undefined (T209's live check reads this twice).
@@ -2280,7 +2352,6 @@ function start(): void {
     // T223: before any fullscreen, the panel is the top document's (D4's
     // default). `applyPanelHome` is what changes this, and it is the read.
     document.documentElement.dataset.wpAddonPanel = 'top'
-    void prefillJoinBox()
   }
 
   window.addEventListener('message', (event: MessageEvent) => {
@@ -2308,7 +2379,6 @@ function start(): void {
     reportPanelHome()
   })
 
-  let bridge: RoomBridge | null = null
   if (reporter !== null) {
     // The top document's own winner never takes the postMessage route.
     reporter.onWinner = follow
@@ -2316,8 +2386,8 @@ function start(): void {
       currentPanel = new Panel()
       // T211b: the guard installed at document_start answers for this panel now.
       guardPanel = currentPanel
-      // The panel is the way in (D5), so the room's own bridge comes with it.
-      bridge = connectRoom({ panel: () => currentPanel, sender, obey })
+      // The panel is the room's own face, so the room's bridge comes with it.
+      bridge = connectRoom({ panel: () => currentPanel, sender, obey, onEnded: end })
     }
     // A window that grew or shrank keeps the panel on the screen (the ticket's "clamped").
     window.addEventListener('resize', () => {
@@ -2326,7 +2396,7 @@ function start(): void {
   } else {
     // A subframe: no panel of its own unless it owns the fullscreen element
     // (T223), but its film may be the one the room hears about.
-    bridge = connectRoom({ panel: () => framePanel, sender, obey })
+    bridge = connectRoom({ panel: () => framePanel, sender, obey, onEnded: end })
   }
 
   // T221b3 / D11: the page's own reasons to bring a dead port back. A fullscreen
@@ -2346,6 +2416,9 @@ function start(): void {
   }
 
   const tick = (): void => {
+    // T258: a page the add-on has left has nothing to say - no claim, no gate
+    // answer, no report.
+    if (ended) return
     // T223: every frame tells the background whether it owns the fullscreen
     // element. One report per change, so the poll costs a comparison.
     reportPanelHome()
@@ -2360,7 +2433,7 @@ function start(): void {
   }
 
   tick()
-  setInterval(tick, POLL_INTERVAL_MS)
+  interval = setInterval(tick, POLL_INTERVAL_MS)
 }
 
 // A content script runs as soon as it is injected; the guard is only so that

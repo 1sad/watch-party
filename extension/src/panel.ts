@@ -56,6 +56,17 @@ export const DEFAULT_MARGIN = 16
 /** The panel's width and height before it has been measured: only a fallback. */
 export const FALLBACK_SIZE: PanelSize = { width: 300, height: 380 }
 
+/**
+ * The panel's one line where its join box used to be (T258, D4).
+ *
+ * A content script cannot call `chrome.permissions.request` - that is an
+ * extension page's to call - so a join cannot start in the page at all. The
+ * toolbar card is the one door, and this is how the panel says so. The words live
+ * here rather than in `content.ts` for the panel's usual reason (D2): a sentence
+ * is a value a unit case can read without a browser.
+ */
+export const JOIN_FROM_ICON = 'Joining is the watch-party icon in your browser toolbar.'
+
 /** The one key this add-on puts in its own storage, per origin. */
 export function storageKey(origin: string): string {
   return `wpPanelPosition:${origin}`

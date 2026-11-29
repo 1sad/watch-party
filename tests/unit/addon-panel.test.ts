@@ -22,6 +22,7 @@ import {
   ensureHostHome,
   FALLBACK_SIZE,
   hostHomeOf,
+  JOIN_FROM_ICON,
   newMessagesSince,
   panelHomeOf,
   parseStoredPosition,
@@ -31,6 +32,7 @@ import {
   type HostHome,
 } from '../../extension/src/panel.ts'
 import { isPanelHomeMessage, panelHomeMessage } from '../../extension/src/bridge.ts'
+import { leaveDocument, PANEL_MARKS, Panel } from '../../extension/src/content.ts'
 
 const SIZE = { width: 300, height: 380 }
 const VIEWPORT = { width: 1280, height: 800 }
@@ -270,4 +272,50 @@ test('a list that was replaced wholesale counts by how much it grew', () => {
   // only reading left, and a shorter list is nothing new.
   assert.equal(newMessagesSince([THREE], [ONE, TWO]), 1)
   assert.equal(newMessagesSince([ONE, TWO, THREE], [ONE]), 0)
+})
+
+/**
+ * T258 / D4: the join box goes, and one short line says where joining is.
+ *
+ * A content script cannot ask the browser for a site (`chrome.permissions.request`
+ * is an extension page's alone), so the panel keeps chat, film and the roster and
+ * says in one line that the toolbar card is the door. The words are a value here
+ * so the read needs no browser; the box is gone from the class itself - with it
+ * went `join()` and `setJoinAddress()`, which existed only for that box.
+ */
+test('the panel says joining is the toolbar icon, and has no join box left (T258)', () => {
+  assert.match(JOIN_FROM_ICON, /toolbar/, 'the line names where joining is')
+  assert.match(JOIN_FROM_ICON, /icon/, 'and which thing in the toolbar it is')
+
+  assert.equal('join' in Panel.prototype, false, 'no press in a page can join any more')
+  assert.equal('setJoinAddress' in Panel.prototype, false, 'and nothing fills a box that is gone')
+})
+
+/**
+ * T258 / R62: Leave leaves the tab a plain page.
+ *
+ * The panel goes, and every attribute the page half wrote with it - the version
+ * marker a check reads included - while an attribute that is not the add-on's is
+ * left where it is. A one-method stand-in for the panel is enough (D2): the real
+ * one is `Panel.destroy`.
+ */
+test('Leave takes the panel and the add-on\'s attributes away, and nothing else (T258)', () => {
+  const dataset: Record<string, string> = {
+    wpAddon: '0.8.0',
+    wpAddonFilm: 'null',
+    wpAddonSent: '0',
+    wpAddonRoom: 'ABC234',
+    wpAddonPanel: 'top',
+    wpAddonFramePanel: '',
+    wpAddonFullscreen: 'off',
+    someOtherSite: 'kept',
+  }
+  const root = { documentElement: { dataset } } as unknown as Document
+  let destroyed = 0
+
+  leaveDocument({ destroy: (): void => { destroyed += 1 } }, root)
+
+  assert.equal(destroyed, 1, 'the panel removes itself')
+  assert.deepEqual(dataset, { someOtherSite: 'kept' }, 'every mark the page half wrote is gone')
+  for (const mark of PANEL_MARKS) assert.equal(mark in dataset, false, `${mark} must go too`)
 })

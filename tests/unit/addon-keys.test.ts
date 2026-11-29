@@ -16,7 +16,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { installKeyGuard, innerTarget, PANEL_KEY_EVENTS, pathHasHost, type KeyTarget } from '../../extension/src/keys.ts'
-import { enterFromJoinBox, panelKeyAction } from '../../extension/src/content.ts'
+import { panelKeyAction, run } from '../../extension/src/content.ts'
 
 /** A window stand-in: records what was registered, and can fire an event at it. */
 class FakeTarget implements KeyTarget {
@@ -168,12 +168,11 @@ test('a composed path is not needed when it is the host itself', () => {
 test('an Enter is judged by the field it was typed in, not the host it was retargeted to', () => {
   // T213's second blocker, at the seam where it happened: the guard listens on
   // `window`, where a composed key event's `target` is the panel's host, so the
-  // join box and the message input were the same node and Enter in the join box
-  // fell through to `send()`. The composed path's first entry is the field.
+  // field the person typed in is only visible through the composed path. T258
+  // then took the join box away with it (D4), so Enter in the panel has one
+  // meaning left: send.
   const host = { nodeName: 'WATCH-PARTY-PANEL' }
-  const joinInput = { className: 'wp-input wp-join-link' }
   const messageInput = { className: 'wp-input' }
-  const joinBox = { contains: (node: unknown): boolean => node === joinInput }
   const keyEvent = (path: object[], key = 'Enter'): Event => ({
     type: 'keydown',
     key,
@@ -181,29 +180,91 @@ test('an Enter is judged by the field it was typed in, not the host it was retar
     composedPath: () => path,
   } as unknown as Event)
 
-  const fromJoin = keyEvent([joinInput, joinBox, host, globalThis])
-  assert.equal(innerTarget(fromJoin), joinInput, 'the composed path starts at the field the person was in')
-  assert.equal(
-    panelKeyAction(fromJoin, joinBox as unknown as Node),
-    'join',
-    'Enter in the join box must join: judged by the retargeted host it reached send() and did nothing',
-  )
-  assert.equal(
-    enterFromJoinBox(host as unknown as Node, joinBox as unknown as Node),
-    false,
-    'the retargeted host is in neither box, which is how the join box was mistaken for the message input',
-  )
+  const fromMessage = keyEvent([messageInput, host, globalThis])
+  assert.equal(innerTarget(fromMessage), messageInput, 'the composed path starts at the field the person was in')
+  assert.equal(panelKeyAction(fromMessage), 'send', 'Enter in the message input sends')
 
-  const fromMessage = keyEvent([messageInput, joinBox, host, globalThis])
-  assert.equal(panelKeyAction(fromMessage, joinBox as unknown as Node), 'send', 'Enter in the message input still sends')
-
-  assert.equal(panelKeyAction(keyEvent([messageInput, joinBox, host], 'Escape'), joinBox as unknown as Node), 'collapse')
-  assert.equal(panelKeyAction(keyEvent([messageInput, joinBox, host], 'r'), joinBox as unknown as Node), 'none')
+  assert.equal(panelKeyAction(keyEvent([messageInput, host], 'Escape')), 'collapse')
+  assert.equal(panelKeyAction(keyEvent([messageInput, host], 'r')), 'none')
   assert.equal(
-    panelKeyAction({ type: 'keyup', key: 'Enter', target: host } as unknown as Event, joinBox as unknown as Node),
+    panelKeyAction({ type: 'keyup', key: 'Enter', target: host } as unknown as Event),
     'none',
     'only keydown is the panel\'s',
   )
+})
+
+/**
+ * T258: typing `ar` in the panel still reaches no page hotkey, and the guard is
+ * there before the ask.
+ *
+ * The fault the ticket names (ticket 211b's, measured) is a guard that arrives
+ * late: a page whose own capture listener is installed at `document_start` in
+ * the same frame runs before anything the content script does afterwards. So
+ * `run` installs the guard **synchronously, first**, and only then asks the
+ * background whether this tab is the room's. The stand-in `chrome.runtime` here
+ * never answers that ask, which is the harshest case: the guard is registered
+ * anyway, and nothing that reads the page has happened.
+ */
+test('typing ar in the panel reaches no page hotkey, and the guard is up before the ask', () => {
+  const win = new FakeTarget()
+  const globals = globalThis as Record<string, unknown>
+  const dataset: Record<string, string> = {}
+  const before = { document: globals.document, window: globals.window, chrome: globals.chrome }
+  globals.window = win
+  globals.document = {
+    documentElement: { dataset, append: (): void => {} },
+    addEventListener: (): void => {},
+    removeEventListener: (): void => {},
+    querySelector: (): null => null,
+    visibilityState: 'visible',
+  }
+  globals.location = { href: 'https://fixture.test/probe.html' }
+  let connects = 0
+  globals.chrome = {
+    runtime: {
+      connect: (): unknown => {
+        connects += 1
+        throw new Error('no port is opened before the answer')
+      },
+      // The question is asked and never answered.
+      sendMessage: (): Promise<unknown> => new Promise(() => {}),
+    },
+  }
+
+  try {
+    run()
+
+    // Synchronously, before any promise had a turn: all three capture listeners.
+    assert.deepEqual(win.added.map((entry) => entry.type), [...PANEL_KEY_EVENTS])
+    assert.deepEqual(win.added.map((entry) => entry.capture), [true, true, true], 'capture, or the page is first')
+    assert.equal(connects, 0, 'no port is opened before the answer')
+    assert.equal(dataset.wpAddon, undefined, 'no attribute is left by a frame that has not been answered')
+  } finally {
+    globals.document = before.document
+    globals.window = before.window
+    globals.chrome = before.chrome
+  }
+
+  // The person's `ar` in the message field, as the guard sees it at `window`:
+  // the panel's own events are stopped, and a capture listener the site put on
+  // the same window at `document_start` (second, by registration order) records
+  // nothing. `run`'s own guard answers for the panel once one exists; here the
+  // panel predicate is the one a built panel gives it.
+  const site = new FakeTarget()
+  const panelTarget = { kind: 'panel' }
+  const pageSaw: string[] = []
+  installKeyGuard(site, { isPanelEvent: (event: Event): boolean => (event.target as object) === panelTarget })
+  site.addEventListener('keydown', (event: Event): void => {
+    const seen = event as unknown as FakeEvent
+    if (!seen.propagationStopped) pageSaw.push(seen.key)
+  }, true)
+
+  for (const key of ['a', 'r']) {
+    const event = site.fire('keydown', panelTarget, { key })
+    assert.equal(event.propagationStopped, true, `${key} must not reach the page`)
+    assert.equal(event.defaultPrevented, false, `${key} is the browser's to type, not the panel's to cancel`)
+  }
+  assert.deepEqual(pageSaw, [], 'the page\'s own hotkey listener saw neither letter')
 })
 
 test('an event with no composed path is its own target', () => {
