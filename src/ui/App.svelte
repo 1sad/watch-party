@@ -71,7 +71,19 @@
     reportedOnline,
     type RetryTimers,
   } from './reconnect.ts'
-  import { dismissNotice, raiseNotice, reapNotices, type Notice } from './notices.ts'
+  import {
+    PEER_ALLOW_WAIT_MS,
+    dismissNotice,
+    noPeerLine,
+    notePeerBlocked,
+    peerAllowAsked,
+    peerSentence,
+    raiseNotice,
+    reapNotices,
+    settlePeerLine,
+    type Notice,
+    type PeerLineState,
+  } from './notices.ts'
   import { CHAT_MUTE_MS, parseChatCommand } from '../shared/chat.ts'
   import Player from './Player.svelte'
   import {
@@ -269,6 +281,16 @@
    */
   let popups = $state<PopupState>(noPopups())
   let popupTimer: ReturnType<typeof setTimeout> | undefined
+
+  /**
+   * T232 / R35, ADR-031: the blocked-site line, in the bar's own notice slot
+   * beside the popup sentence. The host reports a blocked attempt (T231) and
+   * this page decides what to say and for how long; one line names the site and
+   * carries the one switch that allows it. The rule - one line per site in a
+   * run, and when the press's wait ends - is `ui/notices.ts`, where a unit test
+   * can hold it. Nothing of this is chat.
+   */
+  let peer = $state<PeerLineState>(noPeerLine())
 
   /**
    * T03c: the room's committed page, as `welcome` or the last `pageCommitted`
@@ -1660,6 +1682,16 @@
       return
     }
 
+    if (kind === 'peerBlocked') {
+      // T232 / R35: T231's one report per navigation and site. The page decides
+      // how often that is worth saying, exactly as it does for a popup.
+      const site = (message as { site?: unknown }).site
+      const nav = (message as { nav?: unknown }).nav
+      if (typeof site !== 'string' || site.length === 0) return
+      notePeerBlock(site, typeof nav === 'number' ? nav : 0)
+      return
+    }
+
     if (kind === 'failed') {
       const sentence = (message as { sentence?: unknown }).sentence
       refusePick(typeof sentence === 'string' ? sentence : 'The app could not read the file it chose.')
@@ -2559,6 +2591,45 @@
   }
 
   /**
+   * T232 / R35: one site the host blocked, recorded in the bar's notice slot.
+   * The same site in the same run comes back as the same state object, so a page
+   * that retries three times - and the host's own repeat across a reload - is
+   * still one line.
+   */
+  function notePeerBlock(site: string, nav: number): void {
+    const next = notePeerBlocked(peer, { site, nav }, Date.now())
+    if (next === peer) return
+    peer = next
+    if (dev) console.info(`[peer] blocked site=${site} nav=${nav}`)
+  }
+
+  /**
+   * ADR-031's one switch: 231's allow message, and the line waits for the host
+   * rather than claiming the site is allowed. T231's host answers an allow with
+   * nothing the page can hear, so the wait is bounded (`PEER_ALLOW_WAIT_MS` in
+   * `ui/notices.ts`) and the line then goes without a word of success; the
+   * reload the person makes next shows whether it took, and `peer-allow.txt`
+   * keeps the answer for every window of this copy.
+   */
+  function allowPeerSite(): void {
+    const line = peer.line
+    if (line === null || line.phase === 'allowing') return
+    postToHost({ kind: 'peerAllow', site: line.site })
+    peer = peerAllowAsked(peer, Date.now())
+    if (dev) console.info(`[peer] allow site=${line.site}`)
+  }
+
+  // The wait's own end: nothing else reaps the line, because only the host could
+  // answer sooner and it says nothing. Runs only while a press is in flight.
+  $effect(() => {
+    const line = peer.line
+    if (line === null || line.phase !== 'allowing') return
+    const wait = Math.max(0, line.at + PEER_ALLOW_WAIT_MS - Date.now())
+    const timer = setTimeout(() => (peer = settlePeerLine(peer, Date.now())), wait)
+    return () => clearTimeout(timer)
+  })
+
+  /**
    * T03b / T95b: the visible Paste button. WebView2's own clipboard grant does
    * the reading (the host allows `ClipboardRead` for this one view), and Ctrl+V
    * and the right-click menu are the engine's, so neither passes through here.
@@ -2828,6 +2899,24 @@
       <!-- T04b: R37's line. Neutral rather than red: nothing failed and no ad
            was blocked — the site asked for a window and this app has one. -->
       <p class="bar-popup" role="status">{popupSentence(popups.notice.host)}</p>
+    {/if}
+    {#if peer.line !== null}
+      <!-- T232 / R35, ADR-031: the site's `host:port` and what it tried, with the
+           one switch that allows it. In the bar's notice slot, not the chat: the
+           block is this window's business, and the line is the whole interface
+           ADR-031 asks for - no settings screen, no second switch, no mute. -->
+      <p class="bar-peer" role="status" data-peer-line>
+        <span class="peer-text">{peerSentence(peer.line.site)}</span>
+        <button
+          type="button"
+          class="peer-allow"
+          data-peer-allow
+          disabled={peer.line.phase === 'allowing'}
+          onclick={allowPeerSite}
+        >
+          {peer.line.phase === 'allowing' ? 'Allowing…' : 'Allow this site'}
+        </button>
+      </p>
     {/if}
   </header>
 {/if}
@@ -3606,6 +3695,36 @@
     font-size: 0.8rem;
     line-height: 1.25;
     color: #c9ccd8;
+  }
+
+  /* T232 / R35, ADR-031: the blocked-site line, in the popup line's own quiet
+     grey because it is information with one switch, not a refusal. The sentence
+     takes the room the switch does not, so the site's `host:port` stays whole in
+     a 380 px column. */
+  .bar-peer {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0;
+    font-size: 0.8rem;
+    line-height: 1.25;
+    color: #c9ccd8;
+  }
+
+  .peer-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .bar-peer .peer-allow {
+    flex: 0 0 auto;
+    padding: 0.2rem 0.6rem;
+    font-size: 0.8rem;
+  }
+
+  .bar-peer .peer-allow:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 
   /* T03c: the countdown row — the committed address on the left, the seconds and
