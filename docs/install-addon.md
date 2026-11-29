@@ -52,7 +52,8 @@ works for one session and is gone when Firefox closes.
 - [ ] Download the **signed** `.xpi` Mozilla sends back (`npx web-ext sign --source-dir extension/dist/firefox
       --channel unlisted --artifacts-dir release/amo --api-key <JWT issuer> --api-secret <JWT secret>`, keys from
       `addons.mozilla.org/developers/addon/api/key/`). Mozilla names the file after the add-on's own id, not after the
-      zip: rename it to `watchparty-addon-<version>-firefox-signed.xpi`. Done for 0.6.0 on 2026-11-29.
+      zip: rename it to `watchparty-addon-<version>-firefox-signed.xpi`. Done for 0.6.0 and again for 0.7.0, both on
+      2026-11-29 (0.7.0's arrived as `77f57871528544c98703-0.7.0.xpi`, 27 KB).
 - [ ] Attach it to the GitHub release, beside the Chrome zip and this guide.
 
 Signing is the owner's Mozilla account and attaching is the owner's call; this repository stops at the files (D14).

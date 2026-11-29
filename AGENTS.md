@@ -28,9 +28,8 @@ with a remembered per-site switch, and moves its authority when the host goes si
 online member takes the room, a restarted host returns as an ordinary member with §14's line and cannot reclaim, and
 the survivor's invitation and served code follow the room so a browser guest joins from the address on screen. 51 is
 retired (its volume control shipped in M2b) and 52 stays `blocked` on the owner's answer about R6.
-**0.7.0 is the shipped build** — its two portable files and both add-on zips are attached to the `v0.7.0` tag in
-GitHub Releases; the Mozilla-signed Firefox `.xpi` is attached once the owner signs it, as 0.6.0's was
-(`web-ext sign --channel unlisted`, ADR-057), and until then Firefox users install the zip only as a temporary add-on.
+**0.7.0 is the shipped build** — its two portable files, both add-on zips and the Mozilla-signed Firefox `.xpi` (an
+unlisted build, `web-ext sign --channel unlisted`, ADR-057) are all attached to the `v0.7.0` tag in GitHub Releases.
 0.7.0 is what M3's second and third sessions built on top of 0.6.0 (the peer block and its remembered switch, cinema
 mode and the remembered layout, the silent-host transfer, the returned host stepping down, the invitation following
 the room) - **0.6.0 carries the mesh but none of that**, so a download taken before 2026-11-29 08:20 has no
