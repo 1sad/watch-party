@@ -42,6 +42,8 @@ import {
   endRoom,
   followRoomPage,
   handleTabRequest,
+  LEAVE_GRANT_UNNAMED,
+  NO_TAB_SENTENCE,
   SCRIPT_NOT_INJECTED,
   SCRIPT_NOT_REGISTERED,
   storedRoom,
@@ -989,4 +991,122 @@ test('after leave, a page event navigates neither the old joined tab nor a tab h
   const after = new RecordingTabs({ 7: ELSEWHERE, 8: ELSEWHERE })
   await followRoomPage(ROOM_PAGE, rig.deps, after, new Map())
   assert.deepEqual(after.updated, [])
+})
+
+/* -------------------------------------------------------------------------- *
+ * T262 / D3: Leave ends a room no record names, and the ask names its own tab.
+ *
+ * Two holes the phase review found. `chrome.storage.session` dies with the
+ * browser and `chrome.storage.local` does not, so after a restart the seat is the
+ * whole room and Leave used to answer ok and end nothing - a woken worker then
+ * rebuilt the room from that seat. And a content script has no `chrome.tabs`, so
+ * its `{ type: 'isJoinedTab' }` names no tab and was answered "not joined" in
+ * every tab, the joined one included.
+ * -------------------------------------------------------------------------- */
+
+test('a leave with a seat and no session record still ends the room (T262)', async () => {
+  const rig = tabRig()
+  // Exactly what a browser restart leaves: the seat (and the clock) in local, no
+  // joined tab and no pending join - and the registration, which survives the
+  // restart on purpose (`persistAcrossSessions`).
+  rig.local.data.set(SEAT_KEY, { id: 'm1', proof: 'p1', code: CODE, name: 'Ana', address: INVITATION })
+  rig.local.data.set(CLOCK_KEY, { code: CODE, offset: 12, rtt: 4 })
+  rig.scripting.registerContentScripts([
+    {
+      id: CONTENT_SCRIPT_ID,
+      matches: [SITE],
+      js: ['content.js'],
+      runAt: 'document_start',
+      allFrames: true,
+      persistAcrossSessions: true,
+    },
+  ])
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), false, 'the record that named the tab died with the browser')
+  assert.notEqual(await storedRoom(rig.local.store), null, 'and the seat is the whole room a wake would rebuild')
+
+  // Leave, naming no tab at all - the card is gone with the restart, and the only
+  // tab that could press it is a page the add-on is still switched on for.
+  const answer = await handleTabRequest({ type: 'leave' }, rig.deps, rig.room)
+  assert.equal(answer?.ok, true)
+  assert.equal(answer?.joined, false)
+  assert.equal(answer?.sentence, LEAVE_GRANT_UNNAMED, 'the site it cannot name is said, not swallowed')
+  assert.equal(rig.room.leaves, 1, 'the room is ended, not merely forgotten')
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), false)
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+  assert.equal(rig.scripting.registered.length, 0, 'the site comes off: its one id is still known')
+  assert.deepEqual(rig.sites.removed, [], 'and no grant is asked for a pattern no record names')
+
+  // Nothing a woken worker could dial: the seat and the clock are gone from the
+  // one area they live in, so a later `restoreRoom` finds no room to rebuild.
+  assert.equal(await storedRoom(rig.local.store), null)
+  assert.equal(await storedRoom(rig.local.woken().store), null)
+  assert.equal(rig.local.data.has(CLOCK_KEY), false)
+
+  // And with nothing at all stored, Leave is still idempotent: ok, and no second
+  // ending of a room that is already over.
+  assert.deepEqual(await handleTabRequest({ type: 'leave' }, rig.deps, rig.room), { ok: true, joined: false })
+  assert.equal(rig.room.leaves, 1, 'a leave with nothing to end ends nothing')
+  assert.equal(rig.scripting.unregistered.length, 1, 'and asks the browser for nothing')
+})
+
+test('a page ask that names no tab is answered from its sender (T262)', async () => {
+  const rig = tabRig()
+  // A browser that holds the site finishes the join on the verb itself, so the
+  // joined tab is stored here without any prompt.
+  rig.sites.request({ origins: [SITE] })
+  assert.deepEqual(
+    await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room),
+    { ok: true },
+  )
+
+  // The page's own ask: `content.ts` sends `{ type: 'isJoinedTab' }`, because a
+  // content script has no `chrome.tabs`, and the sender is the browser's word on
+  // where it came from.
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab' }, rig.deps, rig.room, { tab: { id: 7 } }), {
+    ok: true,
+    joined: true,
+  })
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab' }, rig.deps, rig.room, { tab: { id: 8 } }), {
+    ok: true,
+    joined: false,
+  })
+
+  // Neither a tab id nor a sender: could not say, so never a yes.
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab' }, rig.deps, rig.room), {
+    ok: false,
+    joined: false,
+    sentence: NO_TAB_SENTENCE,
+  })
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab' }, rig.deps, rig.room, {}), {
+    ok: false,
+    joined: false,
+    sentence: NO_TAB_SENTENCE,
+  })
+
+  // A message that names a tab behaves exactly as before, and its name wins over
+  // the sender: an extension page that said which tab it meant said it.
+  assert.deepEqual(
+    await handleTabRequest({ type: 'isJoinedTab', tabId: 8 }, rig.deps, rig.room, { tab: { id: 7 } }),
+    { ok: true, joined: false },
+  )
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 7 }, rig.deps, rig.room, { tab: { id: 8 } }), {
+    ok: true,
+    joined: true,
+  })
+
+  // Leave is the same rule: a page cannot name a tab, so the sender decides
+  // whether the press is the room's own or another tab's.
+  assert.deepEqual(await handleTabRequest({ type: 'leave' }, rig.deps, rig.room, { tab: { id: 8 } }), {
+    ok: false,
+    joined: false,
+  })
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), true, 'another tab cannot end the room')
+  assert.equal(rig.room.leaves, 0)
+
+  assert.deepEqual(await handleTabRequest({ type: 'leave' }, rig.deps, rig.room, { tab: { id: 7 } }), {
+    ok: true,
+    joined: false,
+  })
+  assert.equal(rig.room.leaves, 1, 'the room\'s own tab ended it')
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), false)
 })

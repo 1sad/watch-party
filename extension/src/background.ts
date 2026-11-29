@@ -729,6 +729,15 @@ export const NO_TAB_SENTENCE = 'The add-on could not tell which tab this card be
 export const LEAVE_SITE_HELD =
   'The room has ended, but this browser still holds that site; take it away in the add-on\'s own settings.'
 
+/**
+ * T262: Leave ended the room, but the tab record that carried the site's pattern
+ * was already gone (a browser restart, or a registration that failed), so the
+ * add-on cannot name the grant to ask the browser for. Said in words: the room
+ * is over and the access may not be.
+ */
+export const LEAVE_GRANT_UNNAMED =
+  'The room has ended, but the add-on could not tell which site to release; check its own settings.'
+
 /** One dynamic script, as `chrome.scripting.registerContentScripts` takes it (T257). */
 export interface DynamicScript {
   id: string
@@ -1029,6 +1038,38 @@ async function switchSiteOff(scripting: ScriptingLike | null): Promise<void> {
 }
 
 /**
+ * The bits of a message's sender this file uses (T262): the tab it came from.
+ *
+ * It is the browser's own word on where a message started (`chrome.runtime`'s
+ * `MessageSender`, and a port's `sender`), and it is the only side that can say
+ * which tab asked: a content script has no `chrome.tabs` (`bridge.ts`, T258).
+ */
+export interface SenderLike {
+  tab?: { id?: number }
+}
+
+/**
+ * T262 / D3: the tab a verb is about - the message's own `tabId` when it names
+ * one, and the sender's tab otherwise.
+ *
+ * The card is an extension page and can read its own tab (`chrome.tabs.query`),
+ * so it names it, and a name it sent still wins here. A page cannot: `content.ts`
+ * sends `{ type: 'isJoinedTab' }` with no id, so the sender is the whole answer -
+ * without it every page ask was answered "not joined" and a real joined tab drew
+ * no panel (T260's AFTER read could not pass).
+ *
+ * `null` is "cannot say", and every verb answers that with `ok: false` rather
+ * than a yes: the add-on never picks a tab for a message (D3).
+ */
+export function askedTabId(message: unknown, sender: SenderLike | null): number | null {
+  const named = (message as { tabId?: unknown }).tabId
+  if (typeof named === 'number' && Number.isInteger(named) && named >= 0) return named
+  const fromTab = sender?.tab?.id
+  if (typeof fromTab === 'number' && Number.isInteger(fromTab) && fromTab >= 0) return fromTab
+  return null
+}
+
+/**
  * The tab verbs, and the one place each of them is answered (T257, D3):
  *
  *   join          write the pending join **before** the card asks (D2: Chrome
@@ -1039,18 +1080,19 @@ async function switchSiteOff(scripting: ScriptingLike | null): Promise<void> {
  *
  * A verb naming a tab that is not the room's gets nothing back: that is the
  * boundary this phase draws in code, because the browser's grant is per origin
- * and never per tab (D3).
+ * and never per tab (D3). `sender` is the browser's word on where the message
+ * came from, and it answers the tab a message does not name (T262).
  */
 export async function handleTabRequest(
   message: unknown,
   deps: TabDeps,
   room: RoomControl,
+  sender: SenderLike | null = null,
 ): Promise<RoomAnswer | null> {
   if (!isTabRequest(message)) return null
   // The room's own tab, as storage has it: this is the wake path too.
   await refreshJoinedTab(deps)
-  const asked = (message as { tabId?: unknown }).tabId
-  const tabId = typeof asked === 'number' && Number.isInteger(asked) && asked >= 0 ? asked : null
+  const tabId = askedTabId(message, sender)
 
   if (message.type === 'isJoinedTab') {
     if (tabId === null) return { ok: false, joined: false, sentence: NO_TAB_SENTENCE }
@@ -1084,7 +1126,29 @@ export async function handleTabRequest(
   // leave
   const joined = joinedTabOf(await deps.session.get(JOINED_TAB_KEY))
   const pending = pendingJoinOf(await deps.session.get(PENDING_JOIN_KEY))
-  if (joined === null && pending === null) return { ok: true, joined: false }
+  if (joined === null && pending === null) {
+    // T262: a live room the session records no longer name. A browser restart
+    // clears `chrome.storage.session` and keeps the seat, and a registration the
+    // browser refused leaves the room joined with no joined tab - in both, the
+    // room is real and the seat in `local` is what a woken worker rebuilds
+    // (`restoreRoom`). Leave ends it through the seat's own path (`room.leave`),
+    // so nothing is left for a wake to dial. With nothing stored at all - or a
+    // worker memory alone - Leave is still idempotent and says ok.
+    const seat = storedSeat(await deps.local.get(SEAT_KEY))
+    if (seat === null && client === null) return { ok: true, joined: false }
+    // The registration's one id is fixed (`CONTENT_SCRIPT_ID`), so the site still
+    // comes off. The grant does not: `dropSite` asks for the pattern, and the
+    // pattern died with the record - so Leave says that in words rather than
+    // leaving the person to find it in the browser's own settings.
+    await switchSiteOff(deps.scripting)
+    // A record the reads above could not parse is still a record: it goes too, so
+    // nothing about this room outlives the press.
+    await deps.session.remove(JOINED_TAB_KEY)
+    await deps.session.remove(PENDING_JOIN_KEY)
+    room.leave(deps.local)
+    joinedTabId = null
+    return { ok: true, joined: false, sentence: LEAVE_GRANT_UNNAMED }
+  }
   if (joined !== null && joined.tabId !== tabId) return { ok: false, joined: false }
   if (joined === null && pending !== null && pending.tabId !== tabId) return { ok: false, joined: false }
   await deps.session.remove(JOINED_TAB_KEY)
@@ -1131,8 +1195,9 @@ runtime?.onConnect.addListener((port: PortLike) => {
     if (isTabRequest(message)) {
       // T257: the tab verbs answer later (they read and write storage), and a
       // page that asked is owed its one answer - the view is not the answer to
-      // "is this the room's tab".
-      void handleTabRequest(message, tabDeps(), roomControl()).then((reply) => {
+      // "is this the room's tab". T262: the port is the sender, so a page's ask
+      // that names no tab is still answered for the tab it came from.
+      void handleTabRequest(message, tabDeps(), roomControl(), port.sender ?? null).then((reply) => {
         if (reply === null) return
         try {
           port.postMessage(reply)
@@ -1170,12 +1235,14 @@ runtime?.onConnect.addListener((port: PortLike) => {
 // T215: the Join path that does not depend on a live port. `sendMessage` starts
 // a stopped worker, and the panel is told whether the worker took the press -
 // a press that can do nothing must not look like one that worked (D11).
-runtime?.onMessage.addListener((message: unknown, _from: unknown, answer: (reply: unknown) => void) => {
+runtime?.onMessage.addListener((message: unknown, from: unknown, answer: (reply: unknown) => void) => {
   if (isTabRequest(message)) {
     // T257: `join`, `isJoinedTab` and `leave` come this way from the card - a
     // popup has no port and pressing Join must work on a worker that is asleep
     // (T215). The answer is the card's whole feedback, so it is always sent.
-    void handleTabRequest(message, tabDeps(), roomControl())
+    // T262: `from` is the browser's own word on the sending tab, which is the
+    // only tab id a content script's ask has.
+    void handleTabRequest(message, tabDeps(), roomControl(), from as SenderLike | null)
       .then((reply) => {
         answer(reply ?? { ok: false })
       })
