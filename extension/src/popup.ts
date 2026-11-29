@@ -14,12 +14,15 @@
  *   D2  the pending join is written **before** the browser is asked, because
  *       Chrome closes the card the moment its own permission prompt is answered
  *       (Firefox does not). Join therefore sends the background a `join` - the
- *       verb that writes the pending record - and only then asks for the one
- *       origin. A card that dies at the prompt has lost nothing: the background
- *       finishes the join from `chrome.permissions.onAdded` (T257).
- *   D2  the prompt is the room's own site and never "all sites": the one pattern
- *       comes from `permission.ts` (`sitePattern`), the only place an invitation
- *       becomes a match pattern. Chrome keeps the port, Firefox drops it.
+ *       verb that writes the pending record - and only then asks for the site. A
+ *       card that dies at the prompt has lost nothing: the background finishes the
+ *       join from `chrome.permissions.onAdded` (T257).
+ *   D2  the prompt is the room's own site and the page it is watching, and never
+ *       "all sites": the one or two patterns come from `permission.ts`
+ *       (`sitePattern`) and `bridge.ts` (`pageSite`), the only places an address
+ *       becomes a match pattern, and they are asked for in **one** call (T270,
+ *       ADR-065 amended by the owner's 2026-11-29 answer). Chrome keeps the port,
+ *       Firefox drops it.
  *   D3  every verb names this tab's id, read with `chrome.tabs.query`, because a
  *       popup has no page to read one from - and a verb naming another tab is
  *       answered with nothing.
@@ -224,6 +227,8 @@ interface WorkerAnswer {
   ok?: boolean
   sentence?: string
   joined?: boolean
+  /** `roomPage`'s answer (T270): the page the room is watching, or null. */
+  page?: unknown
 }
 
 /**
@@ -266,6 +271,27 @@ async function tabIdOf(apis: CardApis): Promise<number | null> {
  * -------------------------------------------------------------------------- */
 
 /**
+ * T270 / ADR-065 (amended): the room's own state, read once between the pending
+ * join and the browser's one prompt.
+ *
+ * The card cannot read a tab's address before the add-on holds that site (that is
+ * why `Watch on <site>` exists at all), so the room's page is the background's to
+ * tell: the room's `welcome` carries it, and the worker answers after its own
+ * short wait. `null` is every read that names nothing - a room watching nothing,
+ * a read that ran out of time, a worker that did not answer - because none of
+ * them may cost the Join: the ask then carries the invitation's origin alone (D2).
+ */
+async function readRoomPage(apis: CardApis, tabId: number): Promise<RoomPage | null> {
+  const asked = await askWorker(apis, { type: 'roomPage', tabId })
+  if (asked === null || asked.ok !== true) return null
+  const page = asked.page
+  if (typeof page !== 'object' || page === null) return null
+  const read = page as { url?: unknown; title?: unknown }
+  if (typeof read.url !== 'string' || read.url.trim() === '') return null
+  return { url: read.url, title: typeof read.title === 'string' ? read.title : null }
+}
+
+/**
  * What the card shows when it opens (T259's "after joining, the card shows the
  * room"): the background is asked whether **this** tab is the room's own, because
  * the boundary is the tab (D3) and a card in another tab is a stranger to the
@@ -301,12 +327,20 @@ export async function cardOnOpen(state: CardState, apis: CardApis): Promise<Card
  *   1. the invitation is read by the app's own parser, through `sitePattern`
  *   2. `join` names this tab, and the **background writes the pending join** -
  *      so a card Chrome closes at its prompt leaves a join the worker finishes
- *   3. only then is the browser asked for that one origin
- *   4. a refused grant ends the join it started, and says why in one sentence
+ *   3. the room's own state is read once - the wait the card already shows - so
+ *      the one prompt below can carry both origins a join needs (T270)
+ *   4. only then is the browser asked, **once**, for the invitation's origin and
+ *      the origin of the page the room is watching (ADR-065 D2 as amended)
+ *   5. a refused grant ends the join it started, and says why in one sentence
  *
  * The card does not send a second verb after a granted ask: the background's
  * `permissions.onAdded` is the finisher (D2, T257), and it moves the tab with the
  * room's page. Re-pressing Join for a room this tab already holds does nothing.
+ *
+ * A room watching nothing, and a read that found no site the browser can enter,
+ * both ask for the invitation's origin alone - a slow room costs the film site,
+ * never the Join. `Watch on <site>` stays for the room that moves to a third site
+ * after this press, and for one whose film site was not yet known.
  */
 export async function pressJoin(state: CardState, apis: CardApis): Promise<CardState> {
   if (state.busy) return state
@@ -328,8 +362,17 @@ export async function pressJoin(state: CardState, apis: CardApis): Promise<CardS
     return { ...state, invitation, sentence: typeof joined.sentence === 'string' ? joined.sentence : NO_ANSWER }
   }
 
-  // Step 3: one origin, and it is the room's own site (D2).
-  const answer = await requestSite(apis.permissions, reading.pattern)
+  // Step 3: the room's own state, so the prompt below can name both origins.
+  const page = await readRoomPage(apis, tabId)
+  const film = page === null ? null : pageSite(page.url, apis.family)
+
+  // Step 4: one call, and it is the room's own site plus the page it is watching
+  // (T270). A film on the room's own server is the same pattern twice, and one
+  // site is still one site - neither is ever `<all_urls>` (D2).
+  const wanted = [reading.pattern]
+  if (film !== null && film.pattern !== reading.pattern) wanted.push(film.pattern)
+
+  const answer = await requestSite(apis.permissions, wanted)
   if (answer.kind !== 'granted') {
     // Step 4: a room the person did not grant a site for is not a room they
     // joined - end it, so nothing half-joined is left behind. Its own sentence is
@@ -488,8 +531,9 @@ export async function pressWatch(state: CardState, apis: CardApis): Promise<Card
   if (tabId === null) return { ...state, sentence: NO_TAB }
 
   // Step 2: exactly that origin, asked by the card because only an extension page
-  // may ask (D4), and by `permission.ts` so the grammar has one home.
-  const answer = await requestSite(apis.permissions, watching.pattern)
+  // may ask (D4), and by `permission.ts` so the grammar has one home. One origin,
+  // not the Join's two: the room's own site is already granted by now (T270).
+  const answer = await requestSite(apis.permissions, [watching.pattern])
   if (answer.kind !== 'granted') {
     const sentence =
       answer.kind === 'denied' || answer.kind === 'refused' ? answer.sentence : SITE_NOT_GRANTED

@@ -21,6 +21,12 @@
  * Chrome's `optional_host_permissions` (it has no such key before 128+); that is
  * the manifests' half (T255), not this file's.
  *
+ * T270 / ADR-065 (amended): one press asks for both origins a join needs - the
+ * invitation's own and the origin of the page the room is watching - in **one**
+ * `permissions.request`, so the person answers one prompt and the room lands with
+ * its chat already on it. Still one site per pattern and never `<all_urls>`: two
+ * origins are two patterns, not a wider one.
+ *
  * Every refusal is a value, never an exception (T256): a malformed or foreign
  * invitation, a browser that offers no `permissions` API, and a call that throws
  * all come back as one of the branches below, each naming why. The card shows
@@ -128,20 +134,34 @@ export function sitePattern(invitation: string, family: SiteFamily): SiteReading
 }
 
 /**
- * Ask the browser for one site: `permissions.request`, wrapped so a denied ask,
- * a missing API and a throw are all answers (T256).
+ * Ask the browser for the sites one press needs - **one** call, every origin in it:
+ * `permissions.request`, wrapped so a denied ask, a missing API and a throw are all
+ * answers (T256).
+ *
+ * T270 / ADR-065 (amended): a Join asks for the invitation's own origin and the
+ * origin of the page the room is watching in the same prompt, so a room whose film
+ * sits on another site lands with its chat already on it instead of waiting for a
+ * second press. One `request` is the whole point - the person answers once - which
+ * is why this takes a list rather than a pattern. `pattern` in the answer names the
+ * first origin asked: the invitation's own, which is the one the ask is named for.
+ *
+ * A list always has at least one origin: a room watching nothing, and a read that
+ * found no usable site, both ask for the invitation's origin alone (D2).
  */
-export async function requestSite(api: PermissionsLike | null, pattern: string): Promise<SiteAnswer> {
-  const answer = await ask(api, 'request', pattern)
-  if (answer.kind === 'refused') return { kind: 'refused', pattern, reason: answer.reason, sentence: answer.sentence }
+export async function requestSite(api: PermissionsLike | null, patterns: readonly string[]): Promise<SiteAnswer> {
+  const named = patterns[0] ?? ''
+  const answer = await ask(api, 'request', patterns)
+  if (answer.kind === 'refused') {
+    return { kind: 'refused', pattern: named, reason: answer.reason, sentence: answer.sentence }
+  }
   return answer.kind === 'yes'
-    ? { kind: 'granted', pattern }
-    : { kind: 'denied', pattern, sentence: SITE_NOT_GRANTED }
+    ? { kind: 'granted', pattern: named }
+    : { kind: 'denied', pattern: named, sentence: SITE_NOT_GRANTED }
 }
 
 /** Take one site away again: `permissions.remove` (D2's Leave). */
 export async function dropSite(api: PermissionsLike | null, pattern: string): Promise<SiteAnswer> {
-  const answer = await ask(api, 'remove', pattern)
+  const answer = await ask(api, 'remove', [pattern])
   if (answer.kind === 'refused') return { kind: 'refused', pattern, reason: answer.reason, sentence: answer.sentence }
   // `false` here is not a refusal: the browser says the site is still granted.
   return answer.kind === 'yes' ? { kind: 'dropped', pattern } : { kind: 'kept', pattern }
@@ -149,7 +169,7 @@ export async function dropSite(api: PermissionsLike | null, pattern: string): Pr
 
 /** Is this one site already granted? `permissions.contains`. */
 export async function hasSite(api: PermissionsLike | null, pattern: string): Promise<SiteAnswer> {
-  const answer = await ask(api, 'contains', pattern)
+  const answer = await ask(api, 'contains', [pattern])
   if (answer.kind === 'refused') return { kind: 'refused', pattern, reason: answer.reason, sentence: answer.sentence }
   return answer.kind === 'yes' ? { kind: 'held', pattern } : { kind: 'absent', pattern }
 }
@@ -159,18 +179,21 @@ export async function hasSite(api: PermissionsLike | null, pattern: string): Pro
  * has one reader. Each public function names the two outcomes its own question
  * has, and every other ending (no API, a throw, an answer that is neither true
  * nor false) arrives here as the refusal value those functions pass on.
+ *
+ * `patterns` is every origin the one ask carries (T270): a Join's list is the
+ * invitation's and the film site's, and the browser prompts for them together.
  */
 async function ask(
   api: PermissionsLike | null,
   method: 'request' | 'remove' | 'contains',
-  pattern: string,
+  patterns: readonly string[],
 ): Promise<{ kind: 'yes' } | { kind: 'no' } | { kind: 'refused'; reason: RefusalReason; sentence: string }> {
   if (api === null || typeof api[method] !== 'function') {
     note(`refused: no permissions.${method} in this browser`)
     return { kind: 'refused', reason: 'unavailable', sentence: NO_PERMISSIONS_API }
   }
   try {
-    const yes = await api[method]({ origins: [pattern] })
+    const yes = await api[method]({ origins: [...patterns] })
     if (yes === true) return { kind: 'yes' }
     if (yes === false) return { kind: 'no' }
     note(`refused: permissions.${method} answered neither true nor false`)

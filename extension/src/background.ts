@@ -166,6 +166,58 @@ function roomPageView(): RoomPage | null {
 }
 
 /**
+ * T270 / ADR-065 (amended): how long a Join's **short read** waits for the room to
+ * name the page it is watching.
+ *
+ * The page crosses with the room's own `welcome` (`room.ts` emits it as a `page`
+ * event), so this is one round trip of the address the person just joined - the
+ * deadline is for a room that is slow to answer, not a second dial and not a stay.
+ * A read that runs out is not a failed Join: the press asks for the invitation's
+ * origin alone and the film site arrives as `Watch on <site>` (D2).
+ */
+export const ROOM_PAGE_READ_MS = 1200
+
+/**
+ * The page a Join's short read found, written **beside the pending join** (T270).
+ *
+ * The record is beside it rather than inside it because `room.ts` owns the pending
+ * record's shape and its reader keeps the two fields it knows - and because the two
+ * are written at different moments: the pending join before the card asks, this one
+ * when the room answers. It has to outlive the card for the pending join's own
+ * reason (Chrome closes the card at its prompt): `permissions.onAdded` then finishes
+ * a join that must switch the add-on on for **both** origins in one go.
+ *
+ * It lives in `chrome.storage.session` for D3's reason - it dies with the browser,
+ * like the tab id beside it - and it is a page's address, never the room's: the seat
+ * stays the room's one home (§10.2).
+ */
+export const PENDING_FILM_KEY = 'wpAddonJoinFilm'
+
+/** The stored film page of a pending join, or null. Storage is data: read it as one. */
+export function pendingFilmOf(stored: unknown): { tabId: number; url: string } | null {
+  if (typeof stored !== 'object' || stored === null) return null
+  const record = stored as { tabId?: unknown; url?: unknown }
+  if (typeof record.tabId !== 'number' || !Number.isInteger(record.tabId) || record.tabId < 0) return null
+  if (typeof record.url !== 'string' || record.url.trim() === '') return null
+  return { tabId: record.tabId, url: record.url }
+}
+
+/**
+ * T270: the room's page as of now, waiting up to `ms` for a room that is still
+ * answering. `null` is a room watching nothing, or one that did not answer in time
+ * - both ask for the invitation's origin alone.
+ */
+async function roomPageWithin(ms: number): Promise<string | null> {
+  if (roomPage !== null) return roomPage
+  const step = 40
+  for (let waited = 0; waited < ms; waited += step) {
+    await new Promise((resolve) => setTimeout(resolve, step))
+    if (roomPage !== null) return roomPage
+  }
+  return null
+}
+
+/**
  * The view every page is painted from, so a unit test can read what the card is
  * told without a port (T265). Nothing else reads it: a page hears the view.
  */
@@ -719,6 +771,12 @@ export interface RoomAnswer {
    * Absent on every other verb, so a card can tell "no" from "not asked".
    */
   joined?: boolean
+  /**
+   * T270: `roomPage`'s answer - the page the room is watching now, or null for a
+   * room watching nothing and for a read that ran out of time. Absent on every
+   * other verb, for the reason `joined` is.
+   */
+  page?: RoomPage | null
 }
 
 /**
@@ -1102,18 +1160,35 @@ export async function completeJoin(deps: TabDeps, granted: readonly string[]): P
   const reading = sitePattern(pending.invitation, deps.family)
   if (reading.kind === 'refused') {
     await deps.session.remove(PENDING_JOIN_KEY)
+    await deps.session.remove(PENDING_FILM_KEY)
     return { ok: false, sentence: reading.sentence, joined: null }
   }
   if (!granted.some((origin) => sameSite(origin, reading.pattern, reading.origin))) {
     // Another site's grant arrived: this join is still waiting for its own.
     return { ok: false, joined: null }
   }
+  // T270: the page the Join's short read found, so the one prompt granted that site
+  // too. Its pattern is derived here from the page's own address (`pageSite`, the
+  // one grammar for a page) rather than trusted as a string - so a film site the
+  // browser cannot enter is simply not there, and the join stays D2's one origin.
+  const film = pendingFilmOf(await deps.session.get(PENDING_FILM_KEY))
+  const filmSite = film === null || film.tabId !== pending.tabId ? null : pageSite(film.url, deps.family)
+  // One registration covers both origins of the press (the content script runs in
+  // whichever of them the room's tab lands on); a page on the room's own origin is
+  // the same pattern twice, and one site is still one site.
+  const patterns =
+    filmSite === null || filmSite.pattern === reading.pattern
+      ? [reading.pattern]
+      : [reading.pattern, filmSite.pattern]
   // T266: this grant is the room's own origin, so the add-on has taken it - and
   // it is remembered before the registration, because the browser keeps a grant
-  // whose registration failed, and Leave has to be able to give it back.
+  // whose registration failed, and Leave has to be able to give it back. T270: both
+  // origins of the press are remembered, so Leave releases both.
   await rememberGrant(deps.session, reading.pattern)
-  const failure = await switchSiteOn(deps.scripting, reading.pattern)
+  if (filmSite !== null) await rememberGrant(deps.session, filmSite.pattern)
+  const failure = await switchSiteOn(deps.scripting, patterns)
   await deps.session.remove(PENDING_JOIN_KEY)
+  await deps.session.remove(PENDING_FILM_KEY)
   if (failure !== null) {
     view = { ...view, sentence: failure }
     publish()
@@ -1162,20 +1237,26 @@ function sameSite(origin: string, pattern: string, bare: string): boolean {
 }
 
 /**
- * Put one site's content script in place (T257): `document_start`, every frame,
+ * Put the sites' content script in place (T257): `document_start`, every frame,
  * one id. The registration is removed first so a second join for the same site
  * replaces the first rather than colliding with it - an id is unique, so
  * registering twice is an error, and `unregisterContentScripts` with an id that
  * was never registered is another. Both are expected here, and neither is a
  * failure of this ticket: the register that follows is the one that matters.
  *
+ * T270: `patterns` is every origin one press granted - the invitation's and the
+ * page the room is watching - in **one** registration with one id, so Leave still
+ * takes the whole thing off with one call. The browser injects only where it has
+ * given the add-on the site, so a registration that names both is not a wider
+ * permission than the grants behind it.
+ *
  * Returns the sentence to show, or null when the site is switched on.
  */
-async function switchSiteOn(scripting: ScriptingLike | null, pattern: string): Promise<string | null> {
+async function switchSiteOn(scripting: ScriptingLike | null, patterns: readonly string[]): Promise<string | null> {
   if (scripting === null) return SCRIPT_NOT_REGISTERED
   const script: DynamicScript = {
     id: CONTENT_SCRIPT_ID,
-    matches: [pattern],
+    matches: [...patterns],
     js: [CONTENT_SCRIPT_FILE],
     runAt: 'document_start',
     allFrames: true,
@@ -1271,6 +1352,8 @@ export function askedTabId(message: unknown, sender: SenderLike | null): number 
  *                 closes the card at its own prompt), start the room, and finish
  *                 at once when the site is already granted
  *   isJoinedTab   yes or no, read from storage - no other tab gets anything else
+ *   roomPage      (T270) the page the room is watching, read once between the
+ *                 pending join and the card's one prompt
  *   leave         the room, the joined tab, the registration and every grant the
  *                 join path took (T266)
  *   switchSite    (T265) switch the add-on on for the site the room moved to and
@@ -1299,6 +1382,27 @@ export async function handleTabRequest(
   if (message.type === 'isJoinedTab') {
     if (tabId === null) return { ok: false, joined: false, sentence: NO_TAB_SENTENCE }
     return { ok: true, joined: await tabIsJoined(deps.session, tabId) }
+  }
+
+  if (message.type === 'roomPage') {
+    // T270 / ADR-065 (amended): the card's short read, between its pending join
+    // and the browser's one prompt. Only a join that is **still waiting** has a
+    // page to add: a join that finished at once (the invitation's site was
+    // already held) asked for that one origin and never had a prompt to widen.
+    if (tabId === null) return { ok: false, page: null }
+    const pending = pendingJoinOf(await deps.session.get(PENDING_JOIN_KEY))
+    if (pending === null || pending.tabId !== tabId) return { ok: false, page: null }
+    const page = await roomPageWithin(ROOM_PAGE_READ_MS)
+    // A room watching nothing, and one that did not answer in time, both come
+    // back as null: the card then asks for the invitation's origin alone (D2), so
+    // a slow room costs the second site, never the Join.
+    if (page === null) return { ok: true, page: null }
+    // The page is written **beside** the pending join, because `completeJoin` runs
+    // from `permissions.onAdded` after the card may already be gone: it is what
+    // makes the one prompt's second origin a site the add-on is switched on for,
+    // remembers for Leave, and moves the tab onto.
+    await deps.session.set(PENDING_FILM_KEY, { tabId, url: page })
+    return { ok: true, page: { url: page, title: roomPage === page ? roomPageTitle : null } }
   }
 
   if (message.type === 'join') {
@@ -1341,7 +1445,7 @@ export async function handleTabRequest(
     if (page === null || site === null) return { ok: false, sentence: UNFOLLOWABLE_PAGE }
     // The registration comes first: a tab sent to a site the add-on is not
     // switched on for would load the room's page with no panel on it.
-    const failure = await switchSiteOn(deps.scripting, site.pattern)
+    const failure = await switchSiteOn(deps.scripting, [site.pattern])
     if (failure !== null) return { ok: false, sentence: failure }
     // T266: the press granted this site, so it is remembered beside the
     // invitation's own origin. Leave releases every pattern the join path took,
@@ -1397,6 +1501,7 @@ export async function handleTabRequest(
     // nothing about this room outlives the press.
     await deps.session.remove(JOINED_TAB_KEY)
     await deps.session.remove(PENDING_JOIN_KEY)
+    await deps.session.remove(PENDING_FILM_KEY)
     const known = grantedOf(await deps.session.get(GRANTS_KEY))
     const heldHere = await releaseSites(deps, null)
     room.leave(deps.local)
@@ -1409,6 +1514,7 @@ export async function handleTabRequest(
   if (joined === null && pending !== null && pending.tabId !== tabId) return { ok: false, joined: false }
   await deps.session.remove(JOINED_TAB_KEY)
   await deps.session.remove(PENDING_JOIN_KEY)
+  await deps.session.remove(PENDING_FILM_KEY)
   await switchSiteOff(deps.scripting)
   // T266: every grant the join path took, not only the site the record happens to
   // carry - the invitation's own origin and each site a press added (T265). What

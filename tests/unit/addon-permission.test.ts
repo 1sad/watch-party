@@ -35,6 +35,8 @@ class FakePermissions implements PermissionsLike {
   readonly held = new Set<string>()
   /** Every origin passed to `request`, in order. */
   readonly asked: string[] = []
+  /** Each `request` call's own origins, so a test can count the calls (T270). */
+  readonly calls: string[][] = []
   /** Every origin passed to `remove`. */
   readonly removed: string[] = []
   /** Every origin passed to `contains`. */
@@ -48,6 +50,7 @@ class FakePermissions implements PermissionsLike {
 
   async request({ origins }: { origins: string[] }): Promise<boolean> {
     this.asked.push(...origins)
+    this.calls.push([...origins])
     if (this.grant === 'throw') throw new Error('This function must be called during a user gesture')
     if (this.grant === 'no') return false
     for (const origin of origins) this.held.add(origin)
@@ -78,7 +81,7 @@ async function pressJoin(
 ): Promise<{ reading: SiteReading; answer: Awaited<ReturnType<typeof requestSite>> | null }> {
   const reading = sitePattern(invitation, family)
   if (reading.kind === 'refused') return { reading, answer: null }
-  return { reading, answer: await requestSite(api, reading.pattern) }
+  return { reading, answer: await requestSite(api, [reading.pattern]) }
 }
 
 const FULL_ADDRESS = 'http://192.168.1.5:8123/join?c=ABCDEF'
@@ -174,10 +177,36 @@ test('granted: the press asks for the one origin and the browser keeps it', asyn
   assert.ok(api.held.has(CHROME_PATTERN))
 })
 
+test('one press asks for both of a join\'s origins in one call (T270, ADR-065 amended)', async () => {
+  const api = new FakePermissions()
+  const film = 'https://player.test/*'
+  const answer = await requestSite(api, [CHROME_PATTERN, film])
+
+  // One call, both origins in it: the person answers one prompt, and the answer
+  // is named for the first origin it was asked - the room's own.
+  assert.deepEqual(api.calls, [[CHROME_PATTERN, film]])
+  assert.deepEqual(answer, { kind: 'granted', pattern: CHROME_PATTERN })
+  assert.ok(api.held.has(CHROME_PATTERN) && api.held.has(film), 'both sites are the browser\'s now')
+  for (const asked of api.asked) {
+    assert.equal(asked.includes('<all_urls>'), false, 'two origins are two patterns, not all sites')
+  }
+
+  // A refused prompt is one refusal for the whole call, named for the room's own
+  // origin: nothing is half-granted.
+  const refused = new FakePermissions()
+  refused.grant = 'no'
+  assert.deepEqual(await requestSite(refused, [CHROME_PATTERN, film]), {
+    kind: 'denied',
+    pattern: CHROME_PATTERN,
+    sentence: SITE_NOT_GRANTED,
+  })
+  assert.equal(refused.held.size, 0)
+})
+
 test('refused: a browser that answers no is a value, and the site is not granted', async () => {
   const api = new FakePermissions()
   api.grant = 'no'
-  const answer = await requestSite(api, CHROME_PATTERN)
+  const answer = await requestSite(api, [CHROME_PATTERN])
   assert.deepEqual(answer, { kind: 'denied', pattern: CHROME_PATTERN, sentence: SITE_NOT_GRANTED })
   assert.ok(!api.held.has(CHROME_PATTERN), 'a refused prompt grants nothing')
   assert.deepEqual(await hasSite(api, CHROME_PATTERN), { kind: 'absent', pattern: CHROME_PATTERN })
@@ -186,7 +215,7 @@ test('refused: a browser that answers no is a value, and the site is not granted
 test('a call that throws is a refusal value, not an exception', async () => {
   const api = new FakePermissions()
   api.grant = 'throw'
-  const answer = await requestSite(api, CHROME_PATTERN)
+  const answer = await requestSite(api, [CHROME_PATTERN])
   assert.deepEqual(answer, { kind: 'refused', pattern: CHROME_PATTERN, reason: 'failed', sentence: ASK_FAILED })
 
   api.containsMode = 'throw'
@@ -201,7 +230,7 @@ test('a call that throws is a refusal value, not an exception', async () => {
 test('no permissions API at all is a refusal value naming why', async () => {
   assert.equal(permissionsApi(), null, 'a unit test is not an extension page, so there is no chrome.permissions')
   for (const method of [
-    () => requestSite(null, CHROME_PATTERN),
+    () => requestSite(null, [CHROME_PATTERN]),
     () => dropSite(null, CHROME_PATTERN),
     () => hasSite(null, CHROME_PATTERN),
   ]) {
@@ -219,7 +248,7 @@ test('hasSite reads the browser: held when it is granted, absent when it is not'
   assert.deepEqual(await hasSite(api, CHROME_PATTERN), { kind: 'absent', pattern: CHROME_PATTERN })
   assert.deepEqual(api.checked, [CHROME_PATTERN])
 
-  await requestSite(api, CHROME_PATTERN)
+  await requestSite(api, [CHROME_PATTERN])
   assert.deepEqual(await hasSite(api, CHROME_PATTERN), { kind: 'held', pattern: CHROME_PATTERN })
 })
 
@@ -230,8 +259,8 @@ test('Leave drops one site and leaves a second granted site alone (D2)', async (
   assert.ok(one.kind === 'pattern' && two.kind === 'pattern')
   if (one.kind !== 'pattern' || two.kind !== 'pattern') return
 
-  await requestSite(api, one.pattern)
-  await requestSite(api, two.pattern)
+  await requestSite(api, [one.pattern])
+  await requestSite(api, [two.pattern])
   assert.deepEqual([...api.held].sort(), [one.pattern, two.pattern].sort())
 
   assert.deepEqual(await dropSite(api, one.pattern), { kind: 'dropped', pattern: one.pattern })

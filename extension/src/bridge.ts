@@ -167,11 +167,24 @@ export type RoomRequest =
    * view; the background uses it only when a woken worker holds no room page.
    */
   | { type: 'switchSite'; tabId?: number; url: string }
+  /**
+   * T270 / ADR-065 (amended): the card's **short read of the room's own state**,
+   * between the pending join and the browser's one prompt. A Join asks for the
+   * invitation's origin and the origin of the page the room is watching in the same
+   * call, and only the background knows that page - the room's `welcome` snapshot
+   * carries it, and a card cannot read a tab's address before it holds the site.
+   *
+   * The answer is one `RoomPage` (`{ url, title }`), or `page: null` for a room
+   * watching nothing and for a room that has not answered within the read's short
+   * deadline. A read that finds nothing is not a failed Join: the press asks for the
+   * invitation's origin alone, exactly as D2's first draft did.
+   */
+  | { type: 'roomPage'; tabId?: number }
 
-/** The verbs that name a tab (T257, T265), so a listener can tell them from the rest. */
+/** The verbs that name a tab (T257, T265, T270), so a listener can tell them from the rest. */
 export type TabRequest = Extract<
   RoomRequest,
-  { type: 'join' | 'isJoinedTab' | 'leave' | 'switchSite' }
+  { type: 'join' | 'isJoinedTab' | 'leave' | 'switchSite' | 'roomPage' }
 >
 
 /**
@@ -182,7 +195,13 @@ export type TabRequest = Extract<
 export function isTabRequest(message: unknown): message is TabRequest {
   if (typeof message !== 'object' || message === null) return false
   const type = (message as { type?: unknown }).type
-  return type === 'join' || type === 'isJoinedTab' || type === 'leave' || type === 'switchSite'
+  return (
+    type === 'join' ||
+    type === 'isJoinedTab' ||
+    type === 'leave' ||
+    type === 'switchSite' ||
+    type === 'roomPage'
+  )
 }
 
 /**

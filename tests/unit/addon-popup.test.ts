@@ -67,6 +67,8 @@ class FakePermissions implements PermissionsLike {
   readonly held = new Set<string>()
   /** Every origin asked for, in the order the card asked - beside the card's log. */
   readonly asked: string[] = []
+  /** Each `request` call's own origins: a Join makes exactly one (T270). */
+  readonly calls: string[][] = []
   /** What `request` answers: the person's press at the browser's own prompt. */
   grant: 'yes' | 'no' | 'throw' = 'yes'
   /** What `remove` answers. */
@@ -80,7 +82,9 @@ class FakePermissions implements PermissionsLike {
 
   async request({ origins }: { origins: string[] }): Promise<boolean> {
     this.asked.push(...origins)
-    for (const origin of origins) this.log.push(`request:${origin}`)
+    this.calls.push([...origins])
+    // One line per call, so the card's log says how many prompts it made (T270).
+    this.log.push(`request:${origins.join(',')}`)
     if (this.grant === 'throw') throw new Error('This function must be called during a user gesture')
     if (this.grant === 'no') return false
     for (const origin of origins) this.held.add(origin)
@@ -116,6 +120,13 @@ class FakeCard {
   /** What `join` answers: refused, or a throw from a worker that is not there. */
   joinOk = true
   joinSentence: string | null = null
+  /**
+   * What the background's `roomPage` read answers (T270): the page the room is
+   * watching, or null for a room watching nothing and for a read that ran out.
+   */
+  roomPage: { url: string; title: string | null } | null = null
+  /** Whether that read answers `ok` at all: false is the read that named nothing. */
+  roomPageOk = true
   /** What `switchSite` answers (T265): the registration or the move went wrong. */
   switchOk = true
   switchSentence: string | null = null
@@ -150,6 +161,7 @@ class FakeCard {
     await new Promise((resolve) => setTimeout(resolve, 0))
     if (this.dead) throw new Error('Could not establish connection. Receiving end does not exist.')
     if (verb === 'isJoinedTab') return { ok: true, joined: this.isJoined }
+    if (verb === 'roomPage') return { ok: this.roomPageOk, page: this.roomPage }
     if (verb === 'switchSite') {
       return this.switchOk
         ? { ok: true, joined: true }
@@ -212,18 +224,21 @@ test('Join writes the pending join before it asks for the site', async () => {
   const state = await pressJoin(ready(), card.apis)
 
   // The order D2 cannot lose: the background has the pending join (written by
-  // its `join`) before the browser is asked for anything.
-  assert.deepEqual(card.log, ['send:join', `request:${CHROME_PATTERN}`])
+  // its `join`) before the browser is asked for anything - and (T270) the room's
+  // own state is read between them, so the one prompt can name both origins.
+  assert.deepEqual(card.log, ['send:join', 'send:roomPage', `request:${CHROME_PATTERN}`])
 
   // The pending join names this tab - the boundary is the tab (D3) - and the
   // room's own address, read by the app's parser.
-  assert.equal(card.sent.length, 1)
+  assert.equal(card.sent.length, 2)
   assert.equal(card.sent[0]?.type, 'join')
   assert.equal(card.sent[0]?.tabId, 7)
   const target = card.sent[0]?.target as { host: string; port: number; code: string }
   assert.equal(target.host, '192.168.1.5')
   assert.equal(target.port, 8123)
   assert.equal(target.code, 'ABCD23')
+  assert.equal(card.sent[1]?.type, 'roomPage', 'and the read names the same tab')
+  assert.equal(card.sent[1]?.tabId, 7)
 
   // Then the card shows the room it pressed for.
   assert.equal(state.face, 'joined')
@@ -263,9 +278,9 @@ test('a refused grant is one sentence, and nothing half-joined is left behind', 
   assert.equal(state.code, null)
   assert.equal(state.sentence, SITE_NOT_GRANTED)
   // The room the press started ends with the same press: one `leave`, same tab.
-  assert.deepEqual(card.log, ['send:join', `request:${CHROME_PATTERN}`, 'send:leave'])
-  assert.equal(card.sent[1]?.type, 'leave')
-  assert.equal(card.sent[1]?.tabId, 7)
+  assert.deepEqual(card.log, ['send:join', 'send:roomPage', `request:${CHROME_PATTERN}`, 'send:leave'])
+  assert.equal(card.sent[2]?.type, 'leave')
+  assert.equal(card.sent[2]?.tabId, 7)
 })
 
 test('a browser with no permissions API says so rather than prompting', async () => {
@@ -574,6 +589,112 @@ test('a card with no page to name says so and asks nothing (T265)', async () => 
   assert.deepEqual(card.log, [])
   assert.equal(WATCH_STATUS, 'Asking this browser for that site...')
 })
+
+/* -------------------------------------------------------------------------- *
+ * T270 / ADR-065 (amended by the owner's 2026-11-29 answer): Join asks once, for
+ * both origins.
+ *
+ * A room whose film sits on another site used to need two presses - Join, then
+ * `Watch on <site>` - because the first prompt named the invitation's origin
+ * alone. Now the press reads the room's own state between the pending join and
+ * the prompt, and asks for both in one call: the tab still moves and the panel
+ * still opens from `permissions.onAdded`, so the person presses nothing twice.
+ * `Watch on <site>` keeps the one case it was for: a room that moves to a third
+ * site *after* this press.
+ * -------------------------------------------------------------------------- */
+
+test('Join asks for the room\'s site and its film site in one prompt (T270)', async () => {
+  const card = new FakeCard()
+  card.roomPage = { url: PAGE, title: 'Episode 7' }
+  const state = await pressJoin(ready(), card.apis)
+
+  // Exactly one `permissions.request`, carrying both origins: the invitation's
+  // own (Chrome keeps the port) and the page the room is watching (D2, amended).
+  assert.deepEqual(card.permissions.calls, [[CHROME_PATTERN, PAGE_PATTERN]])
+  assert.deepEqual(card.log, ['send:join', 'send:roomPage', `request:${CHROME_PATTERN},${PAGE_PATTERN}`])
+
+  // The press still lands the room, with no second press behind it.
+  assert.equal(state.face, 'joined')
+  assert.equal(state.code, 'ABCD23')
+  assert.equal(state.sentence, null)
+
+  // Both sites are the browser's now, which is what makes one Leave able to give
+  // both back and `Watch on <site>` unnecessary for either (below).
+  assert.deepEqual([...card.permissions.held], [CHROME_PATTERN, PAGE_PATTERN])
+  for (const asked of card.permissions.asked) {
+    assert.equal(asked.includes('<all_urls>'), false, 'two origins are two patterns, never all sites')
+  }
+})
+
+test('the second origin is written in this browser\'s grammar (T270)', async () => {
+  const firefox = new FakeCard()
+  firefox.family = 'firefox'
+  firefox.roomPage = { url: PAGE, title: null }
+  await pressJoin(ready(), firefox.apis)
+  // Firefox 121 drops the port in both patterns (bug 1362809); the origins are
+  // still those two sites and nothing wider.
+  assert.deepEqual(firefox.permissions.calls, [['http://192.168.1.5/*', 'https://player.test/*']])
+})
+
+test('a room watching nothing asks for the invitation\'s origin alone (T270)', async () => {
+  // `roomPage` is null: the room has no page, and the read finds nothing to add.
+  const card = new FakeCard()
+  const state = await pressJoin(ready(), card.apis)
+  assert.deepEqual(card.permissions.calls, [[CHROME_PATTERN]])
+  assert.deepEqual(card.log, ['send:join', 'send:roomPage', `request:${CHROME_PATTERN}`])
+  assert.equal(state.face, 'joined', 'the join still lands: the read is not the press')
+})
+
+test('a read that names no site is the invitation\'s origin alone, never a dead Join (T270)', async () => {
+  // The background answers but names no page: a room that did not answer in time.
+  const quiet = new FakeCard()
+  quiet.roomPageOk = false
+  const state = await pressJoin(ready(), quiet.apis)
+  assert.deepEqual(quiet.permissions.calls, [[CHROME_PATTERN]])
+  assert.equal(state.face, 'joined')
+
+  // And a page the browser cannot hold a grant for (a file room) is the same
+  // single origin: `pageSite` is the one grammar, and it refuses this address.
+  const local = new FakeCard()
+  local.roomPage = { url: 'file:///C:/films/a.mkv', title: null }
+  await pressJoin(ready(), local.apis)
+  assert.deepEqual(local.permissions.calls, [[CHROME_PATTERN]])
+})
+
+test('a film on the room\'s own server is one origin, not two (T270)', async () => {
+  const card = new FakeCard()
+  card.roomPage = { url: 'http://192.168.1.5:8123/film.html', title: null }
+  await pressJoin(ready(), card.apis)
+  assert.deepEqual(card.permissions.calls, [[CHROME_PATTERN]], 'the same pattern twice is one site')
+})
+
+test('after the one press, `Watch on <site>` is offered for neither origin (T270)', async () => {
+  const card = new FakeCard()
+  card.roomPage = { url: PAGE, title: null }
+  await pressJoin(ready(), card.apis)
+
+  // The room's film page: its grant is one this press took, so the row is not
+  // offered - the room lands with its chat already on it.
+  const onFilm = await settleWatching(onPage(), card.apis)
+  assert.equal(onFilm.watching?.covered, true)
+  assert.equal(showsWatchRow(onFilm), false)
+
+  // The room's own server, when the room is on a page there: the same answer, for
+  // the other origin this press granted.
+  const serverPage = cardFromView(
+    joined(),
+    view({ joined: true, code: 'ABCD23', page: { url: 'http://192.168.1.5:8123/film.html', title: null } }),
+    'chrome',
+  )
+  const onServer = await settleWatching(serverPage, card.apis)
+  assert.equal(onServer.watching?.pattern, CHROME_PATTERN)
+  assert.equal(onServer.watching?.covered, true)
+  assert.equal(showsWatchRow(onServer), false)
+
+  // Both origins are in the one list Leave releases (T266's list).
+  assert.deepEqual([...card.permissions.held].sort(), [CHROME_PATTERN, PAGE_PATTERN].sort())
+})
+
 
 /* -------------------------------------------------------------------------- *
  * T267 / D2, D3: the card never claims a room it cannot show.
