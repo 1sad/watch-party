@@ -96,6 +96,30 @@ export function successorOf(
 }
 
 /**
+ * T247 / `spec.md` §14 ("Old host returns"), ADR-016 rule 3: the epoch on a node
+ * link is what keeps a host that was merely frozen from taking the room back.
+ * Two readings, both by the number alone, so they are settled here rather than
+ * inside the socket:
+ *
+ * - `peerEpochStale()` - a node dialled in claiming an older epoch than this
+ *   room's. It is the app the room left behind and it is told who holds the room
+ *   now; a claim it cannot read (no `lastEpoch`, §5's optional field, or a node
+ *   that is not a room's) is not a stale one.
+ * - `superseded()` - a received `authorityChanged` names an epoch beyond this
+ *   node's, so this node's own room is the fork and it must stop serving it.
+ */
+export function peerEpochStale(mine: number, theirs: unknown): boolean {
+  if (typeof theirs !== 'number' || !Number.isFinite(theirs)) return false
+  return theirs < mine
+}
+
+/** The other half of the same rule: this node is the one that was left behind. */
+export function superseded(mine: number, change: { epoch: number; memberId: string }): boolean {
+  if (!Number.isFinite(change.epoch)) return false
+  return change.epoch > mine
+}
+
+/**
  * T05 / `spec.md` §14, ADR-024: the app that just died was the **owner's**, so
  * this room ends rather than moving. File mode is the deliberate exception to
  * "the room outlives its owner": the owner's app holds the only copy of the

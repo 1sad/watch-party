@@ -114,13 +114,15 @@ test('T04: adopting the room\'s list dials the peers this side owns, one hello e
 
   opened[0]?.emit('open')
   assert.equal(mesh.ends(), 1)
-  // The link says who is calling and which room it is (ADR-044), and where the
-  // peer can dial back - the same `host:port` a page's hello carries.
+  // The link says who is calling and which room it is (ADR-044), where the peer
+  // can dial back - the same `host:port` a page's hello carries - and which epoch
+  // of the room it believes in, so T247 can tell a frozen host from a live one.
   assert.deepEqual(opened[0]?.frames()[0], {
     type: 'hello',
     code: 'ROOM01',
     node: true,
     address: '127.0.0.1:6002',
+    lastEpoch: 0,
   })
   assert.deepEqual(mesh.up(), ['127.0.0.1:6003'])
   mesh.close()
@@ -165,6 +167,109 @@ test('T04: a node that dialled in is an end, answers the room\'s ping, and carri
 
   link.dropped()
   assert.equal(mesh.ends(), 0)
+  mesh.close()
+})
+
+test('T247: twenty seconds of silence is a peer that is gone, and the node that dialled it is told once', async () => {
+  const opened: FakeSocket[] = []
+  const gone: string[] = []
+  const mesh = createMesh({
+    code: () => 'ROOM01',
+    address: () => '127.0.0.1:6002',
+    open: (url) => {
+      const socket = new FakeSocket(url)
+      opened.push(socket)
+      return socket
+    },
+    pingMs: 20,
+    silenceMs: 80,
+    deadMs: 240,
+    dead: (address) => gone.push(address),
+    log: () => {},
+  })
+  mesh.adopt([{ id: 'c', address: '127.0.0.1:6003' }])
+  opened[0]?.emit('open')
+  assert.equal(mesh.ends(), 1)
+
+  // §14 row 3: at 10 s (80 ms here) the link is dropped and dialled again, and
+  // that alone is not a dead app - the room does not move on a blip.
+  await sleep(120)
+  assert.deepEqual(gone, [], 'a peer over the link rung is suspect, not gone')
+  assert.equal(opened[0]?.closed, true)
+
+  // 20 s of silence (240 ms here), counted for the peer and not for the link the
+  // sweep re-dialled: that is a host that is gone, and it is said once.
+  await sleep(220)
+  assert.deepEqual(gone, ['127.0.0.1:6003'])
+  await sleep(200)
+  assert.deepEqual(gone, ['127.0.0.1:6003'], 'one silence is one report, however many dials it takes')
+  mesh.close()
+})
+
+test('T247: a peer that is answering is never reported gone, and a resumed one starts over', async () => {
+  const opened: FakeSocket[] = []
+  const gone: string[] = []
+  const mesh = createMesh({
+    code: () => 'ROOM01',
+    address: () => '127.0.0.1:6002',
+    open: (url) => {
+      const socket = new FakeSocket(url)
+      opened.push(socket)
+      return socket
+    },
+    pingMs: 20,
+    silenceMs: 80,
+    deadMs: 240,
+    dead: (address) => gone.push(address),
+    log: () => {},
+  })
+  mesh.adopt([{ id: 'c', address: '127.0.0.1:6003' }])
+  opened[0]?.emit('open')
+  // The room's own beat, answered: a happy peer never reaches the dead rung.
+  for (let beat = 0; beat < 12; beat += 1) {
+    opened[0]?.emit('message', JSON.stringify({ type: 'pong', t0: 1, t1: 2, t2: 3 }))
+    await sleep(40)
+  }
+  assert.deepEqual(gone, [])
+
+  // Then it stops answering: 20 s of silence is now the difference, and one
+  // report is all the mesh says for it.
+  await sleep(400)
+  assert.deepEqual(gone, ['127.0.0.1:6003'])
+  mesh.close()
+})
+
+test('T247: a node link carries the epoch it believes in, and an authority change comes back on it', async () => {
+  const opened: FakeSocket[] = []
+  const changes: { epoch: number; memberId: string }[] = []
+  const mesh = createMesh({
+    code: () => 'ROOM01',
+    address: () => '127.0.0.1:6002',
+    open: (url) => {
+      const socket = new FakeSocket(url)
+      opened.push(socket)
+      return socket
+    },
+    pingMs: 1_000,
+    silenceMs: 60_000,
+    epoch: () => 3,
+    authority: (change) => changes.push({ epoch: change.epoch, memberId: change.memberId }),
+    log: () => {},
+  })
+  mesh.adopt([{ id: 'c', address: '127.0.0.1:6003' }])
+  opened[0]?.emit('open')
+  // ADR-016 rule 3: the node says which room it thinks it is in, so a host that
+  // was frozen and resumed can be told it is out of date (T247).
+  assert.equal(opened[0]?.frames()[0]?.lastEpoch, 3)
+
+  // The authority's answer on the same link: this node's room is the fork.
+  opened[0]?.emit(
+    'message',
+    JSON.stringify({ type: 'authorityChanged', epoch: 4, memberId: 'seat-b', reason: 'link_closed' }),
+  )
+  assert.deepEqual(changes, [{ epoch: 4, memberId: 'seat-b' }])
+  // It is the mesh's own upkeep, not a page's frame through a third node.
+  assert.equal(mesh.foreign(), 0)
   mesh.close()
 })
 

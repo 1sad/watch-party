@@ -14,7 +14,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { helloWithNodeAddress, helloWithSeat, parseDialAddress, successorOf } from '../../src/server/node.ts'
+import {
+  helloWithNodeAddress,
+  helloWithSeat,
+  parseDialAddress,
+  peerEpochStale,
+  successorOf,
+  superseded,
+} from '../../src/server/node.ts'
 import type { NodeAddress, RoomSeat, RoomStateFrame } from '../../src/shared/protocol.ts'
 
 function seat(id: string, joinedAt: number): RoomSeat {
@@ -100,6 +107,45 @@ test('T08: a seat whose app has left has no node, so the successor is the live o
     successorOf(state(seats, [...nodes, { memberId: 'bob', address: '10.0.0.6:5002' }], 'sam'), 'sam'),
     { memberId: 'bob', address: '10.0.0.6:5002' },
   )
+})
+
+test('T247: the epoch on a node link keeps a frozen host out (§4.4 rule 3, ADR-016)', () => {
+  // T247 / §14 row 3: the host that was frozen believes in epoch 3; the room it
+  // left is at 4. Both readings of that are the number alone, and both are here.
+  assert.equal(peerEpochStale(4, 3), true, 'an older node is told who holds the room')
+  assert.equal(peerEpochStale(3, 3), false, 'the same epoch is the same room')
+  assert.equal(peerEpochStale(3, 4), false, 'a newer node has nothing to be told')
+  assert.equal(peerEpochStale(3, undefined), false, 'a node that names none is not read as stale')
+  assert.equal(peerEpochStale(3, Number.NaN), false)
+
+  // The other reading: a frame beyond this node's own epoch says this node is
+  // the fork, so it steps down instead of serving a room that moved without it.
+  assert.equal(superseded(3, { epoch: 4, memberId: 'alex' }), true)
+  assert.equal(superseded(4, { epoch: 4, memberId: 'alex' }), false, 'its own transfer is not a second one')
+  assert.equal(superseded(4, { epoch: 3, memberId: 'alex' }), false, 'a stale claim is refused, never obeyed')
+  assert.equal(superseded(4, { epoch: Number.NaN, memberId: 'alex' }), false)
+})
+
+test('T247: the silence names the address the successor is read without', () => {
+  // T247: a frozen host never closes its link, so the address the mesh reports is
+  // the only thing that tells the successor's read which app is dead - the room's
+  // own node is listed under its seat and §4.4 rule 1 must skip it.
+  const seats = [seat('sam', 100), seat('alex', 200)]
+  const nodes = [
+    { memberId: 'sam', address: '10.0.0.5:5001' },
+    { memberId: 'alex', address: '10.0.0.6:5002' },
+  ]
+  assert.deepEqual(successorOf(state(seats, nodes, '', 0), '', '10.0.0.5:5001'), {
+    memberId: 'alex',
+    address: '10.0.0.6:5002',
+  })
+  // After the move the same list cannot hand the room back to the app that was
+  // frozen (rule 3): the seat that resumed is an ordinary member, and the room
+  // goes to whoever is left.
+  assert.deepEqual(successorOf(state(seats, nodes, 'alex', 1), 'alex', '10.0.0.6:5002'), {
+    memberId: 'sam',
+    address: '10.0.0.5:5001',
+  })
 })
 
 test('T03: a node puts its own address on the hello it relays, and nothing else', () => {

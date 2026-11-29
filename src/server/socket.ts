@@ -14,6 +14,7 @@ import {
   stateFrame,
   warningFrame,
   type AuthorityChangeReason,
+  type AuthorityChangedFrame,
   type ChatMessage,
   type ClientFrame,
   type ErrorCode,
@@ -62,7 +63,9 @@ import {
   NODE_SETTLE_MS,
   ownerAppDied,
   parseDialAddress,
+  peerEpochStale,
   successorOf,
+  superseded,
   type DialAddress,
 } from './node.ts'
 import { createReplica, replicateRoom, restoreRoomInto, type RoomReplica } from './replica.ts'
@@ -335,6 +338,26 @@ export function attachRoomSocket(
    * (a link's `hello`, `peers`, `ping`) is this file's protocol.
    */
   let joinedCode: string | null = null
+  /**
+   * T247 / §14 row 3: the relay links this app holds, so a peer that goes
+   * **silent** - a frozen app never closes its socket - can be handed the room's
+   * own failure. The mesh is the half that can see a silence (§4.4's 20 s); each
+   * relay whose dialled app it is treats it as the close it never got.
+   */
+  const silentWatchers = new Set<(address: string) => void>()
+  /**
+   * T247: does this app serve a room of its own - a seat is here - rather than
+   * merely relaying one? The creator of a room never sets `servesRoom` (it was
+   * never handed the room by a transfer), so this is the reading that tells the
+   * two apart, and both the step-down and the node's `peers` answer need it.
+   */
+  const servesOwnRoom = (): boolean => room.members.size > 0
+  const peerSilent = (address: string): void => {
+    // The app that holds the room is not a relay to anybody: its own room does
+    // not fail over because a peer stopped answering.
+    if (servesRoom || servesOwnRoom()) return
+    for (const watcher of [...silentWatchers]) watcher(address)
+  }
   const mesh =
     options.mesh ??
     createMesh({
@@ -344,6 +367,9 @@ export function attachRoomSocket(
       code: () => joinedCode ?? room.code,
       address: ownAddress,
       log,
+      dead: peerSilent,
+      epoch: () => room.authority.epoch,
+      authority: (change) => stepDown(change),
     })
   /** T04: the node links a peer dialled into this app, closed with their sockets. */
   const inboundLinks = new Map<PeerSocket, InboundLink>()
@@ -517,6 +543,39 @@ export function attachRoomSocket(
     return { kind: 'redial', target }
   }
 
+  /**
+   * T247 / §14 row 3 ("Old host returns"), ADR-016 rule 3: a node link has said
+   * the room moved, at an epoch beyond this app's own. This app was frozen while
+   * that happened, so the room it still serves is the fork. It stops serving,
+   * keeps what it had for the relay's use, and points every window that re-dials
+   * at the node that does hold the room - where the window's own seat and proof
+   * re-seat it as an ordinary member. It never reclaims: its old epoch is refused
+   * `stale_host` by the room that has the room now.
+   */
+  function stepDown(change: AuthorityChangedFrame): void {
+    if (!servesOwnRoom() || !superseded(room.authority.epoch, change)) return
+    const target = parseDialAddress(room.nodes.get(change.memberId) ?? '')
+    if (target === null) {
+      // Without the new host's address there is nowhere to hand the window to,
+      // and seating it in this room would be the fork again by another route.
+      log(`[node] stepped-down pending seat=${change.memberId} (no address)`)
+      return
+    }
+    servesRoom = false
+    roomTarget = target
+    transfer = null
+    // The room's facts follow the node that holds it; this process is a relay
+    // now, and its own room is kept for nothing but the seats' names.
+    room.authority = { memberId: change.memberId, epoch: change.epoch }
+    log(`[node] stepped-down epoch=${change.epoch} seat=${change.memberId} target=${target.host}:${target.port}`)
+    // Each window's own ladder re-dials its sidecar; `roomTarget` (below) sends
+    // that re-dial on to the room's new host instead of seating it here.
+    for (const socket of [...sockets.keys()]) {
+      closing.add(socket)
+      socket.close()
+    }
+  }
+
   /** What the relay can ask of the node it belongs to (`relayToRoom()`). */
   const nodeLink: NodeHooks = {
     address: ownAddress,
@@ -529,6 +588,12 @@ export function attachRoomSocket(
     peers: (members) => mesh.adopt(members),
     lost: linkLost,
     serve: handoff,
+    watchSilence: (watcher) => {
+      silentWatchers.add(watcher)
+      return () => {
+        silentWatchers.delete(watcher)
+      }
+    },
   }
 
   /**
@@ -883,8 +948,11 @@ export function attachRoomSocket(
     // room: the room is here now, and the page is a seat of it - the query still
     // names the app that is gone, which is exactly why it must not be followed.
     const named = isLoopback(request.socket.remoteAddress) ? relayTargetOf(request.url) : null
-    if (named !== null && !servesRoom) {
-      relayToRoom(socket, request, roomTarget ?? named, log, replica, nodeLink)
+    // T247 / §14 row 3: a window that re-dials after this app stepped down has
+    // no room on its own query any more - the target is where the room moved.
+    const target = roomTarget ?? named
+    if (target !== null && !servesRoom) {
+      relayToRoom(socket, request, target, log, replica, nodeLink)
       return
     }
     seatConnection(socket, request)
@@ -930,9 +998,21 @@ export function attachRoomSocket(
     }
     const link = mesh.accept(address, (out) => send(socket, out))
     inboundLinks.set(socket, link)
+    // T247 / ADR-016 rule 3: a node that dials in with an older epoch is the app
+    // the room left behind - frozen, then resumed. One frame says who holds the
+    // room now; its own epoch is refused `stale_host` from that moment on, so it
+    // cannot reclaim.
+    if (transfer !== null && peerEpochStale(room.authority.epoch, frame.lastEpoch)) {
+      send(socket, authorityChangedFrame(transfer))
+      log(`[mesh] stale addr=${address} epoch=${room.authority.epoch}`)
+    }
     // The room's list, straight away: the dialling side may have learned it only
     // from this app's own `roomState`, and a node dials every node it is told of.
-    send(socket, peersFrame(room.nodes))
+    // Only a node that serves a room has a list to send: a relaying node's
+    // `room.nodes` is the empty room it happens to hold, and sending that would
+    // tell the peer the room has no nodes - which is how a returned host lost
+    // the link back to the room it has to step down to (T247).
+    if (servesOwnRoom()) send(socket, peersFrame(room.nodes))
     log(`[mesh] accepted addr=${address}`)
   }
 
@@ -1611,6 +1691,25 @@ function relayToRoom(
     page.close()
   }
 
+  /**
+   * T247 / §14 row 3, ADR-016: the app this page is relaying to has been silent
+   * for the room's 20 s - a frozen app never closes this socket, so the mesh's
+   * silence is the close. The relay treats it as one: the same settle, the same
+   * successor, and this page handed to whoever took the room with its player
+   * untouched. The socket is dropped first so no frame is answered from a room
+   * that has moved.
+   */
+  const stopWatching = node.watchSilence((address) => {
+    const target = dialled
+    if (finished || target === null) return
+    if (`${target.host}:${target.port}` !== address) return
+    const current = link
+    link = null
+    open = false
+    if (current !== null) current.terminate()
+    void failover(target)
+  })
+
   page.on('message', (data: unknown, isBinary: boolean) => {
     if (isBinary || finished) return
     let text = String(data)
@@ -1630,6 +1729,7 @@ function relayToRoom(
   })
   page.on('close', () => {
     finished = true
+    stopWatching()
     const current = link
     link = null
     if (current === null) return
@@ -1674,6 +1774,12 @@ interface NodeHooks {
   lost(deadAddress: string | null): Promise<LinkFailover>
   /** Seat this page in the room this node now serves, with the hello it already sent. */
   serve(socket: PeerSocket, request: IncomingMessage, hello: string | null): void
+  /**
+   * T247 / §14 row 3: a peer's node link has been silent for the room's 20 s.
+   * The relay whose dialled app it is treats that as the close it never got; a
+   * relay to anybody else does nothing. The return value stops the telling.
+   */
+  watchSilence(watcher: (address: string) => void): () => void
 }
 
 /**

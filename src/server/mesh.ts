@@ -3,9 +3,15 @@
  *
  * A node is not a room member and relays nothing (ADR-061): the links between
  * nodes carry the mesh's own upkeep - a link's `hello` (gated by the room code,
- * ADR-044), the room's own 5 s ping (§6.1's beat), and the fact that the peer is
- * up - and nothing else. A page's frames go from its own node straight to the
- * room's authority and back, one hop, never through a third node.
+ * ADR-044, and naming the epoch its side believes in, T247), the room's own 5 s
+ * ping (§6.1's beat), and the fact that the peer is up - and nothing else. The
+ * one exception is the authority's own `authorityChanged` back to a node that
+ * dialled in out of date: one hop from the room, never through a third node.
+ *
+ * §14's two rungs are here (T247): a peer silent for 10 s is `suspect` and its
+ * link is dialled again; a peer silent for 20 s is a host that is gone, and the
+ * node that dialled it is told so - a frozen app never closes its socket, so
+ * this is the only place the room can learn it has been left behind.
  *
  * The authority names the room's nodes in one `peers` frame (T04, `socket.ts`);
  * every node adopts that list: it dials the nodes it has no link to and drops
@@ -21,7 +27,7 @@
 
 import { WebSocket } from 'ws'
 
-import type { PeerNode, PeersFrame, ServerFrame } from '../shared/protocol.ts'
+import type { AuthorityChangedFrame, PeerNode, PeersFrame, ServerFrame } from '../shared/protocol.ts'
 import { parseDialAddress } from './node.ts'
 
 /**
@@ -31,11 +37,23 @@ import { parseDialAddress } from './node.ts'
 export const PEER_PING_MS = 5_000
 
 /**
- * §6.1's first presence rung, applied to a node link: a peer silent for 10 s is
- * down. It is not the room's authority rule (§4.4's transfer runs on a **close**
- * after its 300 ms settle); this only says which nodes the mesh thinks are up.
+ * §14's first presence rung, applied to a node link: a peer silent for 10 s is
+ * `suspect`, so its link is dropped and dialled again. That alone moves nothing
+ * in the room - it only says which nodes the mesh thinks are answering.
  */
 export const PEER_SILENCE_MS = 10_000
+
+/**
+ * T247 / §14 row 3, ADR-016: **20 s** of silence is a host that is gone, not a
+ * link that blipped. The room's authority moves on it exactly as it moves on a
+ * close (§4.4), because a frozen app never closes its sockets - the mesh is the
+ * only thing that can see it, and this is the rung that says so.
+ *
+ * The count is the peer's, not the link's: the 10 s rung drops and re-dials, so
+ * a link-by-link timer would start again at every dial and a frozen host would
+ * never be 20 s silent.
+ */
+export const PEER_DEAD_MS = 20_000
 
 /** The room's node list as a `peers` frame: sorted, so two nodes hold the same list. */
 export function peersFrame(nodes: ReadonlyMap<string, string>): PeersFrame {
@@ -102,6 +120,26 @@ export interface MeshOptions {
   log?: (line: string) => void
   pingMs?: number
   silenceMs?: number
+  deadMs?: number
+  /**
+   * T247 / §14 row 3: a peer has been silent for the room's 20 s. The node that
+   * dialled it decides what that costs - for the app that holds the room, the
+   * room moves; for any other peer, nothing does.
+   */
+  dead?: (address: string) => void
+  /**
+   * ADR-016 rule 3 / T247: the epoch this node's own room believes in, put on
+   * every node link's `hello` (`lastEpoch`, §5's field). A node that dials in
+   * with an older one is the app the room left behind, and the authority tells
+   * it so on the link it just opened.
+   */
+  epoch?: () => number
+  /**
+   * The authority on the far side of a node link says the room moved. A node
+   * whose own epoch is older has been superseded and must stop serving the room
+   * (ADR-016: a returning host never reclaims).
+   */
+  authority?: (change: AuthorityChangedFrame) => void
 }
 
 interface Link {
@@ -124,9 +162,23 @@ export function createMesh(options: MeshOptions): Mesh {
   const log = options.log ?? (() => {})
   const pingMs = options.pingMs ?? PEER_PING_MS
   const silenceMs = options.silenceMs ?? PEER_SILENCE_MS
+  // §14 row 3's 20 s in the app; a test that shortens the link's rung shortens
+  // this one with it, so the two rungs keep their order.
+  const deadMs = options.deadMs ?? (options.silenceMs === undefined ? PEER_DEAD_MS : silenceMs * 2)
+  const dead = options.dead
+  const epoch = options.epoch ?? (() => 0)
+  const authority = options.authority
 
   /** One link per peer address, whichever way the pair's rule dialled it. */
   const links = new Map<string, Link>()
+  /**
+   * When each peer was last heard, by address rather than by link: the 10 s rung
+   * drops the link and the sweep dials it again, so a per-link clock would never
+   * reach §14's 20 s for a host that is frozen rather than gone.
+   */
+  const lastHeard = new Map<string, number>()
+  /** The peers this node has already reported dead once for this silence. */
+  const reported = new Set<string>()
   /** The room's node list as the authority last sent it. */
   let wanted: PeerNode[] = []
   let foreignFrames = 0
@@ -152,6 +204,10 @@ export function createMesh(options: MeshOptions): Mesh {
    */
   const heard = (link: Link, data: unknown): void => {
     link.lastSeen = now()
+    // A peer that speaks is a peer that is up: the 20 s clock starts again, and
+    // a silence already reported is over.
+    lastHeard.set(link.address, link.lastSeen)
+    reported.delete(link.address)
     const frame = readFrame(data)
     if (frame === null) return
     if (frame.type === 'ping') {
@@ -163,6 +219,14 @@ export function createMesh(options: MeshOptions): Mesh {
       return
     }
     if (frame.type === 'pong' || frame.type === 'peers' || frame.type === 'hello') return
+    // T247: the authority on the far side of this link says the room moved, one
+    // hop and not through a third node (ADR-061) - it is the answer to this
+    // node's own stale `lastEpoch`, and the node that hears it must stop serving.
+    if (frame.type === 'authorityChanged') {
+      const change = readAuthorityChange(frame)
+      if (change !== null) authority?.(change)
+      return
+    }
     foreignFrames += 1
     log(`[mesh] foreign type=${String(frame.type)} addr=${link.address}`)
   }
@@ -173,6 +237,9 @@ export function createMesh(options: MeshOptions): Mesh {
     const socket = open(`ws://${target.host}:${target.port}/`)
     const link: Link = { address, socket, reply: null, open: false, lastSeen: now(), lastPing: 0 }
     links.set(address, link)
+    // A peer dialled but not yet heard from counts from the dial: one that never
+    // answers is as silent as one that stopped (§14 row 3).
+    if (!lastHeard.has(address)) lastHeard.set(address, link.lastSeen)
     socket.on('open', () => {
       if (links.get(address) !== link) return
       link.open = true
@@ -184,6 +251,9 @@ export function createMesh(options: MeshOptions): Mesh {
           code: code(),
           node: true,
           ...(own === null ? {} : { address: own }),
+          // T247 / ADR-016 rule 3: what this node's room believes. The authority
+          // on the other end compares it and tells an old one that it is old.
+          lastEpoch: epoch(),
         }),
       )
       log(`[mesh] link addr=${address}`)
@@ -222,6 +292,11 @@ export function createMesh(options: MeshOptions): Mesh {
       forget(link)
       if (link.socket !== null) link.socket.close()
     }
+    for (const address of [...lastHeard.keys()]) {
+      if (keep.has(address)) continue
+      lastHeard.delete(address)
+      reported.delete(address)
+    }
     for (const peer of wanted) ensure(peer.address)
   }
 
@@ -246,6 +321,16 @@ export function createMesh(options: MeshOptions): Mesh {
       link.lastPing = at
       link.socket.send(JSON.stringify({ type: 'ping', t0: at }))
     }
+    // §14 row 3 / ADR-016: 20 s of silence is a host that is gone. Reported once
+    // per silence, and cleared the moment the peer speaks again (`heard()`), so
+    // a peer that was merely frozen is re-linked by the sweep above and never
+    // reported twice for one episode.
+    for (const [address, heardAt] of [...lastHeard]) {
+      if (at - heardAt <= deadMs || reported.has(address)) continue
+      reported.add(address)
+      log(`[mesh] gone addr=${address}`)
+      dead?.(address)
+    }
     for (const peer of wanted) ensure(peer.address)
   }
 
@@ -264,6 +349,8 @@ export function createMesh(options: MeshOptions): Mesh {
       }
       const link: Link = { address, socket: null, reply, open: true, lastSeen: now(), lastPing: 0 }
       links.set(address, link)
+      lastHeard.set(address, link.lastSeen)
+      reported.delete(address)
       return {
         heard: (data) => {
           if (links.get(address) === link) heard(link, data)
@@ -289,6 +376,8 @@ export function createMesh(options: MeshOptions): Mesh {
         if (link.socket !== null) link.socket.close()
       }
       links.clear()
+      lastHeard.clear()
+      reported.clear()
     },
   }
 }
@@ -305,4 +394,13 @@ function readFrame(data: unknown): (Record<string, unknown> & { type: string; t0
   const type = (parsed as { type?: unknown }).type
   if (typeof type !== 'string') return null
   return parsed as Record<string, unknown> & { type: string; t0?: unknown }
+}
+
+/** T247: the one frame an authority sends a node that has come back out of date. */
+function readAuthorityChange(frame: Record<string, unknown>): AuthorityChangedFrame | null {
+  const epoch = frame.epoch
+  const memberId = frame.memberId
+  if (typeof epoch !== 'number' || !Number.isFinite(epoch)) return null
+  if (typeof memberId !== 'string') return null
+  return { type: 'authorityChanged', epoch, memberId, reason: 'link_closed' }
 }
