@@ -458,7 +458,7 @@ third node.
 | m→a | `hello` | `{code, name?, lastEpoch, id?, proof?, address?, node?}` | creates or joins; `name` may be absent (R26); `id` is the page's stored seat and `proof` its secret (ADR-033 rule 1, ADR-053 as amended 2026-11-25) - a `hello` naming an occupied seat without the matching proof is seated as a fresh member, and a client with neither still joins; `address` is a node's dial address (relayed onto the page's hello by its own app) and `node: true` marks a node link, which passes the same gate as a page (ADR-044) and never opens a seat |
 | a→m | `welcome` | `{selfId, room, members, chatTail, epoch, proof?, nodes?}` | full snapshot; `proof` is that member's own seat secret (ADR-053), sent to it alone and never in a broadcast; `nodes` is the room's app addresses by seat (§4.4) |
 | a→n | `roomState` | `{room, seats, chatTail, epoch, nodes}` | the replica, sent to every node on its welcome and on every change of page, media, members or controllers; a page ignores a frame it does not know (§5), so the same broadcast may carry it. `seats` carry `proofHash` = `sha256(proof)` and never the proof (ADR-061) |
-| a→n | `peers` | `{peers[]}` | every node's dial address (and its seat), on a node's join and on a promotion; one link per pair, dialled by the node whose `host:port` sorts lower |
+| a→n | `peers` | `{peers[]}` | every node's dial address (and its seat), on a node's join, on a promotion, and when a seat's close removes a node; one link per pair, dialled by the node whose `host:port` sorts lower |
 | a→m | `members` | `{members}` | on join/leave/rename/offset |
 | m→a | `ping` | `{t0}` | clock sync + liveness |
 | a→m | `pong` | `{t0, t1, t2}` | see §6.1 |
