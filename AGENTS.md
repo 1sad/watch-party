@@ -21,15 +21,22 @@ first (204-211), then the worker that survives going to sleep, page following, t
 mid-film join (215-220). `npm run addon:package` writes both zips beside `docs/install-addon.md` and its pictures (222);
 nothing is signed, uploaded or on a store - Firefox is unit-checked only and its signed `.xpi` needs the owner's Mozilla
 account (ADR-057);
-**M3 "the room obeys"** (ready gate, buffering, reconnects, cinema mode - 7-9 tickets) follows it. 51 and 52 are `blocked` on
-the M3 plan (the phase record the owner keeps on their machine).
+**M3 "the room obeys"** (ready gate, buffering, reconnects, cinema mode) is **closed** - 31 tickets, three ADRs
+(ADR-060, ADR-063, ADR-064), two phase reviews. The room pauses and starts together, names who it waits for, flags a
+different copy and puts it back in one press, floats the chat over the picture in cinema mode, blocks the peer block
+with a remembered per-site switch, and moves its authority when the host goes silent: after 20 s the earliest-joined
+online member takes the room, a restarted host returns as an ordinary member with §14's line and cannot reclaim, and
+the survivor's invitation and served code follow the room so a browser guest joins from the address on screen. 51 is
+retired (its volume control shipped in M2b) and 52 stays `blocked` on the owner's answer about R6.
 **0.6.0 is the shipped build** — its portable files and both add-on files (the Firefox one signed by Mozilla as an
 unlisted build) are attached to the `v0.6.0` tag in GitHub Releases; nothing is on a store or a server. The only status line kept current is the phase record on the owner's machine (`.scratch/<phase>/spec.md`) → `## Status`;
 read it before believing any claim about what works. **The working record -
 specs, tickets, session notes, costs - is kept on the owner's machine and is not in this public repo**, so a fresh
 clone has the code and `docs/` only.
 
-**Rebuilt on 2026-11-16** around ADR-022 … ADR-027. **ADR-060** ("Align here" subtracts the room from my copy - the
+**Rebuilt on 2026-11-16** around ADR-022 … ADR-027. **ADR-064** (a node link carries `authorityChanged`, one hop, as
+the answer to a stale epoch), **ADR-063** (the owner's control is withdrawn from a seat that returns to a room that has
+moved - amends ADR-030 and §4.1), **ADR-060** ("Align here" subtracts the room from my copy - the
 offset is how far that copy runs ahead - and the arithmetic has one home in `src/shared/timing.ts`), **ADR-059** (the add-on's one panel is drawn in whichever document
 owns the fullscreen element - a site can fullscreen the player's cross-origin iframe - and it steps back to new messages
 with a pin), **ADR-058** (the relay is a visible on/off toggle in the window's
@@ -52,7 +59,7 @@ the document is stale.
 1. `README.md` — one screen of orientation.
 2. `docs/open-questions.md` §A — the four blockers that change the architecture. Read before believing the spec.
 3. `docs/spec.md` — requirements (R1–R59), model, protocol, sync, modes, milestones.
-4. `docs/decisions.md` — ADR-001…060, each with the alternatives rejected and why. ADR-022 onward is current;
+4. `docs/decisions.md` — ADR-001…064, each with the alternatives rejected and why. ADR-022 onward is current;
    **ADR-030…033 supersede earlier answers** and are the ones to read first.
 5. `docs/handoff.md` — experiments, tickets, test recipes, risks.
 6. `docs/research.md` — **reference, not required reading.** §25 is the link index (repos, libraries, licences);

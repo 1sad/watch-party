@@ -554,6 +554,10 @@ will not understand why a control moved.
 **Supersedes.** The `controlMode` field and host-only mutation rules in ADR-011; the demotion story in ADR-016 is
 replaced by ordinary authority transfer (a returning member is a normal member, as before).
 
+**Amended 2026-11-29 (ADR-063).** "The owner has it always" holds only while the owner's room is the one that moved
+nothing: a seat that returns to a room whose authority has moved is an ordinary member, and `joinRoom` withdraws the
+owner's grant from that seat alone (T248; ¬ß14 row 5).
+
 ---
 
 ## ADR-026 –≤–Ç‚Äù Rescue relay: one stranded viewer, fed the stream the page already plays
@@ -2031,3 +2035,54 @@ two people sharing one Windows account share a choice, exactly as they share a s
 leaves the column, the default.
 
 **Amends.** Nothing. It is ADR-053's argument, applied to a preference rather than an identity.
+
+
+## ADR-063 - The owner's control is withdrawn from a seat that returns to a room that has moved
+
+**Decision.** `controllers` keeps the owner while the room's authority has not moved. A seat that joins or re-joins a
+room whose `authority.memberId` is another seat is an ordinary member: `joinRoom` does not leave the owner's grant on
+it, its room actions are refused with the same `not_controller` any member's are (R33), and it reads ß14 row 5's one
+line ("someone else has the room") once. A room whose authority never moved is unchanged, and a grant given to a
+guest by hand is kept across that guest's reconnect (ADR-033 rule 1).
+
+**Why.** ß14 row 5 says "rejoins as an ordinary member with a 'someone else has the room' notice; cannot reclaim", and
+M3's transfer (T247, `mesh`'s silence rung) made that row reachable: until T248 a returned host was re-granted the
+owner's control at join (ADR-030's "always includes the owner") and a real press on its page was applied by the new
+authority - measured on T239's row 5 (`state rev=17 reason=pause ... by=8a015d44-...`). Two rules cannot both be
+true, and a room that moved must not have two people able to act.
+
+**Rejected.** (a) Taking `owner` away from the returned seat - the owner's app still serves the room's file bytes and a
+file room still dies with it; ß4.1's owner "never moves". (b) A new `authority` value or a second grant list -
+`controllers` is the one list and the withdrawal is one predicate on join. (c) A notice the client derives from local
+memory - a restarted page has no memory, so the page reads it from the room's own snapshot (`owner === selfId &&
+authority !== selfId`).
+
+**Cost.** One predicate in `joinRoom`, and a grant that is re-given by hand after every transfer. A room where the
+returning owner is genuinely wanted back needs the new holder to grant it - which is what "cannot reclaim" means.
+
+**Amends.** ADR-030 (the owner's grant), and ß14 row 5's wording is now the code's.
+
+
+## ADR-064 - A node link carries `authorityChanged`, one hop, as the answer to a stale epoch
+
+**Decision.** ß5's node link carries `peers`, `ping`, `pong` and `authorityChanged`. A node whose `lastEpoch` (on its
+`hello`) is ahead of this room's is the app that took the room: this app's `adoptNodeLink()` stands its room down and
+hands its windows to the peer the link came from, by that dial address, seat or no seat, and the window is told with
+the same `authorityChanged` frame a transfer sends. A hello whose epoch is behind is answered with `authorityChanged`
+and refused (`peerEpochStale`, `superseded`). The hello carries no holder seat; ß5 gains no new field and no new
+frame.
+
+**Why.** M3's transfer moves the room after 20 s of silence, and the app that was frozen is still standing when it
+resumes: without the epoch crossing the node link it never learns the room moved (T247's live run: no mesh line at all
+after resume). The frame already exists for pages; sending it one hop on a node link is the smallest shape that
+carries a number already in ß5's `hello`.
+
+**Rejected.** (a) A new `holderSeat` field on the node hello, so the returned host could be told by seat - ß5 change
+for no gain: the address on the dialling link is a dial address and the step-down needs no seat (T247d). (b) A second
+frame type for node-to-node transfers - `authorityChanged` is already this message. (c) Only the returned host
+re-links and asks - its stale `wanted` list does not dial when the pair's rule names the other side, which is exactly
+the ordering the live run showed.
+
+**Cost.** A node link can now carry one frame that is not a replica frame, so anything reading a node link's traffic
+must know two kinds of message; `readAuthorityChange` hardcodes `reason: 'link_closed'` today, and a future reader
+that wants the real reason must carry it. Recorded, not fixed.

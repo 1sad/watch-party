@@ -190,7 +190,8 @@ type Room = {
   createdAt: number;
   owner: string;                   // memberId whose app serves file bytes; never moves; a file room dies with it
   authority: { memberId: string; epoch: number };  // the app holding authority right now (§4.4)
-  controllers: string[];           // who may do room actions; always includes the owner (ADR-030)
+  controllers: string[];           // who may do room actions; includes the owner except on a seat that returns to
+                                   // a room whose authority has moved (ADR-030, amended by ADR-063)
   page: string | null;             // the third-party page every app navigates to (§1)
   media: Media | null;             // file mode only; null in website mode
   playback: Playback;
@@ -450,8 +451,9 @@ as **member → authority** and **authority → members** so it survives that ch
 From M4 (ADR-061) a window's room socket is its **own app's** origin (`ws://<its own sidecar>/?node=<room
 host>:<room port>`, the room read from that query only when the caller is loopback), and the app relays the page's
 frames one hop to the room. A **node link** is app-to-app: its `hello` carries `node: true`, the room's code and the
-node's own `address`, and what crosses it besides that is `peers`, `ping` and `pong` - no page's frame goes through a
-third node.
+node's own `address`, and what crosses it besides that is `peers`, `ping`, `pong` and - since M3's silence-driven
+transfer - `authorityChanged`, which a node may send one hop as the authority's answer to a node whose `lastEpoch` is
+stale (ADR-064) - no page's frame goes through a third node.
 
 | Dir | Type | Payload | Notes |
 | --- | --- | --- | --- |
