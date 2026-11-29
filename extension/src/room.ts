@@ -82,6 +82,22 @@ import { playbackOf } from './bridge.ts'
 export const SEAT_KEY = 'wpAddonSeat'
 export const CLOCK_KEY = 'wpAddonClock'
 
+/**
+ * T257 / D3: the tab the room belongs to, and the site pattern whose grant made
+ * it work. **Session** storage, beside the seat, and for one reason: the tab id
+ * dies with the browser, and the room's address must not gain a second home
+ * (§10.2, D3). The seat stays the address's only home, in `local`.
+ */
+export const JOINED_TAB_KEY = 'wpAddonJoinedTab'
+
+/**
+ * T257 / D2: the join the card was in the middle of - the room's invitation and
+ * the tab it belongs to - written **before** the card asks the browser for the
+ * site, because Chrome closes the card when its own prompt is answered. The
+ * background completes the join from `chrome.permissions.onAdded`.
+ */
+export const PENDING_JOIN_KEY = 'wpAddonPendingJoin'
+
 /** How long the one reconnect waits before dialling again. */
 export const RECONNECT_DELAY_MS = 1000
 
@@ -126,8 +142,8 @@ export function memoryStore(): AddonStore {
   }
 }
 
-/** The bits of `chrome.storage.local` this file uses. */
-type ChromeStorageLocal = {
+/** The bits of one `chrome.storage` area this file uses. */
+type ChromeStorageArea = {
   get(key: string): Promise<Record<string, unknown>>
   set(items: Record<string, unknown>): Promise<void>
   remove(key: string): Promise<void>
@@ -140,8 +156,22 @@ type ChromeStorageLocal = {
  * permission; both are the add-on's, never the page's.
  */
 export function chromeStore(): AddonStore | null {
-  const api = (globalThis as { chrome?: { storage?: { local?: Partial<ChromeStorageLocal> } } }).chrome
-  const local = api?.storage?.local
+  return areaStore('local')
+}
+
+/**
+ * T257 / D3: `chrome.storage.session`, or null where a browser has none. It
+ * holds the two facts that die with the browser - the joined tab and the pending
+ * join - and nothing about the room, which stays in `local` (see `SEAT_KEY`).
+ */
+export function sessionStore(): AddonStore | null {
+  return areaStore('session')
+}
+
+/** One storage area, as the three calls a test can stand in. */
+function areaStore(area: 'local' | 'session'): AddonStore | null {
+  const api = (globalThis as { chrome?: { storage?: Record<string, Partial<ChromeStorageArea>> } }).chrome
+  const local = api?.storage?.[area]
   if (local === undefined) return null
   if (typeof local.get !== 'function' || typeof local.set !== 'function' || typeof local.remove !== 'function') {
     return null
@@ -192,6 +222,45 @@ export function parseSeat(stored: unknown, code: string): Seat | null {
   const seat = storedSeat(stored)
   if (seat === null || seat.code !== code) return null
   return seat
+}
+
+/**
+ * T257 / D3: the tab the room belongs to, and the site pattern whose grant made
+ * it reachable - the pair that lives in `chrome.storage.session` (§10.2, D3).
+ * The tab id is a browser number, so this record dies with the browser; the
+ * room's address stays in the seat, in `local`, and has no home here.
+ */
+export interface JoinedTab {
+  tabId: number
+  sitePattern: string
+}
+
+/** The stored joined tab, or null. Storage is data from another day: read it as one. */
+export function joinedTabOf(stored: unknown): JoinedTab | null {
+  if (typeof stored !== 'object' || stored === null) return null
+  const record = stored as Partial<JoinedTab>
+  if (typeof record.tabId !== 'number' || !Number.isInteger(record.tabId) || record.tabId < 0) return null
+  if (typeof record.sitePattern !== 'string' || record.sitePattern.trim() === '') return null
+  return { tabId: record.tabId, sitePattern: record.sitePattern }
+}
+
+/**
+ * T257 / D2: the join the card had started - the room's invitation and the tab
+ * it belongs to - written before the browser is asked for the site, so a card
+ * the browser closes after its own prompt leaves nothing half-done.
+ */
+export interface PendingJoin {
+  invitation: string
+  tabId: number
+}
+
+/** The stored pending join, or null. */
+export function pendingJoinOf(stored: unknown): PendingJoin | null {
+  if (typeof stored !== 'object' || stored === null) return null
+  const record = stored as Partial<PendingJoin>
+  if (typeof record.invitation !== 'string' || record.invitation.trim() === '') return null
+  if (typeof record.tabId !== 'number' || !Number.isInteger(record.tabId) || record.tabId < 0) return null
+  return { invitation: record.invitation, tabId: record.tabId }
 }
 
 /**

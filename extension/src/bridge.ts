@@ -87,7 +87,17 @@ export function isViewMessage(message: unknown): message is ViewMessage {
  * sixth: the player's word on §6.5's gate, which is the only ack the room takes.
  */
 export type RoomRequest =
-  | { type: 'join'; target: JoinTarget; name: string }
+  /**
+   * T257 / D3: the card's join, and the tab the room belongs to. The tab id is
+   * the card's own (`chrome.tabs.query`), because a popup has no page to read one
+   * from - and the boundary this phase draws is that tab, not the origin (D3:
+   * permissions are per origin, so the boundary has to be code).
+   *
+   * Optional only for the panel's old join box, which a content script sends and
+   * which cannot name a tab; D4 removes it with the card (T259). Until then the
+   * background refuses that join in words rather than guessing whose room it is.
+   */
+  | { type: 'join'; target: JoinTarget; name: string; tabId?: number }
   | { type: 'chat'; text: string }
   | { type: 'report'; frame: ReportFrame }
   /**
@@ -115,6 +125,34 @@ export type RoomRequest =
    * every document with one value (`PIN_KIND` below).
    */
   | { type: 'pin'; pinned: boolean }
+  /**
+   * T257 / D3: is the tab that asked the room's own? The answer is read from
+   * storage every time (`chrome.storage.session`), so a worker that woke with
+   * nothing in memory answers exactly as one that never slept, and a tab that is
+   * not the joined tab is answered `false` - nothing else comes back to it.
+   */
+  | { type: 'isJoinedTab'; tabId: number }
+  /**
+   * T257 / R62: Leave, from the joined tab. It ends the room, forgets the joined
+   * tab, unregisters the site's content script and drops the site's grant. A
+   * Leave naming another tab does nothing at all: a verb naming a tab that is not
+   * the room's gets nothing back (D3).
+   */
+  | { type: 'leave'; tabId: number }
+
+/** The verbs that name a tab (T257), so a listener can tell them from the rest. */
+export type TabRequest = Extract<RoomRequest, { type: 'join' | 'isJoinedTab' | 'leave' }>
+
+/**
+ * Whether a message is one of the tab verbs. The two listeners in `background.ts`
+ * need this before they know which of them answers: the tab verbs read and write
+ * storage, so they answer later, and the port must stay open until they do.
+ */
+export function isTabRequest(message: unknown): message is TabRequest {
+  if (typeof message !== 'object' || message === null) return false
+  const type = (message as { type?: unknown }).type
+  return type === 'join' || type === 'isJoinedTab' || type === 'leave'
+}
 
 /**
  * §6.5's gate, as the background asks the page and the page answers it (T233).

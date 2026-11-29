@@ -40,21 +40,30 @@
  */
 import {
   chromeStore,
+  CLOCK_KEY,
+  JOINED_TAB_KEY,
+  joinedTabOf,
   memoryStore,
   pageTarget,
+  PENDING_JOIN_KEY,
+  pendingJoinOf,
+  roomAddress,
   RoomClient,
   SEAT_KEY,
   seatTarget,
+  sessionStore,
   storedSeat,
   tabFollow,
   UNFOLLOWABLE_PAGE,
   type AddonStore,
+  type JoinedTab,
   type RoomEvent,
 } from './room.ts'
 import {
   emptyView,
   gateMessage,
   isJoinTarget,
+  isTabRequest,
   panelHomeMessage,
   pinMessage,
   reportsMessage,
@@ -67,6 +76,14 @@ import {
   type RoomView,
   type RoomViewMessage,
 } from './bridge.ts'
+import {
+  dropSite,
+  hasSite,
+  permissionsApi,
+  sitePattern,
+  type PermissionsLike,
+  type SiteFamily,
+} from './permission.ts'
 import { panelHomeOf } from './panel.ts'
 import { sanitiseReport } from './report.ts'
 import type { ChatMessage, Playback, WireMember } from '../../src/shared/protocol.ts'
@@ -120,6 +137,14 @@ const ports = new Set<PortLike>()
  * no film yet, and nothing is applied then.
  */
 let roomPlayback: Playback | null = null
+
+/**
+ * T257 / §10.3: the room's page as this background last knew it, in the app's
+ * canonical form. It is kept beside the playback for the same reason: a tab that
+ * becomes the room's **after** the page was announced (a Join waiting on the
+ * browser's own prompt) still has to be sent there (`completeJoin`).
+ */
+let roomPage: string | null = null
 
 /** The add-on's own storage; a session without it keeps the seat while it runs. */
 let store: AddonStore | null = null
@@ -286,9 +311,28 @@ const tabs = new Map<PortLike, number>()
  */
 const sentTo = new Map<number, string>()
 
+/**
+ * T257 / D3: the tab the room belongs to, as this worker remembers it. It is a
+ * cache, never the truth - `chrome.storage.session` holds the record, and every
+ * verb and every wake reads it back (`refreshJoinedTab`) - but the room's `page`
+ * event has to decide, synchronously, which tab follows, and that one decision
+ * needs a number. `null` means "nobody has told this worker yet": the room then
+ * follows the tabs it has ports in, exactly as it did before this ticket.
+ */
+let joinedTabId: number | null = null
+
 /** The tab ids current ports are open in, once each. */
 function openTabs(): Set<number> {
   return new Set(tabs.values())
+}
+
+/**
+ * The tabs the room's page may move: the joined tab alone once one is known
+ * (T257, "the room belongs to one tab"), and the ports' tabs before that, which
+ * is the pre-T257 behaviour a not-yet-joined worker keeps.
+ */
+function tabsToFollow(): Set<number> {
+  return joinedTabId === null ? openTabs() : new Set([joinedTabId])
 }
 
 /**
@@ -438,7 +482,10 @@ export function applyRoomEvent(event: RoomEvent): void {
         view = { ...view, sentence: UNFOLLOWABLE_PAGE }
         break
       }
-      void followTabs(event.page, openTabs(), tabsApi(), sentTo)
+      // T257: kept, because the room's own tab may only become known after this
+      // page was announced - a Join still waiting on the browser's prompt.
+      roomPage = event.page
+      void followTabs(event.page, tabsToFollow(), tabsApi(), sentTo)
       return
     case 'refused':
       // A bad_room is not a member: nothing is seated, and the panel keeps the
@@ -477,8 +524,10 @@ export function joinRoom(target: JoinTarget, name: string): void {
     onEvent: applyRoomEvent,
   })
   view = { ...emptyView(), code: target.code }
-  // A new room's snapshot is a new room's: the old film's position is not news.
+  // A new room's snapshot is a new room's: the old film's position is not news,
+  // and neither is the page the last room was watching (T257).
   roomPlayback = null
+  roomPage = null
   publish()
   publishReports()
   void client.start()
@@ -541,6 +590,11 @@ export async function restoreRoom(): Promise<void> {
 export interface RoomAnswer {
   ok: boolean
   sentence?: string
+  /**
+   * T257: `isJoinedTab`'s answer - whether the tab that asked is the room's own.
+   * Absent on every other verb, so a card can tell "no" from "not asked".
+   */
+  joined?: boolean
 }
 
 /**
@@ -554,12 +608,9 @@ export interface RoomAnswer {
 export function handleRequest(message: unknown, from: PortLike | null = null): RoomAnswer | null {
   if (typeof message !== 'object' || message === null) return null
   const request = message as RoomRequest
-  if (request.type === 'join') {
-    if (!isJoinTarget(request.target)) return { ok: false, sentence: UNREADABLE_LINK }
-    const name = typeof request.name === 'string' ? request.name : ''
-    joinRoom(request.target, name)
-    return { ok: true }
-  }
+  // T257: `join`, `isJoinedTab` and `leave` read and write storage, so they
+  // answer later - `handleTabRequest` is their one handler and the listeners at
+  // the bottom of this file sort a message before either runs.
   if (request.type === 'fullscreen' && typeof request.token === 'string') {
     // T223 / ADR-059: one document draws the panel. Two facts settle it, and
     // each clears the other: a document that owns a fullscreen element which
@@ -611,6 +662,351 @@ export function handleRequest(message: unknown, from: PortLike | null = null): R
   return null
 }
 
+/* -------------------------------------------------------------------------- *
+ * T257 / D2-D3: the room belongs to one tab, and the background knows which.
+ *
+ * Two records, in the one storage area each belongs in (§10.2):
+ *
+ *   chrome.storage.local     the seat (T215) - the room's address, and the only
+ *                            home it has
+ *   chrome.storage.session   { tabId, sitePattern } and the pending join
+ *
+ * Nothing here holds either in memory, so a worker woken by any verb - a report,
+ * a chat line, a `leave` - rebuilds both from storage and answers as one that
+ * never slept. The grant itself is not storage: it is the browser's, it outlives
+ * the worker, and only `leave` or the person's own settings take it away.
+ * -------------------------------------------------------------------------- */
+
+/** The one dynamic content script this add-on registers (T257): one id, so a re-join replaces it. */
+export const CONTENT_SCRIPT_ID = 'wpAddonRoomSite'
+
+/** The file that registration injects, as `npm run addon` writes it beside the background. */
+export const CONTENT_SCRIPT_FILE = 'content.js'
+
+/** The browser would not switch the add-on on for that site (T257: said in words, never swallowed). */
+export const SCRIPT_NOT_REGISTERED =
+  'That site was granted, but the add-on could not switch itself on for it. Press Join again.'
+
+/** A verb that names no tab at all - the card could not read its own tab's id. */
+export const NO_TAB_SENTENCE = 'The add-on could not tell which tab this card belongs to.'
+
+/** The room is over, but the browser would not let go of the site (T257's Leave). */
+export const LEAVE_SITE_HELD =
+  'The room has ended, but this browser still holds that site; take it away in the add-on\'s own settings.'
+
+/** One dynamic script, as `chrome.scripting.registerContentScripts` takes it (T257). */
+export interface DynamicScript {
+  id: string
+  matches: string[]
+  js: string[]
+  runAt: 'document_start'
+  allFrames: boolean
+  persistAcrossSessions: boolean
+}
+
+/** The bits of `chrome.scripting` this file uses (T257, D1's `scripting` permission). */
+export interface ScriptingLike {
+  registerContentScripts(scripts: DynamicScript[]): Promise<void> | void
+  unregisterContentScripts(filter?: { ids?: string[] }): Promise<void> | void
+}
+
+/** `chrome.permissions.onAdded`'s argument: what a person just granted (D2). */
+export interface GrantedEvent {
+  origins?: string[]
+  permissions?: string[]
+}
+
+/** `chrome.permissions`'s one event, kept apart from the three asks `permission.ts` wraps. */
+interface PermissionsEventsLike {
+  onAdded?: { addListener(listener: (granted: GrantedEvent) => void): void }
+}
+
+/** The browser's dynamic-script API, or null outside one (a unit test, a plain page). */
+export function scriptingApi(): ScriptingLike | null {
+  const api = (globalThis as { chrome?: { scripting?: Partial<ScriptingLike> } }).chrome?.scripting
+  if (api === undefined) return null
+  if (typeof api.registerContentScripts !== 'function') return null
+  if (typeof api.unregisterContentScripts !== 'function') return null
+  return api as ScriptingLike
+}
+
+/** `chrome.permissions.onAdded`, or null where there is no `chrome.permissions`. */
+function permissionsEvents(): PermissionsEventsLike | null {
+  const api = (globalThis as { chrome?: { permissions?: PermissionsEventsLike } }).chrome?.permissions
+  return api !== undefined && api.onAdded !== undefined ? api : null
+}
+
+/**
+ * Which browser's match-pattern grammar a grant is asked for in (D2). Firefox
+ * drops the port (bug 1362809), so the same site is two strings; the extension's
+ * own URL says which family this build is running in, because the manifest is
+ * the only difference between the two bundles (T255).
+ */
+export function browserFamily(): SiteFamily {
+  const getURL = (globalThis as { chrome?: { runtime?: { getURL?: (path: string) => string } } }).chrome?.runtime
+    ?.getURL
+  if (typeof getURL !== 'function') return 'chrome'
+  try {
+    return getURL('').startsWith('moz-extension:') ? 'firefox' : 'chrome'
+  } catch {
+    return 'chrome'
+  }
+}
+
+/**
+ * Everything the tab verbs read, injected so a unit test needs no browser and a
+ * woken worker needs no memory: the two storage areas, the two APIs, and which
+ * browser's grammar this is.
+ */
+export interface TabDeps {
+  /** The seat's one home (T215): the room's address is read from here, in every verb. */
+  local: AddonStore
+  /** The joined tab and the pending join (§10.2, D3): the two facts that die with the browser. */
+  session: AddonStore
+  scripting: ScriptingLike | null
+  permissions: PermissionsLike | null
+  family: SiteFamily
+}
+
+/** The real deps: the browser's storage, APIs and grammar. */
+export function tabDeps(): TabDeps {
+  return {
+    local: addonStore(),
+    session: sessionStore() ?? memoryStore(),
+    scripting: scriptingApi(),
+    permissions: permissionsApi(),
+    family: browserFamily(),
+  }
+}
+
+/** What the tab verbs do to the room itself, so a test can hold the socket still. */
+export interface RoomControl {
+  /** Join the room: the socket, its seat and its view (T215). */
+  join(target: JoinTarget, name: string): void
+  /** End the room here: the socket stops, and the seat goes with it - a woken worker then finds nothing to dial. */
+  leave(local: AddonStore): void
+}
+
+/** The real room control: this file's own client, and the seat's one home. */
+export function roomControl(): RoomControl {
+  return {
+    join: (target: JoinTarget, name: string): void => joinRoom(target, name),
+    leave: (local: AddonStore): void => endRoom(local),
+  }
+}
+
+/**
+ * T257 / R62: Leave. The room stops, the seat and clock go from the one area
+ * they live in (so a woken worker has no address to dial), the view is empty,
+ * and the tabs this worker was following are no longer followed.
+ */
+export function endRoom(local: AddonStore = addonStore()): void {
+  client?.stop()
+  client = null
+  view = emptyView()
+  roomPlayback = null
+  roomPage = null
+  joinedTabId = null
+  sentTo.clear()
+  void local.remove(SEAT_KEY)
+  void local.remove(CLOCK_KEY)
+  publish()
+  publishReports()
+}
+
+/**
+ * Read the joined tab back from session storage (T257). Everything that needs to
+ * know which tab the room belongs to reads it from here first: a woken worker has
+ * nothing else, and it must answer as one that never slept (§10.2).
+ */
+export async function refreshJoinedTab(deps: TabDeps = tabDeps()): Promise<JoinedTab | null> {
+  const joined = joinedTabOf(await deps.session.get(JOINED_TAB_KEY))
+  joinedTabId = joined === null ? null : joined.tabId
+  return joined
+}
+
+/** Whether a tab is the room's own, read from storage every time (T257, D3). */
+export async function tabIsJoined(session: AddonStore, tabId: number): Promise<boolean> {
+  const joined = joinedTabOf(await session.get(JOINED_TAB_KEY))
+  return joined !== null && joined.tabId === tabId
+}
+
+/** What a completed join leaves behind, for the caller that asked. */
+export interface JoinDone {
+  ok: boolean
+  sentence?: string
+  /** The joined tab that is now stored, or null when nothing was completed. */
+  joined: JoinedTab | null
+}
+
+/**
+ * T257 / D2: finish the join the card started. One function, one place: the
+ * `permissions.onAdded` listener calls it, and so does a `join` whose site is
+ * already granted - the card cannot be the one that decides, because Chrome
+ * closes it the moment its own prompt is answered.
+ *
+ * It does three things and in this order: put the site's content script in place
+ * (one id, so a second join for the same site replaces the first), clear the
+ * pending record, and record the joined tab. A register that fails is said in
+ * words rather than swallowed, and leaves no joined tab behind - the person
+ * presses Join once more, which is a fresh pending record and another try.
+ */
+export async function completeJoin(deps: TabDeps, granted: readonly string[]): Promise<JoinDone> {
+  const pending = pendingJoinOf(await deps.session.get(PENDING_JOIN_KEY))
+  if (pending === null) return { ok: false, joined: null }
+  const reading = sitePattern(pending.invitation, deps.family)
+  if (reading.kind === 'refused') {
+    await deps.session.remove(PENDING_JOIN_KEY)
+    return { ok: false, sentence: reading.sentence, joined: null }
+  }
+  if (!granted.some((origin) => sameSite(origin, reading.pattern, reading.origin))) {
+    // Another site's grant arrived: this join is still waiting for its own.
+    return { ok: false, joined: null }
+  }
+  const failure = await switchSiteOn(deps.scripting, reading.pattern)
+  await deps.session.remove(PENDING_JOIN_KEY)
+  if (failure !== null) {
+    view = { ...view, sentence: failure }
+    publish()
+    return { ok: false, sentence: failure, joined: null }
+  }
+  const joined: JoinedTab = { tabId: pending.tabId, sitePattern: reading.pattern }
+  await deps.session.set(JOINED_TAB_KEY, joined)
+  joinedTabId = joined.tabId
+  // §10.3 / T218: the room's page may have been announced while this join was
+  // still waiting for its grant - the `welcome` arrives long before a person
+  // answers a prompt. The tab that is the room's now gets the page the room is
+  // on, which is the whole point of the card's Join.
+  if (roomPage !== null) void followTabs(roomPage, tabsToFollow(), tabsApi(), sentTo)
+  return { ok: true, joined }
+}
+
+/**
+ * Whether a granted origin is the one this room's site was asked for. Chrome
+ * grants `http://host:port/*`, Firefox `http://host/*` (D2), and both may name
+ * the bare origin instead - so a grant counts when it is the pattern, the
+ * origin, or an origin wildcard on it.
+ */
+function sameSite(origin: string, pattern: string, bare: string): boolean {
+  return origin === pattern || origin === bare || origin === `${bare}/*`
+}
+
+/**
+ * Put one site's content script in place (T257): `document_start`, every frame,
+ * one id. The registration is removed first so a second join for the same site
+ * replaces the first rather than colliding with it - an id is unique, so
+ * registering twice is an error, and `unregisterContentScripts` with an id that
+ * was never registered is another. Both are expected here, and neither is a
+ * failure of this ticket: the register that follows is the one that matters.
+ *
+ * Returns the sentence to show, or null when the site is switched on.
+ */
+async function switchSiteOn(scripting: ScriptingLike | null, pattern: string): Promise<string | null> {
+  if (scripting === null) return SCRIPT_NOT_REGISTERED
+  const script: DynamicScript = {
+    id: CONTENT_SCRIPT_ID,
+    matches: [pattern],
+    js: [CONTENT_SCRIPT_FILE],
+    runAt: 'document_start',
+    allFrames: true,
+    persistAcrossSessions: true,
+  }
+  try {
+    await scripting.unregisterContentScripts({ ids: [CONTENT_SCRIPT_ID] })
+  } catch {
+    // Nothing was registered under that id: a first join.
+  }
+  try {
+    await scripting.registerContentScripts([script])
+    return null
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    console.warn(`wp-addon: registerContentScripts failed: ${reason}`)
+    return SCRIPT_NOT_REGISTERED
+  }
+}
+
+/** Take the site's content script away again (T257's Leave). Nothing to remove is not a failure. */
+async function switchSiteOff(scripting: ScriptingLike | null): Promise<void> {
+  if (scripting === null) return
+  try {
+    await scripting.unregisterContentScripts({ ids: [CONTENT_SCRIPT_ID] })
+  } catch {
+    // The id was never registered: the site is off already.
+  }
+}
+
+/**
+ * The tab verbs, and the one place each of them is answered (T257, D3):
+ *
+ *   join          write the pending join **before** the card asks (D2: Chrome
+ *                 closes the card at its own prompt), start the room, and finish
+ *                 at once when the site is already granted
+ *   isJoinedTab   yes or no, read from storage - no other tab gets anything else
+ *   leave         the room, the joined tab, the registration and the grant
+ *
+ * A verb naming a tab that is not the room's gets nothing back: that is the
+ * boundary this phase draws in code, because the browser's grant is per origin
+ * and never per tab (D3).
+ */
+export async function handleTabRequest(
+  message: unknown,
+  deps: TabDeps,
+  room: RoomControl,
+): Promise<RoomAnswer | null> {
+  if (!isTabRequest(message)) return null
+  // The room's own tab, as storage has it: this is the wake path too.
+  await refreshJoinedTab(deps)
+  const asked = (message as { tabId?: unknown }).tabId
+  const tabId = typeof asked === 'number' && Number.isInteger(asked) && asked >= 0 ? asked : null
+
+  if (message.type === 'isJoinedTab') {
+    if (tabId === null) return { ok: false, joined: false, sentence: NO_TAB_SENTENCE }
+    return { ok: true, joined: await tabIsJoined(deps.session, tabId) }
+  }
+
+  if (message.type === 'join') {
+    if (tabId === null) return { ok: false, sentence: NO_TAB_SENTENCE }
+    if (!isJoinTarget(message.target)) return { ok: false, sentence: UNREADABLE_LINK }
+    // One reading of the address: the seat's own builder (`roomAddress`), through
+    // the app's parser (`sitePattern`), so the site asked for is the room's own.
+    const invitation = roomAddress(message.target)
+    const reading = sitePattern(invitation, deps.family)
+    if (reading.kind === 'refused') return { ok: false, sentence: reading.sentence }
+    // D2: before the card asks, so a card the browser closes at its prompt
+    // leaves a join the background can still finish.
+    await deps.session.set(PENDING_JOIN_KEY, { invitation, tabId })
+    room.join(message.target, typeof message.name === 'string' ? message.name : '')
+    // A site this browser already holds needs no second prompt, and no prompt
+    // means no `onAdded`: the join finishes here instead of waiting for it.
+    if ((await hasSite(deps.permissions, reading.pattern)).kind === 'held') {
+      const done = await completeJoin(deps, [reading.pattern])
+      return done.ok ? { ok: true } : { ok: false, sentence: done.sentence }
+    }
+    return { ok: true }
+  }
+
+  // leave
+  const joined = joinedTabOf(await deps.session.get(JOINED_TAB_KEY))
+  const pending = pendingJoinOf(await deps.session.get(PENDING_JOIN_KEY))
+  if (joined === null && pending === null) return { ok: true, joined: false }
+  if (joined !== null && joined.tabId !== tabId) return { ok: false, joined: false }
+  if (joined === null && pending !== null && pending.tabId !== tabId) return { ok: false, joined: false }
+  await deps.session.remove(JOINED_TAB_KEY)
+  await deps.session.remove(PENDING_JOIN_KEY)
+  await switchSiteOff(deps.scripting)
+  const pattern = joined?.sitePattern ?? null
+  const dropped = pattern === null ? null : await dropSite(deps.permissions, pattern)
+  room.leave(deps.local)
+  joinedTabId = null
+  // The grant is the browser's, and `dropSite` is the one place that asks it to
+  // let go. A `kept` answer - the browser still holds the site - is said in
+  // words, because Leave is over and the access is not, and the person can take
+  // it away themselves in the add-on's own settings.
+  const stillHeld = dropped !== null && dropped.kind !== 'dropped'
+  return stillHeld ? { ok: true, joined: false, sentence: LEAVE_SITE_HELD } : { ok: true, joined: false }
+}
+
 // Registered at the top level so a woken service worker answers a connecting
 // page in the same tick: the port itself is what starts a stopped worker
 // (§10.2), and `restoreRoom` then builds the room from storage (T215).
@@ -637,6 +1033,20 @@ runtime?.onConnect.addListener((port: PortLike) => {
   // The answer a port request carries is not sent anywhere: the panel is painted
   // from the view, which one shape serves for every change.
   port.onMessage.addListener((message: unknown) => {
+    if (isTabRequest(message)) {
+      // T257: the tab verbs answer later (they read and write storage), and a
+      // page that asked is owed its one answer - the view is not the answer to
+      // "is this the room's tab".
+      void handleTabRequest(message, tabDeps(), roomControl()).then((reply) => {
+        if (reply === null) return
+        try {
+          port.postMessage(reply)
+        } catch {
+          ports.delete(port)
+        }
+      })
+      return
+    }
     handleRequest(message, port)
   })
   try {
@@ -666,8 +1076,36 @@ runtime?.onConnect.addListener((port: PortLike) => {
 // a stopped worker, and the panel is told whether the worker took the press -
 // a press that can do nothing must not look like one that worked (D11).
 runtime?.onMessage.addListener((message: unknown, _from: unknown, answer: (reply: unknown) => void) => {
+  if (isTabRequest(message)) {
+    // T257: `join`, `isJoinedTab` and `leave` come this way from the card - a
+    // popup has no port and pressing Join must work on a worker that is asleep
+    // (T215). The answer is the card's whole feedback, so it is always sent.
+    void handleTabRequest(message, tabDeps(), roomControl())
+      .then((reply) => {
+        answer(reply ?? { ok: false })
+      })
+      .catch(() => {
+        answer({ ok: false, sentence: SCRIPT_NOT_REGISTERED })
+      })
+    // `true`: the channel stays open until the storage read or write is done.
+    return true
+  }
   const reply = handleRequest(message)
   if (reply === null) return false
   answer(reply)
   return false
+})
+
+// T257 / D2: the browser closes the card when it answers its own permission
+// prompt, so the join is finished here rather than in a page that may be gone.
+// This listener is registered at the top level, which is what starts a stopped
+// worker for the event (§10.2) - and `completeJoin` reads the pending record
+// from storage, so nothing has to have survived in memory.
+permissionsEvents()?.onAdded?.addListener((granted: GrantedEvent) => {
+  const origins = Array.isArray(granted?.origins) ? granted.origins : []
+  void completeJoin(tabDeps(), origins).then((done) => {
+    // The room is rebuilt from the stored seat: the tab that was granted is the
+    // tab the room belongs to, and a page loading there will connect to it.
+    if (done.ok) void restoreRoom()
+  })
 })

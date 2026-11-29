@@ -21,7 +21,11 @@ import assert from 'node:assert/strict'
 
 import {
   CLOCK_KEY,
+  JOINED_TAB_KEY,
+  joinedTabOf,
   parseSeat,
+  PENDING_JOIN_KEY,
+  pendingJoinOf,
   RECONNECT_DELAY_MS,
   RoomClient,
   SEAT_KEY,
@@ -32,8 +36,21 @@ import {
   type SocketLike,
   type Timers,
 } from '../../extension/src/room.ts'
-import { storedRoom } from '../../extension/src/background.ts'
-import { emptyView, isJoinTarget, isViewMessage, viewMessage } from '../../extension/src/bridge.ts'
+import {
+  completeJoin,
+  CONTENT_SCRIPT_ID,
+  endRoom,
+  handleTabRequest,
+  SCRIPT_NOT_REGISTERED,
+  storedRoom,
+  tabIsJoined,
+  type DynamicScript,
+  type RoomControl,
+  type ScriptingLike,
+  type TabDeps,
+} from '../../extension/src/background.ts'
+import type { PermissionsLike } from '../../extension/src/permission.ts'
+import { emptyView, isJoinTarget, isTabRequest, isViewMessage, viewMessage } from '../../extension/src/bridge.ts'
 import { ERROR_SENTENCES } from '../../src/shared/protocol.ts'
 import { APP_GONE_SENTENCE, REFUSED_DIAL_MS } from '../../src/ui/reconnect.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
@@ -496,4 +513,345 @@ test('the view the background sends is the one shape the page accepts', () => {
   assert.equal(isViewMessage({ type: 'chat', text: 'hi' }), false)
   assert.equal(isViewMessage({ kind: message.kind, view: { joined: true } }), false)
   assert.equal(isViewMessage(null), false)
+})
+
+/* -------------------------------------------------------------------------- *
+ * T257 / D2-D3: the room belongs to one tab, and the background knows which.
+ *
+ * `handleTabRequest` is the one handler the join, the "is this tab the room's"
+ * and the leave arrive at (`background.ts`), and it takes its two storage areas
+ * and its two browser APIs as parameters - so everything below is asked with no
+ * browser, and a "woken worker" is simply the same question put to stores built
+ * from what is on disk.
+ * -------------------------------------------------------------------------- */
+
+/** The site the room's own address grants, in Chrome's grammar (D2 keeps the port). */
+const SITE = 'http://10.0.0.9:8123/*'
+/** The room's own invitation, the string the pending join carries. */
+const INVITATION = LINK
+
+/** One storage area, with the three calls the add-on makes, readable by the test. */
+class Area {
+  readonly data = new Map<string, unknown>()
+  readonly store: AddonStore = {
+    get: async (key: string): Promise<unknown> => this.data.get(key),
+    set: async (key: string, value: unknown): Promise<void> => {
+      this.data.set(key, value)
+    },
+    remove: async (key: string): Promise<void> => {
+      this.data.delete(key)
+    },
+  }
+
+  /**
+   * What a worker that went to sleep and woke up holds: the same entries, in a
+   * store object it has never seen, with nothing of the last worker's memory.
+   */
+  woken(): Area {
+    const copy = new Area()
+    for (const [key, value] of this.data) copy.data.set(key, structuredClone(value))
+    return copy
+  }
+}
+
+/** `chrome.scripting`, as the background uses it: one id, replaced rather than doubled. */
+class FakeScripting implements ScriptingLike {
+  readonly registered: DynamicScript[] = []
+  readonly unregistered: string[] = []
+  /** What Chrome does when the site will not take a content script. */
+  refuse = false
+
+  registerContentScripts(scripts: DynamicScript[]): void {
+    if (this.refuse) throw new Error('Cannot access contents of the page')
+    for (const script of scripts) {
+      const at = this.registered.findIndex((one) => one.id === script.id)
+      if (at === -1) this.registered.push(script)
+      else this.registered[at] = script
+    }
+  }
+
+  unregisterContentScripts(filter?: { ids?: string[] }): void {
+    for (const id of filter?.ids ?? []) {
+      this.unregistered.push(id)
+      const at = this.registered.findIndex((one) => one.id === id)
+      if (at === -1) throw new Error(`Nonexistent script ID '${id}'`)
+      this.registered.splice(at, 1)
+    }
+  }
+}
+
+/** `chrome.permissions`, as T256 wrapped it: a set of granted origins. */
+class FakeSites implements PermissionsLike {
+  readonly granted = new Set<string>()
+  readonly removed: string[] = []
+
+  request(options: { origins: string[] }): boolean {
+    for (const origin of options.origins) this.granted.add(origin)
+    return true
+  }
+
+  remove(options: { origins: string[] }): boolean {
+    this.removed.push(...options.origins)
+    const had = options.origins.some((origin) => this.granted.has(origin))
+    for (const origin of options.origins) this.granted.delete(origin)
+    return had
+  }
+
+  contains(options: { origins: string[] }): boolean {
+    return options.origins.some((origin) => this.granted.has(origin))
+  }
+}
+
+/** The room, with its socket held still: what the verb asked for, and nothing dialled. */
+class FakeRoom implements RoomControl {
+  readonly joins: Array<{ target: JoinTarget; name: string }> = []
+  leaves = 0
+
+  join(target: JoinTarget, name: string): void {
+    this.joins.push({ target, name })
+  }
+
+  leave(local: AddonStore): void {
+    this.leaves += 1
+    // The real one, so "the room is cleared" is the seat going with it.
+    endRoom(local)
+  }
+}
+
+/** One background's worth of deps, over stores and APIs the test can look inside. */
+function tabRig(): {
+  local: Area
+  session: Area
+  sites: FakeSites
+  scripting: FakeScripting
+  room: FakeRoom
+  deps: TabDeps
+} {
+  const local = new Area()
+  const session = new Area()
+  const sites = new FakeSites()
+  const scripting = new FakeScripting()
+  const room = new FakeRoom()
+  return {
+    local,
+    session,
+    sites,
+    scripting,
+    room,
+    deps: { local: local.store, session: session.store, scripting, permissions: sites, family: 'chrome' },
+  }
+}
+
+test('the joined tab is the room\'s, read from storage before and after a wake (T257)', async () => {
+  const rig = tabRig()
+  const target = targetFor()
+
+  // Nothing joined: no tab is the room's, and that answer is read, not remembered.
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+
+  // The card's Join: the room is joined, and the tab is not yet the room's - the
+  // site has not been granted, so nothing is injected into any page.
+  assert.deepEqual(await handleTabRequest({ type: 'join', target, name: 'Ana', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+  })
+  assert.equal(rig.room.joins.length, 1, 'the room is joined by the verb, once')
+  assert.deepEqual(rig.room.joins[0]?.target, target)
+  assert.deepEqual(pendingJoinOf(rig.session.data.get(PENDING_JOIN_KEY)), { invitation: INVITATION, tabId: 7 })
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), false, 'a join waiting for its grant has no joined tab yet')
+  assert.equal(rig.scripting.registered.length, 0, 'and nothing is loaded onto any page')
+
+  // The browser answers its own prompt: that is the one event `onAdded` carries.
+  const done = await completeJoin(rig.deps, [SITE])
+  assert.equal(done.ok, true)
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false, 'the pending join is cleared, not left behind')
+
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: true,
+  })
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 8 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+
+  // A worker that went to sleep and woke up: the same two areas, in stores it has
+  // never seen, and no memory of the join at all (§10.2, D3).
+  const woken: TabDeps = {
+    local: rig.local.woken().store,
+    session: rig.session.woken().store,
+    scripting: rig.scripting,
+    permissions: rig.sites,
+    family: 'chrome',
+  }
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 7 }, woken, new FakeRoom()), {
+    ok: true,
+    joined: true,
+  })
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 8 }, woken, new FakeRoom()), {
+    ok: true,
+    joined: false,
+  })
+
+  // And a woken worker with nothing in session storage says no, whatever the
+  // worker before it knew: the joined tab is never a memory.
+  const blank: TabDeps = { ...woken, session: new Area().store }
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 7 }, blank, new FakeRoom()), {
+    ok: true,
+    joined: false,
+  })
+})
+
+test('a join whose card dies at the prompt still completes, from one onAdded (T257)', async () => {
+  const rig = tabRig()
+  const target = targetFor()
+
+  await handleTabRequest({ type: 'join', target, name: 'Ana', tabId: 12 }, rig.deps, rig.room)
+  // Chrome closes the card the moment the person answers its prompt: nothing in
+  // the card can run after this line, and the pending record is all that is left.
+  assert.deepEqual(pendingJoinOf(rig.session.data.get(PENDING_JOIN_KEY)), { invitation: INVITATION, tabId: 12 })
+
+  // Another site's grant is not this join's (D2: the room's own origin, not any).
+  const elsewhere = await completeJoin(rig.deps, ['http://example.com/*'])
+  assert.equal(elsewhere.ok, false)
+  assert.equal(rig.scripting.registered.length, 0, 'a grant for another site switches nothing on')
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), true, 'and the join is still waiting for its own')
+
+  // The room's own site arrives: joined tab, one registration, no pending record.
+  const done = await completeJoin(rig.deps, [SITE])
+  assert.equal(done.ok, true)
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 12, sitePattern: SITE })
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+  assert.deepEqual(rig.scripting.registered, [
+    {
+      id: CONTENT_SCRIPT_ID,
+      matches: [SITE],
+      js: ['content.js'],
+      runAt: 'document_start',
+      allFrames: true,
+      persistAcrossSessions: true,
+    },
+  ])
+
+  // One id: a second join for the same site replaces its registration rather
+  // than colliding with it.
+  await handleTabRequest({ type: 'join', target, name: 'Ana', tabId: 12 }, rig.deps, rig.room)
+  await completeJoin(rig.deps, [SITE])
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE]], 'one registration, one site')
+})
+
+test('a registration the browser refuses is said in words, never swallowed (T257)', async () => {
+  const rig = tabRig()
+  rig.scripting.refuse = true
+
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 3 }, rig.deps, rig.room)
+  const done = await completeJoin(rig.deps, [SITE])
+
+  assert.equal(done.ok, false)
+  assert.equal(done.sentence, SCRIPT_NOT_REGISTERED)
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), false, 'a tab is not the room\'s on a failed registration')
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false, 'and the pending join is spent, not replayed')
+
+  // The person presses Join again, and this time the browser takes it.
+  rig.scripting.refuse = false
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 3 }, rig.deps, rig.room)
+  assert.equal((await completeJoin(rig.deps, [SITE])).ok, true)
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 3, sitePattern: SITE })
+})
+
+test('leave clears the room, the joined tab, the registration and the grant (T257)', async () => {
+  const rig = tabRig()
+  const target = targetFor()
+  // The room's own address lives in the seat, in local storage, and nowhere else.
+  rig.local.data.set(SEAT_KEY, {
+    id: 'm1',
+    proof: 'p1',
+    code: CODE,
+    name: 'Ana',
+    address: INVITATION,
+  })
+  rig.local.data.set(CLOCK_KEY, { code: CODE, offset: 12, rtt: 4 })
+
+  await handleTabRequest({ type: 'join', target, name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  await completeJoin(rig.deps, [SITE])
+  // The grant the browser holds after a real Join.
+  rig.sites.request({ origins: [SITE] })
+  assert.equal(rig.scripting.registered.length, 1)
+
+  // A Leave naming another tab is not the room's Leave: nothing happens at all.
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 9 }, rig.deps, rig.room), {
+    ok: false,
+    joined: false,
+  })
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), true, 'another tab cannot end the room')
+  assert.equal(rig.scripting.registered.length, 1)
+  assert.deepEqual(rig.sites.removed, [])
+
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), false, 'the joined tab is gone')
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+  assert.equal(rig.scripting.registered.length, 0, 'the site\'s content script is taken away')
+  assert.deepEqual(rig.scripting.unregistered.at(-1), CONTENT_SCRIPT_ID)
+  assert.deepEqual(rig.sites.removed, [SITE], 'and the grant goes through T256\'s dropSite')
+  assert.equal(rig.sites.granted.has(SITE), false)
+  assert.equal(rig.room.leaves, 1)
+  // The room is cleared where a woken worker would look for it: the seat in local.
+  assert.equal(await storedRoom(rig.local.store), null, 'a woken worker has no address to dial')
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+
+  // A join after a leave works again: a fresh pending record, its own grant, and
+  // the tab is the room's once more.
+  assert.deepEqual(await handleTabRequest({ type: 'join', target, name: 'Ana', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+  })
+  assert.deepEqual(pendingJoinOf(rig.session.data.get(PENDING_JOIN_KEY)), { invitation: INVITATION, tabId: 7 })
+  rig.sites.request({ origins: [SITE] })
+  assert.equal((await completeJoin(rig.deps, [SITE])).ok, true)
+  assert.equal(await tabIsJoined(rig.session.store, 7), true)
+  assert.equal(rig.scripting.registered.length, 1)
+})
+
+test('a join into a site the browser already holds completes at once (T257)', async () => {
+  const rig = tabRig()
+  // A browser that holds the site asks the person nothing, so no `onAdded` will
+  // ever arrive: the join has to finish on the verb itself (D2's answer, the
+  // other way round).
+  rig.sites.request({ origins: [SITE] })
+
+  assert.deepEqual(
+    await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 4 }, rig.deps, rig.room),
+    { ok: true },
+  )
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 4, sitePattern: SITE })
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE]])
+})
+
+test('a join never depends on a live port: the request alone carries the tab (T257)', async () => {
+  // The card sends one message and no port is opened: what `handleRequest`'s
+  // port half used to need is exactly what this ticket takes away (D2, T215).
+  assert.equal(isTabRequest({ type: 'isJoinedTab', tabId: 1 }), true)
+  assert.equal(isTabRequest({ type: 'join', target: targetFor(), name: '', tabId: 1 }), true)
+  assert.equal(isTabRequest({ type: 'leave', tabId: 1 }), true)
+  assert.equal(isTabRequest({ type: 'chat', text: 'hi' }), false)
+  assert.equal(isTabRequest({ type: 'pin', pinned: true }), false)
+  assert.equal(isTabRequest(null), false)
+
+  // A verb that names no tab is refused in words rather than guessed at.
+  const rig = tabRig()
+  assert.deepEqual(await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana' }, rig.deps, rig.room), {
+    ok: false,
+    sentence: 'The add-on could not tell which tab this card belongs to.',
+  })
+  assert.equal(rig.room.joins.length, 0, 'and no room is joined on a verb that cannot say whose it is')
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
 })

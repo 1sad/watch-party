@@ -27,7 +27,20 @@ import assert from 'node:assert/strict'
 
 import { connectRoom, DOCUMENT_TOKEN, type ChromeRuntime } from '../../extension/src/content.ts'
 import { ReportSender, type VideoLike } from '../../extension/src/report.ts'
-import type { Timers } from '../../extension/src/room.ts'
+import {
+  handleTabRequest,
+  type RoomControl,
+  type TabDeps,
+} from '../../extension/src/background.ts'
+import {
+  JOINED_TAB_KEY,
+  joinedTabOf,
+  PENDING_JOIN_KEY,
+  pendingJoinOf,
+  type AddonStore,
+  type Timers,
+} from '../../extension/src/room.ts'
+import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
 
 const ROOM = 'https://fixture.test/probe.html?playerFrame=rewrite'
 const FILM = 'https://cdn.test/film.mp4'
@@ -223,4 +236,77 @@ test('a bridge with no runtime is a page without the add-on: wake does nothing (
   const bridge = connectRoom({ panel: () => null, sender: null, obey: null }, null)
   bridge.wake()
   assert.equal(typeof bridge.wake, 'function')
+})
+
+/**
+ * T257 / D3: the background's side of a wake. A worker woken by a verb has no
+ * port, no page and no memory - what it answers from is `chrome.storage.session`,
+ * which is why the joined tab lives there and the room's address stays in `local`
+ * (§10.2). The verb below arrives on `runtime.sendMessage`, which is the path a
+ * sleeping worker comes back on (T215).
+ */
+function area(entries: Record<string, unknown> = {}): {
+  data: Map<string, unknown>
+  store: AddonStore
+} {
+  const data = new Map<string, unknown>(Object.entries(entries))
+  return {
+    data,
+    store: {
+      get: async (key: string): Promise<unknown> => data.get(key),
+      set: async (key: string, value: unknown): Promise<void> => {
+        data.set(key, value)
+      },
+      remove: async (key: string): Promise<void> => {
+        data.delete(key)
+      },
+    },
+  }
+}
+
+test('a woken worker knows the room\'s tab from storage, with no port open (T257)', async () => {
+  const SITE = 'http://10.0.0.9:8123/*'
+  const local = area()
+  const session = area({ [JOINED_TAB_KEY]: { tabId: 7, sitePattern: SITE } })
+  // Nothing else: no port, no room client, no `chrome.scripting` - a worker that
+  // has just been started by the message it is answering.
+  const deps: TabDeps = {
+    local: local.store,
+    session: session.store,
+    scripting: null,
+    permissions: null,
+    family: 'chrome',
+  }
+  const untouched: RoomControl = {
+    join: (): void => assert.fail('a question about the joined tab joins nothing'),
+    leave: (): void => assert.fail('a question about the joined tab ends nothing'),
+  }
+
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 7 }, deps, untouched), {
+    ok: true,
+    joined: true,
+  })
+  assert.deepEqual(await handleTabRequest({ type: 'isJoinedTab', tabId: 8 }, deps, untouched), {
+    ok: true,
+    joined: false,
+  })
+
+  // And a Join pressed on that woken worker lands: the pending record is written
+  // before the browser is asked, so a card the browser closes at its prompt would
+  // leave a join the next event can still finish (D2).
+  const room = { joins: 0, join: (): void => { room.joins += 1 }, leave: (): void => {} }
+  const invitation = readJoinLink('http://10.0.0.9:8123/join?c=ABC234')
+  assert.equal(invitation.kind, 'target')
+  const target = invitation.kind === 'target' ? invitation.target : ({} as JoinTarget)
+  assert.deepEqual(await handleTabRequest({ type: 'join', target, name: 'Ana', tabId: 9 }, deps, room), {
+    ok: true,
+  })
+  assert.equal(room.joins, 1, 'the room is joined by the message alone')
+  assert.deepEqual(pendingJoinOf(session.data.get(PENDING_JOIN_KEY)), {
+    invitation: 'http://10.0.0.9:8123/join?c=ABC234',
+    tabId: 9,
+  })
+  // No `chrome.permissions` here, so nothing is granted and nothing is completed:
+  // the one joined tab is still the one this worker woke up with.
+  assert.deepEqual(joinedTabOf(session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
 })
