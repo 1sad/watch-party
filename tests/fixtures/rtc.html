@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RTC probe</title>
+<style>
+  body { background: #111; color: #eee; font: 16px/1.5 system-ui, sans-serif; padding: 24px; }
+</style>
+</head>
+<body>
+<!--
+  R35 / ADR-031's fixture (T231). The page does one thing: it tries to construct a
+  peer connection and renders which answer it got, plus its own location.host, in
+  one element with a stable id so a live check can read it back:
+  `blocked 127.0.0.1:8123` or `native 127.0.0.1:8123`.
+-->
+<p id="rtc">pending</p>
+<script>
+  const host = location.host
+  let answer = 'native'
+  try {
+    new RTCPeerConnection() // eslint-disable-line no-new
+  } catch (error) {
+    answer = 'blocked'
+  }
+  document.querySelector('#rtc').textContent = answer + ' ' + host
+</script>
+</body>
+</html>

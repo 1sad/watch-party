@@ -263,6 +263,21 @@ public sealed class MainForm : Form
     /// way to tell one page from the next, so the count travels with each event.
     /// </summary>
     private int _siteNav;
+
+    /// <summary>
+    /// T231, ADR-031 / R35: the sites whose pages may construct peer connections,
+    /// read once from the app folder (see <see cref="PeerBlock"/>), and the id of
+    /// the document-created script that keeps every other site from doing it.
+    /// </summary>
+    private PeerBlock? _peerAllow;
+    private string? _peerScriptId;
+
+    /// <summary>
+    /// T231: the sites this navigation has already reported a blocked attempt for.
+    /// A page that retries says nothing more; the count restarts with the
+    /// navigation, so the log has exactly one line per navigation and site.
+    /// </summary>
+    private readonly HashSet<string> _peerReported = new(StringComparer.OrdinalIgnoreCase);
 #if DEBUG
     /// <summary>
     /// T8d: whether this window is the measuring one — the window <c>dev:debug</c>
@@ -486,6 +501,12 @@ public sealed class MainForm : Form
         InstallAppOriginLock();
         InstallPopupRefusal();
         InstallRelay();
+        // T231, ADR-031: the allow list lives in the app folder (ADR-043), and the
+        // guard is injected before a page script so every frame of the site view
+        // meets it first. Installing it here is early enough: the site view has
+        // no address of its own until the room gives it one (03c).
+        _peerAllow = PeerBlock.Load(Payload.IsPresent ? Payload.Folder : _root);
+        await InstallPeerGuardAsync();
         InstallFullscreenIntercept();
 #if DEBUG
         InstallPageConsole();
@@ -962,6 +983,16 @@ public sealed class MainForm : Form
         if (kind == "fullscreen")
         {
             OnFullscreenIntent(json);
+            return;
+        }
+
+        // T231, ADR-031: a blocked peer connection is the host's own business -
+        // the guard is the host's script and the allow list is the host's file -
+        // so it is read here and reaches the app view as a message of its own
+        // kind, beside the popup notice (MainForm.cs:879).
+        if (kind == "peerBlocked")
+        {
+            ReportPeerBlock(json);
             return;
         }
 
@@ -1461,6 +1492,9 @@ public sealed class MainForm : Form
             case "playerDrift":
                 LogPlayerDrift(e.WebMessageAsJson);
                 break;
+            case "peerAllow":
+                AllowPeerSite(e.WebMessageAsJson);
+                break;
         }
     }
 
@@ -1910,6 +1944,112 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
+    /// T231, ADR-031: registers the peer guard on the site view - or registers it
+    /// again with the list as it now stands. The script is the guard's only copy
+    /// and runs in every frame before any page script (ADR-034's route); a site
+    /// allowed a moment ago is in the new text, so the next document the view
+    /// loads sees the lifted guard. The document already open keeps the old
+    /// answer until the page reloads, which is the sender's next step.
+    /// </summary>
+    private async Task InstallPeerGuardAsync()
+    {
+        if (_peerAllow is null || _site.CoreWebView2 is null) return;
+
+        try
+        {
+            if (_peerScriptId is not null)
+            {
+                _site.CoreWebView2.RemoveScriptToExecuteOnDocumentCreated(_peerScriptId);
+                _peerScriptId = null;
+            }
+
+            _peerScriptId = await _site.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                _peerAllow.GuardScript());
+            HostLog.Write($"peer: guard installed in every frame of the site view; "
+                + $"{_peerAllow.Count} site(s) allowed");
+        }
+        catch (Exception error)
+        {
+            // A guard that is not there is a missing protection, never a window
+            // that fails to open; the log line is the record.
+            HostLog.Write($"peer: the guard could not be installed: {HostLog.Ascii(error.Message)}");
+        }
+    }
+
+    /// <summary>
+    /// T231: the app view's allow message (<c>{kind:'peerAllow',site}</c>) - the
+    /// command that grows the list, sent by T232's switch or from the console.
+    /// The host is the only writer: the file is in the app folder, so every
+    /// window of the same copy answers the same way.
+    /// </summary>
+    private async void AllowPeerSite(string json)
+    {
+        string? site = null;
+        try
+        {
+            using JsonDocument message = JsonDocument.Parse(json);
+            if (message.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                site = StringField(message.RootElement, "site");
+            }
+        }
+        catch (JsonException)
+        {
+            // Falls through to the one line below: a page is the sender.
+        }
+
+        if (site is null || _peerAllow is null)
+        {
+            HostLog.Write("peer: an allow message from the app view named no site");
+            return;
+        }
+
+        if (_peerAllow.TryAllow(site)) await InstallPeerGuardAsync();
+    }
+
+    /// <summary>
+    /// T231, ADR-031: one line per navigation and site, naming the frame's URL,
+    /// plus the same news to the app view as <c>{kind:'peerBlocked',site,href,nav}</c>
+    /// - the channel the popup notice already uses. The guard has already thrown,
+    /// so nothing here is a decision: the page cannot connect either way.
+    /// </summary>
+    private void ReportPeerBlock(string json)
+    {
+        string site = "(unknown)";
+        string href = "(unknown)";
+        try
+        {
+            using JsonDocument message = JsonDocument.Parse(json);
+            JsonElement root = message.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                site = StringField(root, "site") ?? site;
+                href = StringField(root, "href") ?? href;
+            }
+        }
+        catch (JsonException)
+        {
+            HostLog.Write("peer: a block message from the site view was not JSON");
+            return;
+        }
+
+        if (!_peerReported.Add(site)) return;
+
+        // ASCII only (AGENTS.md rule 10): the site and the frame's URL are a
+        // page's words, and the line is evidence exactly when it quotes them.
+        HostLog.Write($"peer: blocked {HostLog.Ascii(site)} frame={HostLog.Ascii(href)}");
+        try
+        {
+            PostToPage(new { kind = "peerBlocked", site, href, nav = _siteNav });
+        }
+        catch (Exception error)
+        {
+            // The page missed a notice, never the protection.
+            HostLog.Write($"peer: the block could not reach the app view: {error.Message}");
+        }
+    }
+
+    /// <summary>
     /// ADR-038's page mode, as ADR-047 amends it: the site view appears and the
     /// app view becomes the docked column - on the right, or along the bottom when
     /// the window is narrow (T107) - from the form's own client top; the empty
@@ -2097,6 +2237,8 @@ public sealed class MainForm : Form
         _siteCancelledHosts.Clear();
         // T04b: and it is the unit a popup notice is said once in.
         _siteNav++;
+        // T231: and the unit a blocked peer connection is reported once in.
+        _peerReported.Clear();
     }
 
     private void OnSiteNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
