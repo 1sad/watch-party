@@ -57,15 +57,20 @@ export const DEFAULT_MARGIN = 16
 export const FALLBACK_SIZE: PanelSize = { width: 300, height: 380 }
 
 /**
- * The panel's one line where its join box used to be (T258, D4).
+ * The panel's one line where its join box used to be (T258, D4; T273).
  *
  * A content script cannot call `chrome.permissions.request` - that is an
  * extension page's to call - so a join cannot start in the page at all. The
  * toolbar card is the one door, and this is how the panel says so. The words live
  * here rather than in `content.ts` for the panel's usual reason (D2): a sentence
  * is a value a unit case can read without a browser.
+ *
+ * T273: the line is read in both states - a panel with a room, and one whose
+ * worker went quiet - so it is true of both. The icon is where Leave lives too,
+ * and "Joining is ..." told a person already in the room to join something
+ * (ADR-065: "the card's sentences are part of the product").
  */
-export const JOIN_FROM_ICON = 'Joining is the watch-party icon in your browser toolbar.'
+export const JOIN_FROM_ICON = 'Join or leave a room from the watch-party icon in your browser toolbar.'
 
 /** The one key this add-on puts in its own storage, per origin. */
 export function storageKey(origin: string): string {

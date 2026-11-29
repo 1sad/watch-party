@@ -314,6 +314,31 @@ test('a joined panel shows the line naming the toolbar icon (T268)', () => {
 })
 
 /**
+ * T273: the one line is advice a joined person can follow.
+ *
+ * T268 put the line on screen in both states, but it said only "Joining is the
+ * watch-party icon ..." - advice to join, read in the one state the panel exists
+ * in, where the room is already joined and the icon holds **Leave**. T273 makes
+ * the sentence true of the icon in both states, still one string rendered once
+ * (`content.ts` builds the hint from this value): the joined state, and the
+ * reconnect state whose face is `paintJoined(..., false)` (`Panel.setReconnect`
+ * sets the same two flags). The words are a value here so the read needs no
+ * browser (D2).
+ */
+test('the panel\'s one line names Leave, in the joined state and in the reconnect state (T273)', () => {
+  assert.match(JOIN_FROM_ICON, /leave/i, 'the line names leaving the room, not only joining it')
+  assert.match(JOIN_FROM_ICON, /toolbar/, 'and still names where the icon is')
+  assert.match(JOIN_FROM_ICON, /icon/, 'and which thing in the toolbar it is')
+  assert.doesNotMatch(JOIN_FROM_ICON, /\n/, 'one line, as the panel has room for')
+
+  const face = { hint: { hidden: true }, form: { hidden: true } }
+  for (const joined of [true, false]) {
+    paintJoined(face, joined)
+    assert.equal(face.hint.hidden, false, `${joined ? 'joined' : 'reconnecting'}: the line is on screen`)
+  }
+})
+
+/**
  * T258 / R62: Leave leaves the tab a plain page.
  *
  * The panel goes, and every attribute the page half wrote with it - the version
