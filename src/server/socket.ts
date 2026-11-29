@@ -208,6 +208,29 @@ export function relayTargetOf(url: string | undefined): RelayTarget | null {
 }
 
 /**
+ * T247d / `spec.md` §14 row 5, ADR-016 rule 3: where a step-down hands this
+ * room's windows, read from a node link's `hello`.
+ *
+ * The address on the link is the one thing a peer is guaranteed to name (§5: a
+ * node link's `hello` carries the node's own address), so it is the whole of
+ * what the handover needs. The room's own roster may still name the seat that
+ * address belongs to - and that seat is what the window's one line says - but
+ * after a promote it usually does not: the successor's window left this stale
+ * room, so its seat was dropped with it (`room.nodes`), and looking the peer up
+ * by address is what found nothing and left the returned host serving its fork
+ * (T247d's premise). `null` only when the address itself cannot be read.
+ */
+export function handoverOf(
+  nodes: ReadonlyMap<string, string>,
+  address: string,
+): { memberId: string; target: DialAddress } | null {
+  const target = parseDialAddress(address)
+  if (target === null) return null
+  const seat = [...nodes].find(([, known]) => known === address)?.[0] ?? ''
+  return { memberId: seat, target }
+}
+
+/**
  * T68, ADR-044: a wrong code stops being free. Two counters, both measured from
  * the authority's clock (`options.now`, so a test can move it):
  *
@@ -572,9 +595,13 @@ export function attachRoomSocket(
    * re-seat it as an ordinary member. It never reclaims: its old epoch is refused
    * `stale_host` by the room that has the room now.
    */
-  function stepDown(change: AuthorityChangedFrame): void {
+  function stepDown(change: AuthorityChangedFrame, dialled: DialAddress | null = null): void {
     if (steppedDown || !servesOwnRoom() || !superseded(room.authority.epoch, change)) return
-    const target = parseDialAddress(room.nodes.get(change.memberId) ?? '')
+    // T247d: the address on the link that dialled in is a target on its own. The
+    // room's own list is the first answer while it still names the seat (the
+    // window's line then says whose room it is); when a promote has already
+    // dropped that seat, the link's address is all the handover needs.
+    const target = parseDialAddress(room.nodes.get(change.memberId) ?? '') ?? dialled
     if (target === null) {
       // Without the new host's address there is nowhere to hand the window to,
       // and seating it in this room would be the fork again by another route.
@@ -588,10 +615,17 @@ export function attachRoomSocket(
     // The room's facts follow the node that holds it; this process is a relay
     // now, and its own room is kept for nothing but the seats' names.
     room.authority = { memberId: change.memberId, epoch: change.epoch }
-    log(`[node] stepped-down epoch=${change.epoch} seat=${change.memberId} target=${target.host}:${target.port}`)
+    log(
+      `[node] stepped-down epoch=${change.epoch} seat=${change.memberId || 'none'} target=${target.host}:${target.port}`,
+    )
     // Each window's own ladder re-dials its sidecar; `roomTarget` (below) sends
     // that re-dial on to the room's new host instead of seating it here.
     for (const socket of [...sockets.keys()]) {
+      // T247d / §14 row 5: the window says its one line from the same frame a
+      // transfer sends it (§4.4 rule 2), before the close that re-dials it. With
+      // no seat to name, the line is the generic one - "another window has the
+      // room now" - which is the honest reading of a link that named no seat.
+      send(socket, change)
       closing.add(socket)
       socket.close()
     }
@@ -1041,8 +1075,11 @@ export function attachRoomSocket(
     // (`promote()`). This room is the fork, so it stands down and hands its
     // windows to that node, and it cannot reclaim (§4.4 rule 3): its own stale
     // hello is refused there. The seat comes off this room's stale roster, which
-    // is what names the holder in the window's one line; with no seat there is
-    // no address to hand a window to, and the line says so instead.
+    // is what names the holder in the window's one line - and T247d: when that
+    // roster no longer lists it (the successor's window left this room at the
+    // promote, taking its seat with it), the address on the link is the target
+    // and the line is the generic one. A missing seat is never a reason to keep
+    // serving a room that moved.
     const ahead = frame.lastEpoch
     if (
       !steppedDown &&
@@ -1050,12 +1087,17 @@ export function attachRoomSocket(
       typeof ahead === 'number' &&
       superseded(room.authority.epoch, { epoch: ahead, memberId: '' })
     ) {
-      const seat = [...room.nodes].find(([, known]) => known === address)?.[0] ?? ''
-      if (seat === '') {
-        log(`[mesh] ahead addr=${address} epoch=${ahead} (no seat)`)
+      const handover = handoverOf(room.nodes, address)
+      if (handover === null) {
+        log(`[mesh] ahead addr=${address} epoch=${ahead} (unreadable address)`)
       } else {
-        log(`[mesh] ahead addr=${address} epoch=${ahead} seat=${seat}`)
-        stepDown(authorityChangedFrame({ epoch: ahead, memberId: seat, reason: 'link_closed' }))
+        log(
+          `[mesh] ahead addr=${address} epoch=${ahead} seat=${handover.memberId || 'none'}`,
+        )
+        stepDown(
+          authorityChangedFrame({ epoch: ahead, memberId: handover.memberId, reason: 'link_closed' }),
+          handover.target,
+        )
       }
     }
     // The room's list, straight away: the dialling side may have learned it only

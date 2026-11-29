@@ -8,7 +8,9 @@
  * and what a `roomState` says about where the room's nodes answer.
  *
  * The waiting, the promotion and the wire are `socket.ts`'s; the integration
- * case reads them over real sockets.
+ * case reads them over real sockets. The one decision read from that file is
+ * T247d's handover: where a step-down sends its windows, which is pure and is
+ * the step that a live run showed had no answer at all.
  */
 
 import test from 'node:test'
@@ -22,6 +24,7 @@ import {
   successorOf,
   superseded,
 } from '../../src/server/node.ts'
+import { handoverOf } from '../../src/server/socket.ts'
 import type { NodeAddress, RoomSeat, RoomStateFrame } from '../../src/shared/protocol.ts'
 
 function seat(id: string, joinedAt: number): RoomSeat {
@@ -124,6 +127,37 @@ test('T247: the epoch on a node link keeps a frozen host out (§4.4 rule 3, ADR-
   assert.equal(superseded(4, { epoch: 4, memberId: 'alex' }), false, 'its own transfer is not a second one')
   assert.equal(superseded(4, { epoch: 3, memberId: 'alex' }), false, 'a stale claim is refused, never obeyed')
   assert.equal(superseded(4, { epoch: Number.NaN, memberId: 'alex' }), false)
+})
+
+test('T247d: a peer that is ahead is handed the room by the address on its link, seat or no seat', () => {
+  // T247d / §14 row 5: the returned host's own room still lists the seats it had
+  // (a closed socket leaves its row), but not the successor's - its window left
+  // that stale room at the promote, so its seat went with it. Looking the peer up
+  // by address therefore found nothing, and the `ahead` branch stopped there.
+  const stale = new Map<string, string>([['sam', '10.0.0.5:5001']])
+  // The successor dials back from the address its own node answers on. No seat in
+  // this room matches it, and the handover still has a target - the link's own
+  // address - which is the whole of what a step-down needs to move its windows.
+  assert.deepEqual(handoverOf(stale, '10.0.0.6:5002'), {
+    memberId: '',
+    target: { host: '10.0.0.6', port: 5002 },
+  })
+  // When the stale roster does still name the seat, its id rides along: that is
+  // what the window's one line says (§14's "X has the room now").
+  const known = new Map(stale).set('alex', '10.0.0.6:5002')
+  assert.deepEqual(handoverOf(known, '10.0.0.6:5002'), {
+    memberId: 'alex',
+    target: { host: '10.0.0.6', port: 5002 },
+  })
+  // An unreadable address is the only "no answer": §5 has no code for it, so
+  // `adoptNodeLink()` ends the socket instead.
+  assert.equal(handoverOf(stale, 'not-an-address'), null)
+
+  // The refusal is the other half of the same handshake and stays as it was: a
+  // node whose room is behind this one is told who holds the room, never obeyed
+  // (§4.4 rule 3, ADR-016) - the step-down is for the peer that is ahead.
+  assert.equal(peerEpochStale(4, 3), true, 'a returned host that has already stepped down is told')
+  assert.equal(peerEpochStale(1, 1), false, 'the same epoch is the same room, so nothing is refused')
 })
 
 test('T247: the silence names the address the successor is read without', () => {
