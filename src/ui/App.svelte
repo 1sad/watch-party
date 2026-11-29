@@ -3577,9 +3577,23 @@
               <ul class="names" id="chat-names">
                 {#each present as member (member.id)}
                   {@const differs = differentCopyBadge(member)}
+                  {@const silent = member.status === 'suspect'}
                   <li>
-                    <span class="dot {member.status}" title={member.status}></span>
+                    <span
+                      class="dot {member.status}"
+                      title={silent ? 'not heard from for 10 s - reconnecting' : member.status}
+                    ></span>
                     <span class="name">{member.displayName}</span>
+                    {#if silent}
+                      <!-- T246 / §14 row 2: ten seconds without a frame from
+                           this member. The room's own `members` frame carries
+                           the value, and the badge goes the moment it is heard
+                           again - no reload, no chat line, nothing over the
+                           picture (R34). -->
+                      <span class="reconnecting" title="This member's app has gone quiet, and the room is still trying"
+                        >reconnecting</span
+                      >
+                    {/if}
                     {#if differs !== null}
                       <!-- T229: one plain badge, on the member's own row, for
                            everyone - never a chat line, never anything over the
@@ -4667,6 +4681,23 @@
      the chat column's 380 px (R40) instead of pushing the name out of the
      column. */
   .names .differs {
+    flex: 0 1 auto;
+    min-width: 0;
+    padding: 0 0.35rem;
+    border: 1px solid #e0b34a;
+    border-radius: 0.4rem;
+    color: #e0b34a;
+    font-size: 0.75rem;
+    line-height: 1.5;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* T246 / §14 row 2: the reconnecting badge, on the silent member's own row.
+     Same quiet shape as the different-copy flag, in the `suspect` dot's amber,
+     and it wraps inside the chat column's 380 px (R40) rather than pushing the
+     name out of it. */
+  .names .reconnecting {
     flex: 0 1 auto;
     min-width: 0;
     padding: 0 0.35rem;

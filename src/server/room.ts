@@ -7,6 +7,7 @@ import type {
   ErrorCode,
   Media,
   Member,
+  MemberStatus,
   Playback,
   PlaybackReason,
   ReadyFrame,
@@ -526,6 +527,53 @@ export function markOffline(
   if (member === undefined) return false
   member.status = 'offline'
   member.lastSeen = now()
+  room.revision += 1
+  return true
+}
+
+/**
+ * §4.4's presence ladder, with one home (T246): heartbeats every 5 s, `suspect`
+ * at 10 s, `offline` at 20 s. The sweep in `socket.ts` asks this function what
+ * the row should say, so the threshold is not re-typed beside it and a unit test
+ * can hold the exact instant without a socket.
+ *
+ * `goneMs` is a parameter because `WATCHPARTY_PRESENCE_MS` shortens the offline
+ * cutoff for the integration harness. `suspectMs` is not derived from it: the
+ * 10 s rung is §14's fixed number, and a harness that wants the offline case in
+ * seconds must not also lose the first rung's meaning.
+ */
+export const PRESENCE_SUSPECT_MS = 10_000
+export const PRESENCE_GONE_MS = 20_000
+
+export function presenceAt(
+  lastSeen: number,
+  at: number,
+  goneMs: number = PRESENCE_GONE_MS,
+  suspectMs: number = PRESENCE_SUSPECT_MS,
+): MemberStatus {
+  const silentFor = at - lastSeen
+  if (silentFor >= goneMs) return 'offline'
+  if (silentFor >= suspectMs) return 'suspect'
+  return 'online'
+}
+
+/**
+ * T246 / §4.4: 10 s of silence is `suspect`, the rung between "the room hears
+ * this member" and "the room has lost them". It moves only the status and the
+ * revision - `lastSeen` is left where the silence began, because the 20 s rung
+ * is measured from the last frame, not from this mark - so the same member goes
+ * on to `offline` at 20 s unless a frame arrives first (`markOnline()`).
+ *
+ * The owner's seat is not exempt: `socket.ts` skips the room's own serving
+ * window only at the `offline` rung, where §4.4's count is protected, and the
+ * `suspect` row is what the others see while that window is quiet. Returns
+ * `true` for the one transition, so the caller broadcasts `members` once.
+ */
+export function markSuspect(room: RoomState, memberId: string): boolean {
+  const member = room.members.get(memberId)
+  if (member === undefined) return false
+  if (member.status === 'suspect') return false
+  member.status = 'suspect'
   room.revision += 1
   return true
 }

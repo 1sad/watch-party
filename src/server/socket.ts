@@ -25,6 +25,7 @@ import {
   type PlaybackReason,
   type RoomStateFrame,
   type ServerFrame,
+  type WireMember,
 } from '../shared/protocol.ts'
 import {
   CORRECTION_DEADBAND_SECONDS,
@@ -45,9 +46,13 @@ import {
   joinRoom,
   markOffline,
   markOnline,
+  markSuspect,
   membersWithDifferentSource,
   postChat,
   postSystemChat,
+  presenceAt,
+  PRESENCE_GONE_MS,
+  PRESENCE_SUSPECT_MS,
   releaseReadyGate,
   renameMember,
   recordSource,
@@ -154,9 +159,10 @@ export const SEAT_REUSED_CLOSE_REASON = 'seat reused'
  * and drops out of the count and the roster (§4.4: `offline` at 20 s). The
  * integration harness sets `WATCHPARTY_PRESENCE_MS=1500` on its own process so
  * the case does not wait 20 s; the shipped sidecar has no such variable and
- * uses this default.
+ * uses this default. T246: the number itself lives beside the ladder in
+ * `room.ts`, and the 10 s `suspect` rung below it is §14's fixed one.
  */
-export const PRESENCE_SWEEP_MS = 20_000
+export const PRESENCE_SWEEP_MS = PRESENCE_GONE_MS
 
 /** The cutoff in force, read when a room's socket is attached so a test can set it. */
 function presenceSweepMs(): number {
@@ -617,8 +623,15 @@ export function attachRoomSocket(
    * that dies without a close (Wi-Fi dropping, a suspended laptop) leaves its
    * row `online` for the rest of the evening. This sweep marks that silence:
    * it never closes a socket, never writes `playback` and never touches the one
-   * writer's commands. The owner's seat is exempt while its socket is open -
-   * the window that serves the room must not make the count say it is empty.
+   * writer's commands.
+   *
+   * T246 / §4.4: the sweep is the whole ladder now - `suspect` at 10 s and
+   * `offline` at 20 s, asked of `presenceAt()` so the numbers have one home.
+   * The owner's seat is not exempt from the `suspect` row: when that window is
+   * the one that has gone quiet, this is the row the others' rosters draw the
+   * reconnecting badge from. It is still exempt from `offline` while its socket
+   * is open - the window that serves the room must not make the count say it is
+   * empty (ADR-049) - and §4.4's 20 s authority move is the mesh's (T247).
    *
    * The tick is a quarter of the cutoff (capped at one second), so the count
    * drops within a second of the 20 s the spec names rather than at the next
@@ -630,13 +643,14 @@ export function attachRoomSocket(
     const at = now()
     let changed = false
     for (const member of room.members.values()) {
-      if (member.status === 'offline') continue
-      if (at - member.lastSeen <= presenceMs) continue
-      if (room.owner === member.id) {
+      const due = presenceAt(member.lastSeen, at, presenceMs)
+      if (due === 'online' || member.status === due) continue
+      if (due === 'offline' && room.owner === member.id) {
         const open = [...sockets.values()].some((seated) => seated.id === member.id)
         if (open) continue
       }
-      markOffline(room, member.id, () => at)
+      if (due === 'suspect') markSuspect(room, member.id)
+      else markOffline(room, member.id, () => at)
       changed = true
     }
     if (changed) broadcastMembers()
@@ -1637,15 +1651,66 @@ function relayToRoom(
   let finished = false
   /** One re-dial per link death; a second failure is the page's own ladder's. */
   let failovers = 0
+  /**
+   * T246 / §14 row 2: the room's roster as this relay last carried it, and the
+   * seat this relay has said is `suspect` (or `null` while the room is heard).
+   * The rows are the room's own frame, never a second opinion: one `status` is
+   * moved, and the room's own words go back the moment a frame arrives.
+   */
+  let roster: WireMember[] | null = null
+  let suspectSeat: string | null = null
+  /** When a frame last came off the link: §4.4's 10 s is measured from here. */
+  let heardAt = Date.now()
+
+  /**
+   * T246: the room's own roster with one presence moved. `suspect` is §4.4's
+   * first rung; `null` puts the room's own `status` back, which is how the badge
+   * clears on the first frame after the silence without a reload and with no
+   * line in the log.
+   */
+  const tellRoster = (seatId: string, status: 'suspect' | null): void => {
+    if (roster === null) return
+    const members = roster.map((member) =>
+      member.id === seatId ? { ...member, status: status ?? member.status } : member,
+    )
+    page.send(JSON.stringify({ type: 'members', members } satisfies ServerFrame))
+  }
+
+  /**
+   * T246 / §14 row 2: ten seconds without a frame from the app this relay dials
+   * is a silent member, and the roster says so. The relay is the only thing that
+   * can: the room's own sweep runs in the process that has gone quiet, and a
+   * frozen app closes no socket for this window to see (ADR-016's 20 s move is
+   * the mesh's, T247). One-second tick, so the badge lands within the second
+   * after §4.4's 10 s and is cleared by the next frame off the link.
+   */
+  const silenceTimer = setInterval(() => {
+    if (finished) {
+      clearInterval(silenceTimer)
+      return
+    }
+    if (link === null || !open || suspectSeat !== null) return
+    if (Date.now() - heardAt < PRESENCE_SUSPECT_MS) return
+    const seatId = replica.latest()?.room.authority.memberId ?? ''
+    if (seatId === '' || roster === null) return
+    if (!roster.some((member) => member.id === seatId)) return
+    suspectSeat = seatId
+    tellRoster(seatId, 'suspect')
+    log(`[node] suspect seat=${seatId}`)
+  }, 1000)
+  silenceTimer.unref?.()
 
   const dial = (target: RelayTarget): void => {
     const opened = new WebSocket(`ws://${target.host}:${target.port}/`)
     link = opened
     dialled = target
     open = false
+    suspectSeat = null
+    heardAt = Date.now()
     opened.on('open', () => {
       if (opened !== link) return
       open = true
+      heardAt = Date.now()
       for (const text of held.splice(0)) opened.send(text)
     })
     opened.on('message', (data: unknown) => {
@@ -1653,6 +1718,7 @@ function relayToRoom(
       // A frame is JSON text in both directions (§5); anything else is not ours.
       const text = String(data)
       const frame = parseServerFrame(text)
+      heardAt = Date.now()
       if (frame !== null) {
         replica.observe(frame)
         // T04 / ADR-061: the room's node list, and every node dials the rest of
@@ -1661,11 +1727,23 @@ function relayToRoom(
         // §4.4: the seat this node's window holds is the seat that may take the
         // room. The room answers every join with it, so this is where it is read.
         if (frame.type === 'welcome') {
+          roster = frame.members
           node.seat(frame.selfId)
           // And the same frame is the one that says which seat and proof this
           // page is: its first `hello` had neither, and a transfer never closes
           // the page's socket for the page to send a second one (§4.4 rule 2).
           if (hello !== null) hello = helloWithSeat(hello, { id: frame.selfId, proof: frame.proof ?? null })
+        }
+        if (frame.type === 'members') roster = frame.members
+      }
+      // T246: the room has spoken, so a badge this relay put up is the room's
+      // answer no longer. Its own newest `members` frame already carries the
+      // cleared row; for any other frame the cached roster is sent again.
+      const cleared = suspectSeat
+      if (cleared !== null) {
+        suspectSeat = null
+        if (frame === null || (frame.type !== 'members' && frame.type !== 'welcome')) {
+          tellRoster(cleared, null)
         }
       }
       page.send(text)
@@ -1694,6 +1772,7 @@ function relayToRoom(
       // here, so the page is told the way it has always been told: its socket
       // closes and its own ladder decides what to do next (§14 row 1).
       finished = true
+      clearInterval(silenceTimer)
       page.close()
       return
     }
@@ -1705,6 +1784,9 @@ function relayToRoom(
     if (finished) return
     if (decision.kind === 'serve') {
       finished = true
+      // T246: this page is a seat of the room now, so the relay's roster is no
+      // longer its source and the badge timer stops with it.
+      clearInterval(silenceTimer)
       node.serve(page, request, hello)
       return
     }
@@ -1720,12 +1802,14 @@ function relayToRoom(
       // takes the same route back to its first screen (§4.4, R39) with nothing
       // left to re-dial.
       finished = true
+      clearInterval(silenceTimer)
       page.send(JSON.stringify({ type: 'roomOver', reason: 'owner_left' } satisfies ServerFrame))
       log('[node] over reason=owner_left')
       page.close()
       return
     }
     finished = true
+    clearInterval(silenceTimer)
     page.close()
   }
 
@@ -1767,6 +1851,7 @@ function relayToRoom(
   })
   page.on('close', () => {
     finished = true
+    clearInterval(silenceTimer)
     stopWatching()
     const current = link
     link = null

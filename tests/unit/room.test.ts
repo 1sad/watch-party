@@ -6,6 +6,12 @@ import {
   createRoom,
   discardRoom,
   joinRoom,
+  markOffline,
+  markOnline,
+  markSuspect,
+  presenceAt,
+  PRESENCE_GONE_MS,
+  PRESENCE_SUSPECT_MS,
   setControllers,
   snapshot,
   wireMembers,
@@ -124,6 +130,63 @@ test('T245: every path that changes the control-holders is answered by the room,
   discardRoom(room)
   assert.deepEqual(snapshot(room).controllers, [], 'a gone room has no holders')
   assert.deepEqual(wireMembers(room), [], 'and no roster to name them on')
+})
+
+test('T246 / §4.4: ten seconds of silence marks a member suspect, and the next frame clears it', () => {
+  // The ladder's own numbers, from the last frame heard: online until 10 s,
+  // suspect from 10 s, offline from 20 s. This is the threshold the sweep in
+  // `socket.ts` asks for, so it is held here without a socket.
+  assert.equal(PRESENCE_SUSPECT_MS, 10_000)
+  assert.equal(PRESENCE_GONE_MS, 20_000)
+  assert.equal(presenceAt(0, 0), 'online')
+  assert.equal(presenceAt(0, 9_999), 'online', 'not one millisecond early')
+  assert.equal(presenceAt(0, 10_000), 'suspect', '10 s is the rung')
+  assert.equal(presenceAt(0, 19_999), 'suspect')
+  assert.equal(presenceAt(0, 20_000), 'offline')
+  assert.equal(presenceAt(0, 20_001), 'offline')
+  // The integration harness's shortened offline cutoff. The first rung is
+  // §14's fixed ten seconds and is not derived from it.
+  assert.equal(presenceAt(0, 750, 1_500), 'online')
+  assert.equal(presenceAt(0, 1_600, 1_500), 'offline')
+
+  const room = createRoom('SUSP01')
+  const owner = joinRoom(room, seated('ada', 1), { isLocal: true })
+  assert.equal(owner.ok, true)
+  joinRoom(room, seated('bea', 2), { isLocal: false })
+  const row = room.members.get('bea')
+  assert.notEqual(row, undefined)
+  if (row === undefined) return
+
+  // The one transition is the one revision: the roster a window draws from
+  // moves once, and a repeat of the same status writes nothing.
+  const onlineAt = room.revision
+  assert.equal(markSuspect(room, 'bea'), true, 'the ten seconds are the change')
+  assert.equal(row.status, 'suspect', 'the row says what the room says (§4.4)')
+  assert.equal(room.revision, onlineAt + 1)
+  assert.equal(markSuspect(room, 'bea'), false, 'a second mark is not news')
+  assert.equal(room.revision, onlineAt + 1)
+
+  // The row's other half: the room's own serving window is not exempt from the
+  // first rung, so its silence reaches the others' rosters too.
+  assert.equal(markSuspect(room, 'ada'), true, 'the owner is a member on this rung')
+  assert.equal(room.members.get('ada')?.status, 'suspect')
+
+  // The clear: the next frame from that seat is online again, once.
+  const markedAt = room.revision
+  assert.equal(markOnline(room, 'bea', () => 12_000), true, 'a frame is the return')
+  assert.equal(row.status, 'online', 'the badge has nothing to say the moment it is heard')
+  assert.equal(row.lastSeen, 12_000, 'and the frame is the last thing heard')
+  assert.equal(room.revision, markedAt + 1)
+  const clearedAt = room.revision
+  assert.equal(markOnline(room, 'bea', () => 17_000), false, 'a later frame is not a return')
+  assert.equal(room.revision, clearedAt, 'so the roster is not sent twice')
+
+  // The second rung still ends the row's presence, and a seat with no row is
+  // nobody on either mark.
+  assert.equal(markOffline(room, 'bea', () => 22_000), true)
+  assert.equal(row.status, 'offline')
+  assert.equal(markSuspect(room, 'nobody'), false)
+  assert.equal(markOnline(room, 'nobody'), false)
 })
 
 test('T245: the roster row and the snapshot list never disagree about a seat', () => {
