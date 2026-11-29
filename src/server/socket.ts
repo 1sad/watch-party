@@ -1527,6 +1527,19 @@ export function attachRoomSocket(
       }
       const member = sockets.get(socket)
       if (member === undefined) return
+      // T247d: a window whose socket this app closed to hand it to the node that
+      // holds the room (`stepDown()`) is re-dialling, not leaving. Its room moved
+      // and this process is a relay now, so nothing here is that seat's departure:
+      // the owner-left branch below would tell the very window that is about to
+      // re-dial that the room ended (measured: `[room] over reason=owner_left`
+      // straight after `[node] stepped-down`), which is the one sentence a
+      // step-down exists to avoid.
+      if (steppedDown) {
+        sockets.delete(socket)
+        budgets.delete(member.id)
+        lastCorrectionAt.delete(member.id)
+        return
+      }
       const label = displayNameOf(room, member.id)
       sockets.delete(socket)
       budgets.delete(member.id)
