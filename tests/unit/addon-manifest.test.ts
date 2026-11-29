@@ -211,10 +211,12 @@ test('the add-on dials the pasted room and fetches nothing else', () => {
   }
 
   // The address is the app's own parser's answer, called where the link is read...
+  // D4 removed the panel's join box, so content.ts reads no invitation any more;
+  // room.ts still parses the seat's one (T263), and it is that file this guards.
   assert.match(
-    addonCode('content.ts'),
+    addonCode('room.ts'),
     /from '\.\.\/\.\.\/src\/ui\/join\.ts'/,
-    "content.ts must read the pasted link with the app's parser (src/ui/join.ts)",
+    "room.ts must read the invitation with the app's own parser (src/ui/join.ts): one parser, never a copy",
   )
   // ...and the one place a socket is made takes that URL as an argument (D3:
   // the background owns it), so nothing in the add-on invents a second one.
