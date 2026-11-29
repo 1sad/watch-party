@@ -26,6 +26,8 @@
  *   nothing else on screen is a demand, so the line never becomes one.
  */
 
+import { ERROR_SENTENCES } from '../shared/protocol.ts'
+
 /**
  * R35 and ADR-031: the peer line - one line naming the site whose page tried to
  * connect directly to other computers, with the one switch that allows it. It
@@ -218,4 +220,61 @@ export function reapNotices(list: Notice[], now: number): Notice[] {
       (entry.until === undefined || now < entry.until) && (entry.when === undefined || entry.when()),
   )
   return kept.length === list.length ? list : kept
+}
+
+/**
+ * R33 and §14: a refused press says why.
+ *
+ * A member without control who presses the site's or the file player's own
+ * pause is refused by the room (`not_controller`) and the picture is put back,
+ * so the person is looking at a film that ignored them. §14's row gives the
+ * words: the controller's own name - "only Sam can change this" - rather than the
+ * generic sentence the front door keeps for the same code. It is a notice, not a
+ * `ChatMessage` (ADR-049): it is about this person's own press, it is not
+ * replayed to a late joiner, and the room's log stays the room's.
+ *
+ * The two decisions a picture cannot check twice live here, as the header asks:
+ * **whose name** the sentence carries, and **when it is the same press again**.
+ * The room can refuse a command and the report that travelled with it, and one
+ * gesture must not raise two lines.
+ *
+ * T240's other half - a control the page draws says the same sentence in its
+ * `title` and its accessible name, so the line is not the only place the reason
+ * lives - is drawn in `Player.svelte`, which this ticket does not touch.
+ * `refusalSentence()` is the one home for those words when it is.
+ */
+export const REFUSAL_NOTICE_ID = 'refusal'
+
+/** How long the line stays: long enough to read while the picture is put back,
+ *  which itself is immediate. Nothing else ends it; the person may dismiss it. */
+export const REFUSAL_NOTICE_MS = 6_000
+
+/** One press's refusals land well inside this of each other; a second press comes
+ *  after it. Inside the window the sentence is already up and is not raised again. */
+export const REFUSAL_REPEAT_MS = 1_000
+
+/**
+ * §14's sentence with the controller named. `null` is a page that does not know
+ * who holds control - a room whose `controllers` named nobody this window could
+ * read - and then the generic words for the same code are honest rather than
+ * inventing a name (R33's "a clear reason" is about the reason, not the name).
+ */
+export function refusalSentence(name: string | null): string {
+  if (name === null || name.trim().length === 0) return ERROR_SENTENCES.not_controller
+  return `Only ${name} can change this.`
+}
+
+/**
+ * One `not_controller` folded in. `saidAt` is when this page last raised the line
+ * (`null` before the first); a refusal inside `REFUSAL_REPEAT_MS` of it is the
+ * same press answered twice and returns `null`, so the line is said once per
+ * press. The caller stores `now` as the new `saidAt` whenever this is not `null`.
+ */
+export function refusalNotice(
+  saidAt: number | null,
+  name: string | null,
+  now: number,
+): Notice | null {
+  if (saidAt !== null && now < saidAt + REFUSAL_REPEAT_MS) return null
+  return { id: REFUSAL_NOTICE_ID, text: refusalSentence(name), until: now + REFUSAL_NOTICE_MS }
 }

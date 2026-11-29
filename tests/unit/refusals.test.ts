@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
+import { ERROR_SENTENCES } from '../../src/shared/protocol.ts'
+import {
+  REFUSAL_NOTICE_MS,
+  REFUSAL_REPEAT_MS,
+  raiseNotice,
+  refusalNotice,
+  refusalSentence,
+} from '../../src/ui/notices.ts'
 import {
   ADDRESS_BLOCK_MS,
   ADDRESS_REFUSAL_LIMIT,
@@ -91,3 +99,52 @@ test('the socket count is forgotten on close while the address keeps its own', (
   assert.equal(afterReconnect.socketRefusals, 1, 'a new socket starts its own count')
   assert.equal(afterReconnect.addressRefusals, 3, 'the address still remembers all three')
 })
+
+// ---- T240 / R33 as the §14 row states it: "refused with 'only Sam can change
+// this' (not_controller)". The room's side of that refusal is `room.ts`; these
+// hold the page's side - the words, whose name, and one press being one line.
+
+test('a refused press names the controller in §14\'s words', () => {
+  assert.equal(refusalSentence('Sam'), 'Only Sam can change this.')
+  assert.equal(refusalSentence('Ana Bel'), 'Only Ana Bel can change this.')
+})
+
+test('a page that cannot name a controller says it can change nothing, not a made-up name', () => {
+  assert.equal(refusalSentence(null), ERROR_SENTENCES.not_controller)
+  assert.equal(refusalSentence('   '), ERROR_SENTENCES.not_controller)
+})
+
+test('one press refused twice raises one line, and the next press raises it again', () => {
+  const now = 10_000
+  const first = refusalNotice(null, 'Sam', now)
+  if (first === null) assert.fail('the first refusal must raise the line')
+
+  assert.equal(first.id, 'refusal')
+  assert.equal(first.text, 'Only Sam can change this.')
+  assert.equal(first.until, now + REFUSAL_NOTICE_MS, 'the line is long enough to read')
+
+  // The command and the report it travelled with are one gesture: the second
+  // refusal inside the window is the same news, already on screen.
+  assert.equal(
+    refusalNotice(now, 'Sam', now + REFUSAL_REPEAT_MS - 1),
+    null,
+    'the same press does not raise a second line',
+  )
+
+  const next = refusalNotice(now, 'Sam', now + REFUSAL_REPEAT_MS)
+  if (next === null) assert.fail('a press after the window is a new line')
+  assert.equal(next.text, 'Only Sam can change this.')
+  assert.equal(next.until, now + REFUSAL_REPEAT_MS + REFUSAL_NOTICE_MS)
+})
+
+test('two refusals leave one notice on screen, not two copies of the sentence', () => {
+  const first = refusalNotice(null, 'Sam', 5_000)
+  const second = refusalNotice(5_000, 'Sam', 5_000 + REFUSAL_REPEAT_MS)
+  if (first === null || second === null) assert.fail('both presses raise a line')
+
+  const list = raiseNotice(raiseNotice([], first), second)
+  assert.equal(list.length, 1, 'the same id replaces the line in place')
+  assert.equal(list[0].id, 'refusal')
+  assert.equal(list[0].until, second.until, 'the newer line carries the newer end')
+})
+

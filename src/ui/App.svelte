@@ -92,6 +92,7 @@
     peerLineSentence,
     raiseNotice,
     reapNotices,
+    refusalNotice,
     settlePeerLine,
     type Notice,
     type PeerLinePhase,
@@ -266,6 +267,12 @@
    * `src/ui/notices.ts` owns when a line goes; this page owns why it was raised.
    */
   let notices = $state<Notice[]>([])
+  /**
+   * T240: when this page last said why a press was refused (`not_controller`), on
+   * its own clock, so the same press refused twice is one line and a new press is
+   * a new one. `ui/notices.ts` makes that decision; this page keeps its answer.
+   */
+  let refusalSaidAt: number | null = null
   /** Every accepted line of this person's chat, so the flood notice can end on
    *  the next one (ADR-049). Only `user` messages count: a system line is the
    *  room's news, not this member's message being accepted. */
@@ -1443,7 +1450,13 @@
       // ADR-030/§14: a room action this window was not allowed to make is
       // undone locally too. Explaining it is not enough — the gesture already
       // moved this element, and the room did not move with it.
-      if (frame.code === 'not_controller') realign += 1
+      if (frame.code === 'not_controller') {
+        realign += 1
+        // T240 / R33 / §14: the press says why, in the notice slot - the generic
+        // sentence above belongs to the front door, and a member looking at a
+        // film that ignored them needs the name of whoever can move it.
+        sayRefused()
+      }
       // T27: a staged page the authority refused never commits, so the preview
       // it was showing ends here. The error frame does not say which message it
       // refuses, but a preview only exists because this window sent `setPage`,
@@ -2089,6 +2102,10 @@
         return
       }
       if (decision.kind === 'correct' && playback !== null) {
+        // T240 / R33: this is the refusal a member actually meets - the press
+        // moved their own picture and the room did not move with it. The reason
+        // is drawn before the put-back, so the line is up while it lands.
+        sayRefused()
         postToSite(
           planFromState(playback, revision, playbackReason, elected, authorityClock(), myOffset),
         )
@@ -2213,9 +2230,40 @@
     alignWaitingSince = null
   }
 
+  /**
+   * T240 / R33 / §14: a press the room will not take says why, in the notice slot
+   * and with the controller's name. Two ways a member learns "not you" meet here:
+   * the room's own `not_controller` frame, and - far more often - §6.6's local
+   * correction of a guest's press on the site's player, which is never sent to a
+   * room that would refuse it. `refusalNotice` decides that one press is one
+   * line, so the second refusal of the same gesture adds nothing.
+   */
+  function sayRefused(): void {
+    const now = performance.now()
+    const line = refusalNotice(refusalSaidAt, controllerName(), now)
+    if (line === null) return
+    refusalSaidAt = now
+    notices = raiseNotice(notices, line)
+  }
+
   /** Whether this window is one the room will listen to (ADR-024, ADR-030). */
   function isController(): boolean {
     return selfId !== null && controllers.includes(selfId)
+  }
+
+  /**
+   * T240 / §14: the person who can change the film, as the room stated its
+   * controllers, or `null` when this window cannot read one - the sentence then
+   * falls back to the generic words rather than inventing a name. The first id in
+   * the room's own order is the one named: the room lists whoever holds control,
+   * and a window that was handed control is named there too.
+   */
+  function controllerName(): string | null {
+    for (const id of controllers) {
+      const member = members.find((entry) => entry.id === id)
+      if (member !== undefined) return member.displayName
+    }
+    return null
   }
 
   /**
