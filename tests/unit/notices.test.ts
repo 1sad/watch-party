@@ -18,6 +18,11 @@ import {
   reconnectNotice,
   replacedPlayer,
 } from '../../src/ui/notices.ts'
+import {
+  TRANSFER_DEMOTED_SENTENCE,
+  TRANSFER_PROMOTED_SENTENCE,
+  authorityLine,
+} from '../../src/ui/notices.ts'
 
 /** Raised at 1_000 with ten seconds to run, as the mute is. */
 const MUTE: Notice = { id: 'mute', text: 'chat is muted for 10 seconds', until: 11_000 }
@@ -133,4 +138,103 @@ test('a second replacement in the same stretch is still one line', () => {
   assert.equal(second.length, 1)
   assert.equal(second[0].id, RECONNECT_NOTICE_ID)
   assert.equal(second[0].until, 1_500 + RECONNECT_NOTICE_MS)
+})
+
+/**
+ * T251: `spec.md` §14 row 4 (R22). A transfer re-seats every window through a
+ * `welcome` that already carries the new holder, and the transfer's own frame
+ * arrives right behind it - so the window's belief *before* the welcome is what
+ * says whether the room moved. The five shapes below are the three the ticket
+ * names and the two the frames can also produce: the new host's line, the others'
+ * line, a demoted seat's silence (T248's target: "someone else has the room", never
+ * "X has the room now"), a first seat's silence, and a repeat's silence.
+ */
+test('a transfer says row 4’s line once, and a demoted seat never says row 4’s others line', () => {
+  // The successor's own window: it believed the old host held the room, and the
+  // welcome beside the frame names this window. Row 4's words for the new host.
+  assert.equal(
+    authorityLine({
+      holderId: 'b',
+      selfId: 'b',
+      believedId: 'b',
+      beforeWelcomeId: 'a',
+      holderName: 'Sam',
+    }),
+    TRANSFER_PROMOTED_SENTENCE,
+  )
+
+  // Every other window: re-seated the same way, and row 4's words name the host.
+  assert.equal(
+    authorityLine({
+      holderId: 'b',
+      selfId: 'c',
+      believedId: 'b',
+      beforeWelcomeId: 'a',
+      holderName: 'Sam',
+    }),
+    'Sam has the room now',
+  )
+  // A roster row this window cannot read still says the line, without a name.
+  assert.equal(
+    authorityLine({
+      holderId: 'b',
+      selfId: 'c',
+      believedId: 'b',
+      beforeWelcomeId: 'a',
+      holderName: null,
+    }),
+    'Another window has the room now',
+  )
+
+  // A seat that was demoted rather than promoted: the welcome already said §14
+  // row 5's sentence, so the frame says nothing - it must never overwrite it with
+  // "X has the room now" (T248).
+  assert.equal(
+    authorityLine({
+      holderId: 'b',
+      selfId: 'a',
+      believedId: 'b',
+      beforeWelcomeId: 'a',
+      holderName: 'Sam',
+    }),
+    null,
+  )
+  // ... and the frame the step-down sends before the close that re-dials it is
+  // the seat's own §14 row 5 sentence (T247d), not row 4's others line.
+  assert.equal(
+    authorityLine({
+      holderId: 'b',
+      selfId: 'a',
+      believedId: 'a',
+      beforeWelcomeId: null,
+      holderName: 'Sam',
+    }),
+    TRANSFER_DEMOTED_SENTENCE,
+  )
+
+  // A window that joined after the transfer happened reads who holds the room,
+  // but nothing moved for it: a first seat says nothing.
+  assert.equal(
+    authorityLine({
+      holderId: 'b',
+      selfId: 'd',
+      believedId: 'b',
+      beforeWelcomeId: null,
+      holderName: 'Sam',
+    }),
+    null,
+  )
+
+  // A re-dial after the transfer re-seats the window on the holder it already
+  // knew: the same holder again is not news, and the line is said once (T248).
+  assert.equal(
+    authorityLine({
+      holderId: 'b',
+      selfId: 'c',
+      believedId: 'b',
+      beforeWelcomeId: 'b',
+      holderName: 'Sam',
+    }),
+    null,
+  )
 })

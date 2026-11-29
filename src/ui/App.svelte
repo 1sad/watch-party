@@ -84,6 +84,8 @@
   } from './reconnect.ts'
   import {
     PEER_ALLOW_WAIT_MS,
+    TRANSFER_DEMOTED_SENTENCE,
+    authorityLine,
     dismissNotice,
     loadFailedSentence,
     noLoadFailed,
@@ -386,6 +388,15 @@
    */
   let authorityMemberId = $state<string | null>(null)
   let roomNodes = $state<NodeAddress[]>([])
+  /**
+   * T251 / §14 row 4: who this window believed held the room before the `welcome`
+   * that just re-seated it, or `null` when the last welcome was this window's first
+   * seat. A transfer re-seats every window through that welcome and sends
+   * `authorityChanged` right behind it, so by the time the frame arrives
+   * `authorityMemberId` already names the new holder; `notices.ts`'s
+   * `authorityLine()` reads this belief beside it to tell the move from a repeat.
+   */
+  let believedBeforeWelcome: string | null = null
   /**
    * A nudge for the player when the room refused this window's command or a
    * `welcome` replaced the room: both mean "put the element back on the room",
@@ -1147,6 +1158,11 @@
 
   function apply(frame: ServerFrame): void {
     if (frame.type === 'welcome') {
+      // T251 / §14 row 4: a welcome that re-seats a window already in this room is
+      // sent with the transfer's own `authorityChanged` behind it, so the holder it
+      // names below is the new one. The belief this window holds a moment before is
+      // kept for that frame: it is what says whether the room moved for this window.
+      believedBeforeWelcome = selfId === null ? null : authorityMemberId
       selfId = frame.selfId
       // T165 / ADR-053: the room's proof for this seat, kept in the identity
       // cookie so the next load presents it and re-seats this one row.
@@ -1189,7 +1205,7 @@
       // authority is who holds it now. A room whose authority is its owner has
       // not moved and says nothing.
       if (roomOwner !== null && roomOwner === selfId && authorityMemberId !== selfId) {
-        notice('authority', 'Someone else has the room', {
+        notice('authority', TRANSFER_DEMOTED_SENTENCE, {
           until: performance.now() + AUTHORITY_NOTICE_MS,
         })
       }
@@ -1451,21 +1467,29 @@
       // when the room goes, and the frame that repeats the new holder on its
       // re-dial does not replace it with "X has the room now". The room's own
       // snapshot says whether this seat is the one the room used to be its own.
-      const known = frame.memberId === authorityMemberId
-      const wasOurs = roomOwner !== null && roomOwner === selfId
+      //
+      // T251 / §14 row 4, R22: "the same holder" cannot be read off
+      // `authorityMemberId` alone, because a transfer re-seats every window
+      // through a `welcome` that already carries the new holder (T248's frame was
+      // therefore silent in exactly the case the line exists for). The welcome's
+      // own belief is kept beside it, and the decision - the new host's line, the
+      // others' line, a demoted seat's silence, a first seat's silence - is
+      // `authorityLine()` in `notices.ts`, where a unit case holds it.
+      const beforeWelcome = believedBeforeWelcome
+      believedBeforeWelcome = null
+      const believed = beforeWelcome === null ? authorityMemberId : beforeWelcome
+      const host = members.find((member) => member.id === frame.memberId)
+      const line = authorityLine({
+        holderId: frame.memberId,
+        selfId,
+        believedId: believed,
+        beforeWelcomeId: beforeWelcome,
+        holderName: host?.displayName ?? null,
+      })
       epoch = frame.epoch
       authorityMemberId = frame.memberId
-      const host = members.find((member) => member.id === frame.memberId)
-      if (!known) {
-        notice(
-          'authority',
-          frame.memberId === selfId
-            ? 'You have the room now'
-            : wasOurs
-              ? 'Someone else has the room'
-              : `${host?.displayName ?? 'Another window'} has the room now`,
-          { until: performance.now() + AUTHORITY_NOTICE_MS },
-        )
+      if (line !== null) {
+        notice('authority', line, { until: performance.now() + AUTHORITY_NOTICE_MS })
       }
     } else if (frame.type === 'roomOver') {
       // T98 / §14: the room's own last word, and the only thing that may end a

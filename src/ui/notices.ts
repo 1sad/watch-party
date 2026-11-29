@@ -461,3 +461,78 @@ export function reconnectNotice(now: number, waiting: () => boolean): Notice {
     when: waiting,
   }
 }
+
+/**
+ * T251, `spec.md` §14 row 4 (R22, ADR-061): the room moved, and every window says
+ * one line about it.
+ *
+ * The decision here is the one the frames make hard, and the reason this is a
+ * function rather than two lines in `apply()`: a transfer **re-seats every window
+ * through a `welcome`**, and that welcome is sent with the transfer's own
+ * `authorityChanged` right behind it (`socket.ts`'s `seatConnection`), so the
+ * holder the welcome writes in `authorityMemberId` is *already* the new one by the
+ * time the frame arrives. A rule that compares the frame against what the window
+ * believes therefore finds nothing new in exactly the case the line exists for:
+ * T248's "the same holder again is not news" made the transfer silent in every
+ * window, the new host's included. So the question is not "is this the holder I
+ * know" but "what moved": the window's belief **before** the welcome that
+ * re-seated it, and its belief right now.
+ *
+ * The three shapes the ticket names, and the two more the frames can produce:
+ *
+ * - **this window is the new holder**: "You have the room now" (row 4's words for
+ *   the new host).
+ * - **another seat is**: "<name> has the room now" (row 4's words for the others).
+ * - **a seat that was demoted rather than promoted**: no line here. The room's own
+ *   sentence for it is §14 row 5's "Someone else has the room", and the `welcome`
+ *   that re-seated it has already said it (T248) - this frame must not overwrite it
+ *   with "<name> has the room now", which is T248's whole target.
+ * - **a first seat**: no line. A window landing in a room whose transfer happened
+ *   before it arrived is told who holds the room by the frame that sent it - it did
+ *   not see a room change hands, and saying so would be inventing news.
+ * - **a frame that corrects this window's own belief** - a step-down's word, sent
+ *   before the close that re-dials the window (T247d) - is news by construction: the
+ *   seat whose room it was reads §14 row 5's sentence, anyone else row 4's.
+ */
+
+/** §14 row 4's words for the window that now holds the room. */
+export const TRANSFER_PROMOTED_SENTENCE = 'You have the room now'
+
+/** §14 row 5's words for the seat the room was (T248): not "X has the room now". */
+export const TRANSFER_DEMOTED_SENTENCE = 'Someone else has the room'
+
+/** One `authorityChanged` frame, read against what this window knew (T251). */
+export interface AuthorityMove {
+  /** The frame's new holder. */
+  holderId: string
+  /** This window's own seat; `null` before its first `welcome`. */
+  selfId: string | null
+  /** Who this window believed held the room when the frame arrived. */
+  believedId: string | null
+  /**
+   * Who it believed before the `welcome` that re-seated it, when this frame is the
+   * one that came with that welcome; `null` when no welcome came between them.
+   */
+  beforeWelcomeId: string | null
+  /** The new holder's roster name, or `null` when this window cannot read the row. */
+  holderName: string | null
+}
+
+/** §14 row 4's line for one frame, or `null` when this window has nothing to say. */
+export function authorityLine(move: AuthorityMove): string | null {
+  const mine = (id: string | null): boolean => id !== null && id === move.selfId
+  const named = (): string => `${move.holderName ?? 'Another window'} has the room now`
+  if (move.holderId !== move.believedId) {
+    // The frame corrects this window's own belief - the step-down's word, before
+    // the close that re-dials it.
+    if (mine(move.believedId)) return TRANSFER_DEMOTED_SENTENCE
+    return mine(move.holderId) ? TRANSFER_PROMOTED_SENTENCE : named()
+  }
+  // The welcome already carried this holder, so the news is the move between the
+  // window's two beliefs.
+  if (move.beforeWelcomeId === null) return null
+  if (mine(move.beforeWelcomeId)) return null
+  if (mine(move.holderId)) return TRANSFER_PROMOTED_SENTENCE
+  if (move.holderId === move.beforeWelcomeId) return null
+  return named()
+}
