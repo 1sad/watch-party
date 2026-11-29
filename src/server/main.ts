@@ -37,6 +37,13 @@ interface StartPayload {
   invite: InviteLinks | null
 }
 
+/** What discovery has said so far: the one part of the payload the network moves. */
+interface DiscoveredState {
+  status: 'pending' | 'ready'
+  localPort: number
+  result: DiscoveryResult | null
+}
+
 // The listener binds every interface: a guest has to reach this, and the
 // window still loads it from 127.0.0.1 (ADR-034). One listener, two jobs.
 const lanIp = findLanIp()
@@ -44,19 +51,46 @@ const roomCode = newRoomCode()
 const mapPorts = process.env.WATCHPARTY_NO_MAP !== '1'
 const dev = process.env.NODE_ENV !== 'production'
 
-let startState: StartPayload = {
+let discovered: DiscoveredState = {
   status: 'pending',
-  roomCode,
-  lanIp,
   localPort: 0,
   result: null,
-  invite: buildInviteLinks({ kind: 'upnp_unavailable', mappedPort: null, lanIp, localPort: 0, code: roomCode }),
 }
 
 // The room lives here and nowhere else (ADR-034): the host reads one port line
 // and knows nothing about codes, members or frames. The socket shares the page's
 // listener, so the window and a guest dial the same port (T3 item 1).
 const room = createRoom(roomCode)
+
+/**
+ * The start screen's state, made now rather than stored (T2, T249b). The code
+ * is the **room's** (`room.code`), not the one this process booted with: a
+ * promote puts the room's own code on it (`restoreRoomInto()`), and an
+ * invitation built once at boot would then send every guest to a code the room
+ * refuses - the survivor's own window would show one address while `/discovery`,
+ * the served page's `<meta>` and the HTTP gate all spoke the old code (§14).
+ * So the invitation is rebuilt from the same code, and this is the only place
+ * either of them is decided.
+ */
+function startPayload(): StartPayload {
+  const code = room.code
+  const result = discovered.result
+  return {
+    status: discovered.status,
+    roomCode: code,
+    lanIp,
+    localPort: discovered.localPort,
+    result,
+    invite: buildInviteLinks({
+      kind: result?.kind ?? 'upnp_unavailable',
+      externalIp: result?.externalIp,
+      mappedPort: result?.mappedPort ?? null,
+      lanIp,
+      localPort: result?.localPort ?? discovered.localPort,
+      code,
+    }),
+  }
+}
 
 function log(line: string): void {
   process.stdout.write(`${line}\n`)
@@ -80,7 +114,7 @@ const server = createSidecarServer({
   media: () => room.media,
   log,
   version: readVersion(),
-  start: () => startState,
+  start: () => startPayload(),
   retryDiscovery: () => void runDiscovery(),
   refusals,
 })
@@ -92,7 +126,7 @@ attachRoomSocket(server, room, {
   // tell the room where its node is. The port is the listener's own and is only
   // assigned inside `listen()` below, which is why this is a function.
   address: () => {
-    const port = startState.localPort
+    const port = discovered.localPort
     if (port === 0) return null
     return `${lanIp ?? '127.0.0.1'}:${port}`
   },
@@ -113,41 +147,18 @@ async function runDiscovery(): Promise<void> {
   discovering = true
   try {
     // Listen first, then map (T2 Method notes): a mapping that succeeds while
-    // the listener is down produces a link that fails for the guest.
-    startState = {
-      ...startState,
-      status: 'pending',
-      result: null,
-      invite: buildInviteLinks({
-        kind: 'upnp_unavailable',
-        mappedPort: null,
-        lanIp,
-        localPort: startState.localPort,
-        code: roomCode,
-      }),
-    }
+    // the listener is down produces a link that fails for the guest. A re-run
+    // forgets the last verdict, so the invitation falls back to the same
+    // network while the attempt is out (`startPayload()`).
+    discovered = { ...discovered, status: 'pending', result: null }
 
     const result = await discover({
-      localPort: startState.localPort,
+      localPort: discovered.localPort,
       lanIp,
       map: mapPorts,
     })
 
-    startState = {
-      status: 'ready',
-      roomCode,
-      lanIp,
-      localPort: startState.localPort,
-      result,
-      invite: buildInviteLinks({
-        kind: result.kind,
-        externalIp: result.externalIp,
-        mappedPort: result.mappedPort,
-        lanIp,
-        localPort: result.localPort,
-        code: roomCode,
-      }),
-    }
+    discovered = { status: 'ready', localPort: discovered.localPort, result }
 
     // T65: the attempt's trace is printed by discovery.ts itself, on stdout,
     // so the shipped build (NODE_ENV=production) records it too. Nothing to
@@ -164,7 +175,7 @@ server.listen(0, '0.0.0.0', () => {
     process.exit(1)
   }
 
-  startState = { ...startState, localPort: address.port }
+  discovered = { ...discovered, localPort: address.port }
   // The host parses exactly this line, and nothing else, from stdout.
   process.stdout.write(`${portLine(address.port)}\n`)
   // T9a3: file mode's opening state, said once after the PORT line (which must
