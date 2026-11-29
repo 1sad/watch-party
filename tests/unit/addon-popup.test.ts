@@ -28,6 +28,7 @@ import {
   NO_ANSWER,
   NO_PAGE_SITE,
   NO_TAB,
+  NOT_ROOMS_TAB,
   TAB_IS_ROOMS,
   WAITING_MEMBERS,
   WATCH_STATUS,
@@ -35,6 +36,7 @@ import {
   cardOnOpen,
   initialCard,
   memberLine,
+  paintCard,
   pressJoin,
   pressLeave,
   pressWatch,
@@ -118,6 +120,11 @@ class FakeCard {
   switchOk = true
   switchSentence: string | null = null
   leaveOk = true
+  /**
+   * The one sentence `leave` adds, when it has one. A refusal has none of its own:
+   * the background answers a tab that is not the room's with `{ ok: false }` alone
+   * (D3, T267), so this fake does the same rather than inventing `NO_ANSWER`.
+   */
   leaveSentence: string | null = null
   /** `sendMessage` rejects: no worker at the other end (T215's lesson, D11). */
   dead = false
@@ -149,9 +156,10 @@ class FakeCard {
         : { ok: false, sentence: this.switchSentence ?? NO_ANSWER }
     }
     if (verb === 'leave') {
-      return this.leaveOk
-        ? { ok: true, joined: false, ...(this.leaveSentence === null ? {} : { sentence: this.leaveSentence }) }
-        : { ok: false, joined: false, sentence: this.leaveSentence ?? NO_ANSWER }
+      // The shape `handleTabRequest` really answers in: no sentence unless the
+      // background has one to give (T262's two are `leaveSentence` here).
+      const sentence = this.leaveSentence === null ? {} : { sentence: this.leaveSentence }
+      return { ok: this.leaveOk, joined: false, ...sentence }
     }
     return this.joinOk
       ? { ok: true }
@@ -326,7 +334,10 @@ test('the view between the press and the first seat does not take the room away'
 })
 
 test('the room\'s code and its count come from the background', () => {
-  const state = cardFromView(initialCard(), view({ joined: true, code: 'ABCD23', memberCount: 3 }))
+  // T267: a view is painted only into the room's own tab (D3), and `joinedTab` is
+  // what being that tab means - so the card that reads the room is the joined one.
+  const here: CardState = { ...initialCard(), joinedTab: true, tabId: 7 }
+  const state = cardFromView(here, view({ joined: true, code: 'ABCD23', memberCount: 3 }))
   assert.equal(state.face, 'joined')
   assert.equal(state.code, 'ABCD23')
   assert.equal(state.memberCount, 3)
@@ -562,4 +573,153 @@ test('a card with no page to name says so and asks nothing (T265)', async () => 
   assert.equal(state.sentence, NO_PAGE_SITE)
   assert.deepEqual(card.log, [])
   assert.equal(WATCH_STATUS, 'Asking this browser for that site...')
+})
+
+/* -------------------------------------------------------------------------- *
+ * T267 / D2, D3: the card never claims a room it cannot show.
+ *
+ * Two truths the card used to break. A join whose one injection the page refused
+ * (`SCRIPT_NOT_INJECTED`) is a room that is joined with no panel on the page, and
+ * the sentence saying so must outlive the card being closed and opened again -
+ * otherwise the card reads "You are in the room" over an empty page. And the room
+ * is the joined tab's (D3), so a card open in any other tab is a stranger to it:
+ * one chat line there must not put a room, a roster and a Leave on it.
+ * -------------------------------------------------------------------------- */
+
+/**
+ * The words the background gives a join whose one injection the tab refused
+ * (`background.ts`'s `SCRIPT_NOT_INJECTED`), written out rather than imported:
+ * this file drives the card alone, and importing the worker would register its
+ * listeners in this process.
+ */
+const INJECTION_REFUSED =
+  'The room is joined, but this tab would not take the add-on\'s panel; reload the page to see the room.'
+
+/**
+ * The card's markup, as far as `paintCard` reads it: every id it names, with the
+ * three things it sets. Leave lives inside `#room` in `extension/popup.html`, so a
+ * hidden room is a card with no Leave on it.
+ */
+function painted(state: CardState): Map<string, { hidden: boolean; text: string }> {
+  const elements = new Map<
+    string,
+    { hidden: boolean; textContent: string; disabled: boolean; value: string }
+  >()
+  const doc = {
+    getElementById: (id: string) => {
+      const found = elements.get(id) ?? { hidden: false, textContent: '', disabled: false, value: '' }
+      elements.set(id, found)
+      return found
+    },
+  } as unknown as Document
+  paintCard(doc, state)
+  const shown = new Map<string, { hidden: boolean; text: string }>()
+  for (const [id, element] of elements) shown.set(id, { hidden: element.hidden, text: element.textContent })
+  return shown
+}
+
+test('a join whose panel never appeared is still said when the card is reopened (T267)', async () => {
+  // The room joined, the tab moved, the page refused the one injection: the view
+  // carries the sentence, and the page the room is on with it (T261, T265).
+  const refused = cardFromView(
+    joined(),
+    view({ joined: true, code: 'ABCD23', page: { url: PAGE, title: null }, sentence: INJECTION_REFUSED }),
+  )
+  assert.equal(refused.sentence, INJECTION_REFUSED)
+  assert.equal(refused.watching?.url, PAGE)
+
+  // The card is closed, and opened again on the same tab: the background still says
+  // this tab is the room's, and that answer is not the sentence's to wipe.
+  const card = new FakeCard()
+  card.isJoined = true
+  const reopened = await cardOnOpen(refused, card.apis)
+  assert.equal(reopened.face, 'joined')
+  assert.equal(reopened.sentence, INJECTION_REFUSED, 'never "you are in the room" over an empty page')
+  assert.notEqual(reopened.sentence, NO_ANSWER)
+  assert.equal(reopened.watching?.url, PAGE, 'and the page it is about survives with it')
+
+  // The row the sentence is about is offered beside it: the page's origin is not one
+  // the add-on holds, so Watch on <site> is the press that fixes the page.
+  const settled = await settleWatching(reopened, card.apis)
+  assert.equal(showsWatchRow(settled), true)
+  const markup = painted(settled)
+  assert.equal(markup.get('error')?.hidden, false)
+  assert.equal(markup.get('error')?.text, INJECTION_REFUSED)
+  assert.equal(markup.get('watch-site')?.hidden, false)
+  assert.equal(markup.get('watch-site')?.text, 'Watch on player.test:8443')
+})
+
+test('a card in a tab that is not the room\'s shows no room, no roster and no Leave (T267)', async () => {
+  // This tab is not the room's: the background says so, and the card is the
+  // invitation (D3).
+  const card = new FakeCard()
+  const opened = await cardOnOpen(initialCard(), card.apis)
+  assert.equal(opened.face, 'invite')
+  assert.equal(opened.joinedTab, false)
+
+  // One chat line arrives on the same port every card in the room would open - and
+  // it changes nothing about a card that is not the room's.
+  const after = cardFromView(
+    opened,
+    view({ joined: true, code: 'ABCD23', memberCount: 4, page: { url: PAGE, title: 'Episode 7' } }),
+  )
+  assert.equal(after.face, 'invite', 'no room face')
+  assert.equal(after.code, null, 'no room')
+  assert.equal(after.memberCount, 0, 'no roster')
+  assert.equal(after.watching, null, 'and no page to offer')
+  assert.equal(after.sentence, null)
+
+  const markup = painted(after)
+  assert.equal(markup.get('room')?.hidden, true, 'the room section, and the Leave inside it, stay hidden')
+  assert.equal(markup.get('watch-site')?.hidden, true)
+  assert.equal(markup.get('room-members')?.text, '')
+
+  // A view that says the room is gone is not this card's either: a stranger learns
+  // nothing about the room, in either direction.
+  const ended = cardFromView(opened, view({ joined: false, code: null, sentence: UNREACHABLE_ROOM }))
+  assert.equal(ended.sentence, null)
+  assert.equal(ended.face, 'invite')
+})
+
+test('a Leave the background refuses reads as a refusal, and the card stays painted (T267)', async () => {
+  const card = new FakeCard()
+  // The background's own answer for a tab that is not the room's (D3): no, and no
+  // sentence with it - the card used to print NO_ANSWER over this.
+  card.leaveOk = false
+  const state = await pressLeave(joined(), card.apis)
+
+  assert.equal(state.sentence, NOT_ROOMS_TAB)
+  assert.notEqual(state.sentence, NO_ANSWER, 'the add-on answered, and said no')
+  assert.equal(NOT_ROOMS_TAB, 'That tab is not the one the room belongs to.')
+
+  // Painted, not blank: the room it was showing stays, with the refusal beside it.
+  assert.equal(state.face, 'joined')
+  assert.equal(state.code, 'ABCD23')
+  assert.notEqual(state.status, '')
+  const markup = painted(state)
+  assert.equal(markup.get('error')?.hidden, false)
+  assert.equal(markup.get('error')?.text, NOT_ROOMS_TAB)
+  assert.equal(markup.get('room')?.hidden, false)
+})
+
+test('a card in the room\'s tab with its panel is unchanged (T267)', () => {
+  // The rule T267 adds is about other tabs: the joined tab still takes the view's
+  // room - its code, its count, its page, and no sentence when nothing failed.
+  const state = cardFromView(
+    joined(),
+    view({ joined: true, code: 'ABCD23', memberCount: 3, page: { url: PAGE, title: 'Episode 7' } }),
+  )
+  assert.equal(state.face, 'joined')
+  assert.equal(state.code, 'ABCD23')
+  assert.equal(state.memberCount, 3)
+  assert.equal(state.sentence, null)
+  assert.equal(state.watching?.url, PAGE)
+
+  const markup = painted(state)
+  assert.equal(markup.get('room')?.hidden, false)
+  assert.equal(markup.get('room-code')?.text, 'Room ABCD23')
+  assert.equal(markup.get('room-members')?.text, '3 people in the room')
+  assert.equal(markup.get('room-tab')?.text, TAB_IS_ROOMS)
+  assert.equal(markup.get('error')?.hidden, true)
+  assert.equal(markup.get('room-title')?.text, 'Episode 7')
 })

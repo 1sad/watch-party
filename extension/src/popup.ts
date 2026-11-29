@@ -78,6 +78,19 @@ export const NO_ANSWER = 'The add-on did not answer. Try again in a moment.'
  */
 export const NO_TAB = 'The add-on could not tell which tab this card belongs to.'
 
+/**
+ * T267: the add-on answered **no** - the tab that asked is not the one the room
+ * belongs to (D3).
+ *
+ * The background's `leave` answers a tab that is not the room's with `ok: false`
+ * and no sentence at all, and the card read that as `NO_ANSWER` - "The add-on did
+ * not answer" - about an add-on that answered. The refusal is not silence, and it
+ * is not a failure to reach the worker, so it gets its own words. The same words
+ * as `background.ts`'s `NOT_ROOMS_TAB`, deliberately a second copy for the reason
+ * `NO_TAB` gives.
+ */
+export const NOT_ROOMS_TAB = 'That tab is not the one the room belongs to.'
+
 /** The invite face's one status line. */
 export const INVITE_STATUS = 'Paste the invitation your friend sent, then press Join.'
 
@@ -257,6 +270,14 @@ async function tabIdOf(apis: CardApis): Promise<number | null> {
  * room"): the background is asked whether **this** tab is the room's own, because
  * the boundary is the tab (D3) and a card in another tab is a stranger to the
  * room. A room that is live in another tab is not this card's to show or to end.
+ *
+ * T267: the answer is about the **tab**, and it says nothing about the page's
+ * panel - so the sentence the card already holds is kept, never reset. A join whose
+ * one injection the tab refused (`SCRIPT_NOT_INJECTED`) leaves the room joined with
+ * no panel on the page, and that sentence is the whole difference between "you are
+ * in the room" and "you are in the room and nothing is on the page". It arrives in
+ * the room's own view (`cardFromView`) and a reopened card must not throw it away
+ * on the way in.
  */
 export async function cardOnOpen(state: CardState, apis: CardApis): Promise<CardState> {
   const tabId = await tabIdOf(apis)
@@ -264,7 +285,14 @@ export async function cardOnOpen(state: CardState, apis: CardApis): Promise<Card
   const asked = await askWorker(apis, { type: 'isJoinedTab', tabId })
   if (asked === null) return { ...state, tabId, sentence: NO_ANSWER }
   if (asked.joined !== true) return { ...state, tabId, face: 'invite', joinedTab: false }
-  return { ...state, tabId, face: 'joined', joinedTab: true, status: JOINED_STATUS, sentence: null }
+  return {
+    ...state,
+    tabId,
+    face: 'joined',
+    joinedTab: true,
+    status: JOINED_STATUS,
+    sentence: state.sentence,
+  }
 }
 
 /**
@@ -332,6 +360,12 @@ export async function pressJoin(state: CardState, apis: CardApis): Promise<CardS
  *
  * A Leave that ends the room but leaves the site granted says so in the
  * background's own sentence (`LEAVE_SITE_HELD`), and it is the error line.
+ *
+ * T267: a Leave the background **refuses** is not a Leave nobody answered. Its
+ * `leave` answers `{ ok: false }` with no sentence for a tab that is not the room's
+ * (D3), and the card used to print `NO_ANSWER` over that - telling the person the
+ * add-on was silent when it had said no. The refusal now carries its own words, and
+ * `NO_ANSWER` is kept for the one thing it means: nothing answered at all.
  */
 export async function pressLeave(state: CardState, apis: CardApis): Promise<CardState> {
   if (state.busy) return state
@@ -340,7 +374,7 @@ export async function pressLeave(state: CardState, apis: CardApis): Promise<Card
   const asked = await askWorker(apis, { type: 'leave', tabId })
   if (asked === null) return { ...state, tabId, sentence: NO_ANSWER }
   if (asked.ok !== true) {
-    return { ...state, tabId, sentence: typeof asked.sentence === 'string' ? asked.sentence : NO_ANSWER }
+    return { ...state, tabId, sentence: typeof asked.sentence === 'string' ? asked.sentence : NOT_ROOMS_TAB }
   }
   return {
     ...initialCard(),
@@ -380,8 +414,16 @@ function watchingFrom(state: CardState, page: RoomPage | null, family: SiteFamil
  * T265: the page the room is watching rides in the same view, and `family` says
  * which grammar its one pattern is written in - the card's own, because the row
  * is the card's.
+ *
+ * T267: the view is painted **only** into the room's own tab. D3 makes the room
+ * the joined tab's, so a card open anywhere else is a stranger to it: one chat
+ * line in another tab used to set this card's face to `joined`, offering a Leave
+ * that could only be refused. Being the room's tab is `joinedTab`, and the only
+ * two things that set it are the open's answer (`cardOnOpen`) and this card's own
+ * Join - so a stranger card stays exactly as it was, and learns nothing.
  */
 export function cardFromView(state: CardState, view: RoomView, family: SiteFamily = 'chrome'): CardState {
+  if (!state.joinedTab) return state
   const sentence = typeof view.sentence === 'string' ? view.sentence : null
   if (!view.joined) {
     if (sentence === null) return state
@@ -596,20 +638,29 @@ function openCard(): void {
   }
 
   // The background's view, over the same port the panel opens (T257): the room's
-  // code, who is in it, and the one sentence when the room is gone.
-  const port = browser?.runtime?.connect?.({ name: ROOM_PORT }) ?? null
-  port?.onMessage?.addListener((message: unknown) => {
-    if (!isViewMessage(message)) return
-    const painted = cardFromView(state, message.view, apis.family)
-    show(painted)
-    // T265: whether the held grant already covers the page the room is on is the
-    // browser's answer, so the row is settled after the view is painted - and only
-    // if the view that named that page is still the one on screen.
-    void settleWatching(painted, apis).then((settled) => {
-      if (settled === painted || state.watching !== painted.watching) return
-      show({ ...state, watching: settled.watching })
+  // code, who is in it, the page it is on, and the one sentence when the room is
+  // gone or the page would not take its panel.
+  //
+  // T267: the port is opened once the card knows whose tab it is, and not before. A
+  // view is painted only into the room's own tab (D3), and until `cardOnOpen` has
+  // answered, this card cannot say whether it is that tab - so a view that arrived
+  // first would either paint a room in a stranger tab's name or be thrown away by
+  // that rule. It is one worker round trip, and the port opens no later than it did.
+  const listen = (): void => {
+    const port = browser?.runtime?.connect?.({ name: ROOM_PORT }) ?? null
+    port?.onMessage?.addListener((message: unknown) => {
+      if (!isViewMessage(message)) return
+      const painted = cardFromView(state, message.view, apis.family)
+      show(painted)
+      // T265: whether the held grant already covers the page the room is on is the
+      // browser's answer, so the row is settled after the view is painted - and only
+      // if the view that named that page is still the one on screen.
+      void settleWatching(painted, apis).then((settled) => {
+        if (settled === painted || state.watching !== painted.watching) return
+        show({ ...state, watching: settled.watching })
+      })
     })
-  })
+  }
 
   const invitation = document.getElementById('invitation') as HTMLInputElement | null
   invitation?.addEventListener('input', () => {
@@ -632,7 +683,13 @@ function openCard(): void {
 
   paintCard(document, state)
   invitation?.focus()
-  void cardOnOpen(state, apis).then(show)
+  void cardOnOpen(state, apis).then((opened) => {
+    // T267: the answer speaks for the tab, so it is laid over the card rather than
+    // replacing it - what the person has typed meanwhile is theirs - and the room's
+    // own view is opened after it, so the room is painted once, with its tab known.
+    show({ ...opened, invitation: state.invitation })
+    listen()
+  })
 }
 
 if (typeof document !== 'undefined') {
