@@ -11,8 +11,9 @@
   carry one number (D1, D2).
 
   One narrow column, no horizontal scroll: everything is sized in percent or in
-  the one width below, and the longest thing the card ever shows - a room code -
-  wraps rather than widens the popup. Nothing here needs a pointer: the field is
+  the one width below, and the longest things the card ever shows - a room code,
+  and (T265) the address the room is watching - wrap rather than widen the popup.
+  Nothing here needs a pointer: the field is
   focused when the card opens (by `popup.js`, because nothing inline may run),
   Tab reaches the buttons, Enter in the field submits the form.
 -->
@@ -63,7 +64,9 @@
       #error,
       #room-code,
       #room-members,
-      #room-tab {
+      #room-tab,
+      #room-title,
+      #room-page {
         margin: 8px 0 0;
         overflow-wrap: anywhere;
       }
@@ -72,6 +75,9 @@
       }
       #room-code {
         font-weight: 600;
+      }
+      #room-title {
+        font-style: italic;
       }
       #error {
         font-weight: 600;
@@ -100,6 +106,18 @@
       <p id="room-code"></p>
       <p id="room-members"></p>
       <p id="room-tab"></p>
+      <!--
+        T265: the page the room is watching. The title is the browser's, when it
+        will give the add-on one; the address is always the room's own.
+      -->
+      <p id="room-title"></p>
+      <p id="room-page"></p>
+      <!--
+        D2: offered only when the grant the add-on holds does not cover that page's
+        origin. Its press asks for that one origin and nothing wider - never all
+        sites - and the add-on never switches itself on silently.
+      -->
+      <button id="watch-site" type="button" hidden></button>
       <button id="leave" type="button">Leave</button>
     </section>
 

@@ -26,16 +26,21 @@ import {
   JOINED_STATUS,
   LEFT_STATUS,
   NO_ANSWER,
+  NO_PAGE_SITE,
   NO_TAB,
   TAB_IS_ROOMS,
   WAITING_MEMBERS,
+  WATCH_STATUS,
   cardFromView,
   cardOnOpen,
   initialCard,
   memberLine,
   pressJoin,
   pressLeave,
+  pressWatch,
   setInvitation,
+  settleWatching,
+  showsWatchRow,
   version,
   versionLine,
   type CardApis,
@@ -109,6 +114,9 @@ class FakeCard {
   /** What `join` answers: refused, or a throw from a worker that is not there. */
   joinOk = true
   joinSentence: string | null = null
+  /** What `switchSite` answers (T265): the registration or the move went wrong. */
+  switchOk = true
+  switchSentence: string | null = null
   leaveOk = true
   leaveSentence: string | null = null
   /** `sendMessage` rejects: no worker at the other end (T215's lesson, D11). */
@@ -135,6 +143,11 @@ class FakeCard {
     await new Promise((resolve) => setTimeout(resolve, 0))
     if (this.dead) throw new Error('Could not establish connection. Receiving end does not exist.')
     if (verb === 'isJoinedTab') return { ok: true, joined: this.isJoined }
+    if (verb === 'switchSite') {
+      return this.switchOk
+        ? { ok: true, joined: true }
+        : { ok: false, sentence: this.switchSentence ?? NO_ANSWER }
+    }
     if (verb === 'leave') {
       return this.leaveOk
         ? { ok: true, joined: false, ...(this.leaveSentence === null ? {} : { sentence: this.leaveSentence }) }
@@ -159,6 +172,7 @@ function joined(): CardState {
     code: 'ABCD23',
     memberCount: 2,
     joinedTab: true,
+    watching: null,
     status: JOINED_STATUS,
     tabId: 7,
   }
@@ -387,4 +401,165 @@ test('who is in the room, in the card\'s own words', () => {
   assert.equal(memberLine(5), '5 people in the room')
   assert.equal(TAB_IS_ROOMS, 'This tab holds the room.')
   assert.equal(ASKING_STATUS, 'Asking this browser for the room\'s site...')
+})
+
+/* -------------------------------------------------------------------------- *
+ * T265 / D2: the card names the site the room is watching, and a press grants
+ * it.
+ *
+ * The page arrives in the background's view, because a card cannot read a tab's
+ * address itself: a browser hides it until the add-on holds that origin's grant,
+ * which is exactly the state the row exists for. So the view is the source, the
+ * browser's `contains` decides whether the row is offered, and a press asks for
+ * one pattern and then tells the background to switch and move.
+ * -------------------------------------------------------------------------- */
+
+/** The page the room moved to: a site the add-on was never switched on for. */
+const PAGE = 'https://player.test:8443/watch?v=7'
+/** What Chrome asks for it - the port is part of the pattern (D2). */
+const PAGE_PATTERN = 'https://player.test:8443/*'
+
+/** A joined card whose room is on `PAGE`, as the port's view leaves it. */
+function onPage(over: Partial<RoomView> = {}, family: CardApis['family'] = 'chrome'): CardState {
+  return cardFromView(joined(), view({ joined: true, code: 'ABCD23', page: { url: PAGE, title: null }, ...over }), family)
+}
+
+test('the view carries the room\'s page, and the card paints its address and title', () => {
+  const state = cardFromView(
+    joined(),
+    view({ joined: true, code: 'ABCD23', page: { url: PAGE, title: 'Episode 7' } }),
+    'chrome',
+  )
+  assert.equal(state.watching?.url, PAGE)
+  assert.equal(state.watching?.title, 'Episode 7')
+  assert.equal(state.watching?.site, 'player.test:8443', 'the site the row names')
+  assert.equal(state.watching?.pattern, PAGE_PATTERN, 'and the one origin it asks for')
+  assert.equal(state.watching?.covered, null, 'until the browser is asked')
+
+  // A room with no page (a file room) has nothing to paint and no row.
+  const none = cardFromView(joined(), view({ joined: true, code: 'ABCD23', page: null }), 'chrome')
+  assert.equal(none.watching, null)
+  assert.equal(showsWatchRow(none), false)
+})
+
+test('the row appears only for a site the held grant does not cover (T265)', async () => {
+  const card = new FakeCard()
+  // The browser holds the room's own invitation site and nothing else.
+  card.permissions.held.add(CHROME_PATTERN)
+  const offered = await settleWatching(onPage(), card.apis)
+  assert.equal(showsWatchRow(offered), true)
+  // Asking whether the browser held a site is not a question to the worker.
+  assert.deepEqual(card.log, [])
+  assert.deepEqual(card.permissions.asked, [])
+
+  // A page its grant already covers offers nothing at all.
+  const covering = new FakeCard()
+  covering.permissions.held.add(PAGE_PATTERN)
+  const covered = await settleWatching(onPage(), covering.apis)
+  assert.equal(covered.watching?.covered, true)
+  assert.equal(showsWatchRow(covered), false)
+
+  // And a view that arrives again for the same page keeps the answer: views come
+  // on every chat line, and the row must not flicker.
+  const again = cardFromView(covered, view({ joined: true, code: 'ABCD23', page: { url: PAGE, title: null } }), 'chrome')
+  assert.equal(again.watching?.covered, true)
+})
+
+test('the row asks for that one origin, then switches and moves the joined tab (T265)', async () => {
+  const card = new FakeCard()
+  const state = await settleWatching(onPage(), card.apis)
+  assert.equal(showsWatchRow(state), true)
+
+  const after = await pressWatch(state, card.apis)
+
+  // The order D2 cannot lose: the browser is asked for exactly that page's origin
+  // (one pattern, never all sites), and only then does the worker hear about it.
+  assert.deepEqual(card.log, [`request:${PAGE_PATTERN}`, 'send:switchSite'])
+  assert.deepEqual(card.permissions.asked, [PAGE_PATTERN])
+  for (const asked of card.permissions.asked) {
+    assert.equal(asked.includes('<all_urls>'), false)
+    assert.equal(asked, PAGE_PATTERN)
+  }
+
+  // The verb names this card's tab and the page the room is on - the background
+  // registers that site and takes that tab, and no other, there.
+  assert.equal(card.sent.length, 1)
+  assert.equal(card.sent[0]?.type, 'switchSite')
+  assert.equal(card.sent[0]?.tabId, 7)
+  assert.equal(card.sent[0]?.url, PAGE)
+
+  // The site is the browser's now, so the row is gone and nothing failed.
+  assert.equal(showsWatchRow(after), false)
+  assert.equal(after.sentence, null)
+  assert.equal(after.face, 'joined')
+})
+
+test('the row\'s ask is the page\'s own site in each browser\'s grammar (T265)', async () => {
+  const firefox = new FakeCard()
+  firefox.family = 'firefox'
+  const state = await settleWatching(onPage({}, 'firefox'), firefox.apis)
+  // Firefox 121 drops the port (bug 1362809); the origin is still that site's.
+  assert.equal(state.watching?.pattern, 'https://player.test/*')
+  assert.equal(state.watching?.site, 'player.test')
+  await pressWatch(state, firefox.apis)
+  assert.deepEqual(firefox.permissions.asked, ['https://player.test/*'])
+})
+
+test('a refused grant is one sentence, and the row is still offered (T265)', async () => {
+  const card = new FakeCard()
+  card.permissions.grant = 'no'
+  const state = await pressWatch(await settleWatching(onPage(), card.apis), card.apis)
+  assert.equal(state.sentence, SITE_NOT_GRANTED)
+  assert.equal(state.face, 'joined', 'the room is not this press\'s to end')
+  assert.equal(showsWatchRow(state), true, 'the site can be asked for again')
+  assert.deepEqual(card.sent, [], 'and the worker is told nothing')
+})
+
+test('a browser with no permissions API says so rather than switching (T265)', async () => {
+  const card = new FakeCard()
+  card.noPermissions = true
+  const state = await pressWatch(await settleWatching(onPage(), card.apis), card.apis)
+  assert.equal(state.sentence, NO_PERMISSIONS_API)
+  assert.deepEqual(card.sent, [])
+})
+
+test('a registration the background refused is its own sentence (T265)', async () => {
+  const card = new FakeCard()
+  card.switchOk = false
+  card.switchSentence = 'That site was granted, but the add-on could not switch itself on for it. Press Join again.'
+  const state = await pressWatch(await settleWatching(onPage(), card.apis), card.apis)
+  assert.equal(state.sentence, card.switchSentence)
+  assert.equal(state.face, 'joined')
+  // The site was granted, so the row goes: the failure is the registration's, and
+  // the sentence says which.
+  assert.equal(showsWatchRow(state), false)
+})
+
+test('a tab the background cannot find is one sentence too, and the card is never blank (T265)', async () => {
+  const card = new FakeCard()
+  card.switchOk = false
+  card.switchSentence = 'The add-on could not find that tab; it may have been closed.'
+  const state = await pressWatch(await settleWatching(onPage(), card.apis), card.apis)
+  assert.equal(state.sentence, card.switchSentence)
+  assert.notEqual(state.status, '')
+
+  // An answer with no sentence at all is still said, never swallowed.
+  const quiet = new FakeCard()
+  quiet.switchOk = false
+  const silent = await pressWatch(await settleWatching(onPage(), quiet.apis), quiet.apis)
+  assert.equal(silent.sentence, NO_ANSWER)
+
+  // A dead worker is the same rule.
+  const dead = new FakeCard()
+  dead.dead = true
+  const lost = await pressWatch(await settleWatching(onPage(), dead.apis), dead.apis)
+  assert.equal(lost.sentence, NO_ANSWER)
+})
+
+test('a card with no page to name says so and asks nothing (T265)', async () => {
+  const card = new FakeCard()
+  const state = await pressWatch(joined(), card.apis)
+  assert.equal(state.sentence, NO_PAGE_SITE)
+  assert.deepEqual(card.log, [])
+  assert.equal(WATCH_STATUS, 'Asking this browser for that site...')
 })

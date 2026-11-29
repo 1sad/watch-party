@@ -22,6 +22,7 @@ import type {
 } from '../../src/shared/protocol.ts'
 import { GATE_READY_STATE, type OffsetEstimate } from '../../src/shared/timing.ts'
 import type { JoinTarget } from '../../src/ui/join.ts'
+import type { SiteFamily } from './permission.ts'
 
 /** The port the panel opens to the background. One name, both halves. */
 export const ROOM_PORT = 'wpAddonRoom'
@@ -36,21 +37,39 @@ export interface RoomViewMessage {
 }
 
 /**
+ * T265 / D2: the page the room is watching, as the background knows it.
+ *
+ * `url` is the room's own address in the form a tab is sent to, and `title` is
+ * the browser's own name for it - which a browser gives only for a tab the
+ * add-on holds that site's grant for (T259's report: a tab's address and its
+ * title are hidden until then). So a card that has a title has a grant, and a
+ * card that does not have the address and the site's name, which is what its
+ * "Watch on <site>" row needs. The card cannot read a tab's address itself for
+ * the same reason; this value is how it is told.
+ */
+export interface RoomPage {
+  url: string
+  title: string | null
+}
+
+/**
  * What the background knows, as the panel shows it: whether there is a room,
- * which one, how many are in it, its messages, and the last refusal in the
- * app's own sentence.
+ * which one, how many are in it, its messages, the page it is watching, and the
+ * last refusal in the app's own sentence.
  */
 export interface RoomView {
   joined: boolean
   code: string | null
   memberCount: number
   messages: RoomViewMessage[]
+  /** The page the room is watching (T265), or null - a file room, or none yet. */
+  page: RoomPage | null
   sentence: string | null
 }
 
 /** Nothing joined, nothing shown. */
 export function emptyView(): RoomView {
-  return { joined: false, code: null, memberCount: 0, messages: [], sentence: null }
+  return { joined: false, code: null, memberCount: 0, messages: [], page: null, sentence: null }
 }
 
 /** The one shape a view travels in, so the page can tell it from a stranger's message. */
@@ -139,9 +158,21 @@ export type RoomRequest =
    * the room's gets nothing back (D3).
    */
   | { type: 'leave'; tabId: number }
+  /**
+   * T265 / D2: the card's **Watch on &lt;site&gt;** row. The card has already
+   * asked the browser for that one origin (`permission.ts`, because only an
+   * extension page may), so this verb is the half after the grant: switch the
+   * add-on on for that site and take the **joined** tab to the page the room is
+   * watching. `url` is the page as the card read it from this background's own
+   * view; the background uses it only when a woken worker holds no room page.
+   */
+  | { type: 'switchSite'; tabId?: number; url: string }
 
-/** The verbs that name a tab (T257), so a listener can tell them from the rest. */
-export type TabRequest = Extract<RoomRequest, { type: 'join' | 'isJoinedTab' | 'leave' }>
+/** The verbs that name a tab (T257, T265), so a listener can tell them from the rest. */
+export type TabRequest = Extract<
+  RoomRequest,
+  { type: 'join' | 'isJoinedTab' | 'leave' | 'switchSite' }
+>
 
 /**
  * Whether a message is one of the tab verbs. The two listeners in `background.ts`
@@ -151,7 +182,36 @@ export type TabRequest = Extract<RoomRequest, { type: 'join' | 'isJoinedTab' | '
 export function isTabRequest(message: unknown): message is TabRequest {
   if (typeof message !== 'object' || message === null) return false
   const type = (message as { type?: unknown }).type
-  return type === 'join' || type === 'isJoinedTab' || type === 'leave'
+  return type === 'join' || type === 'isJoinedTab' || type === 'leave' || type === 'switchSite'
+}
+
+/**
+ * The one match pattern for a page's origin (T265 / D2), or null when the address
+ * is not a site a browser can hold a grant for.
+ *
+ * It is the same grammar `permission.ts` builds for an invitation and it lives
+ * here because the two take different things: that one reads the room's own
+ * invitation (the app's parser's answer), and this one reads the page the room is
+ * watching, which is a site's own address and no invitation at all. Chrome keeps
+ * the port, Firefox drops it (bug 1362809 - `permission.ts` cites it), and
+ * neither ever widens past the origin: one pattern, never `<all_urls>`.
+ */
+export function pageSite(
+  url: string,
+  family: SiteFamily,
+): { pattern: string; origin: string; site: string } | null {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  if (parsed.hostname === '') return null
+  // `host` keeps the port and `hostname` does not; that is the whole difference.
+  const site = family === 'firefox' ? parsed.hostname : parsed.host
+  const origin = `${parsed.protocol}//${site}`
+  return { pattern: `${origin}/*`, origin, site }
 }
 
 /**

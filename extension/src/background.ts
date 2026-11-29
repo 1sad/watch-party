@@ -64,6 +64,7 @@ import {
   gateMessage,
   isJoinTarget,
   isTabRequest,
+  pageSite,
   panelHomeMessage,
   pinMessage,
   reportsMessage,
@@ -72,6 +73,7 @@ import {
   ROOM_PORT,
   VIEW_CHAT_MAX,
   viewMessage,
+  type RoomPage,
   type RoomRequest,
   type RoomView,
   type RoomViewMessage,
@@ -104,9 +106,9 @@ interface PortLike {
   sender?: { tab?: { id?: number } }
 }
 
-/** The bits of `chrome.tabs` this file uses (T218). */
+/** The bits of `chrome.tabs` this file uses (T218, T265). */
 export interface TabsLike {
-  get(tabId: number): Promise<{ url?: string } | undefined>
+  get(tabId: number): Promise<{ url?: string; title?: string } | undefined>
   update(tabId: number, properties: { url: string }): Promise<unknown>
 }
 
@@ -145,6 +147,31 @@ let roomPlayback: Playback | null = null
  * browser's own prompt) still has to be sent there (`completeJoin`).
  */
 let roomPage: string | null = null
+
+/**
+ * T265: the browser's own title for the room's page, when it would tell the
+ * add-on one - which it does only for a tab the add-on holds that site's grant
+ * for. It is never the card's guess: a title the browser did not give is null,
+ * and the card falls back to the address and the site's name.
+ */
+let roomPageTitle: string | null = null
+
+/**
+ * T265: the room's page as the one view carries it, for the card's
+ * "Watch on &lt;site&gt;" row. `null` is a room with no page (a file room) and a
+ * worker that woke with none.
+ */
+function roomPageView(): RoomPage | null {
+  return roomPage === null ? null : { url: roomPage, title: roomPageTitle }
+}
+
+/**
+ * The view every page is painted from, so a unit test can read what the card is
+ * told without a port (T265). Nothing else reads it: a page hears the view.
+ */
+export function roomView(): RoomView {
+  return view
+}
 
 /** The add-on's own storage; a session without it keeps the seat while it runs. */
 let store: AddonStore | null = null
@@ -397,6 +424,68 @@ export async function followRoomPage(
 }
 
 /**
+ * T265 / D2: take one tab to the room's page **now**, because a person pressed
+ * for it. `followTabs` is the room's own quiet loop and swallows a tab that went
+ * away (nothing is waiting on it); this one answers a press, so a tab the browser
+ * cannot find is one sentence back to the card.
+ *
+ * The same two facts stop a navigation (`tabFollow`): the tab is already there,
+ * or this tab was already sent to that very page. Returns the sentence to show,
+ * or null when the tab is on the room's page.
+ */
+async function moveTabTo(
+  page: string,
+  tabId: number,
+  api: TabsLike | null,
+  sent: Map<number, string>,
+): Promise<string | null> {
+  if (api === null) return TAB_GONE
+  let here: string | null = null
+  try {
+    const tab = await api.get(tabId)
+    here = typeof tab?.url === 'string' && tab.url.trim() !== '' ? tab.url : null
+  } catch {
+    return TAB_GONE
+  }
+  const url = tabFollow(page, here, sent.get(tabId) ?? null)
+  if (url === null) return null
+  try {
+    await api.update(tabId, { url })
+    sent.set(tabId, page)
+  } catch {
+    return TAB_GONE
+  }
+  return null
+}
+
+/**
+ * T265: the browser's own title for the room's page, painted when the joined tab
+ * is really on it. A browser hides a tab's address and its title until the add-on
+ * holds that site's grant (T259's report) - which is why the card cannot read one
+ * itself - so this is best effort: the card always has the address and the site's
+ * name, and a title is what it shows when there is one to show.
+ */
+export async function fillPageTitle(page: string, api: TabsLike | null = tabsApi()): Promise<void> {
+  const tabId = joinedTabId
+  if (api === null || tabId === null) return
+  let tab: { url?: string; title?: string } | undefined
+  try {
+    tab = await api.get(tabId)
+  } catch {
+    return
+  }
+  if (tab === undefined) return
+  const at = typeof tab.url === 'string' ? pageTarget(tab.url) : null
+  if (at === null || at !== pageTarget(page)) return
+  const title = typeof tab.title === 'string' && tab.title.trim() !== '' ? tab.title.trim() : null
+  if (roomPage === page && roomPageTitle === title) return
+  roomPage = page
+  roomPageTitle = title
+  view = { ...view, page: roomPageView() }
+  publish()
+}
+
+/**
  * One message as the panel's list shows it. A system line names no one - it is
  * one sentence about the room - so its `who` is empty and the sentence is the
  * whole line, exactly as the app's own log reads.
@@ -449,6 +538,9 @@ export function applyRoomEvent(event: RoomEvent): void {
         code: event.code,
         memberCount: presentCount(event.members),
         messages: event.chat.map(viewForChat).slice(-VIEW_CHAT_MAX),
+        // T265: the page is the same room's page until a `page` event says
+        // otherwise, and the card's row is drawn from it.
+        page: roomPageView(),
         sentence: null,
       }
       // 220 / D13: the snapshot a join carries, handed to every page - including
@@ -506,8 +598,13 @@ export function applyRoomEvent(event: RoomEvent): void {
       // never from this worker's memory: a woken worker and an old site's tab
       // are exactly what the fallback used to get wrong.
       roomPage = event.page
-      void followRoomPage(event.page)
-      return
+      // T265: a new page is a new title, and the card is told the page it is on
+      // before this tab has had a chance to load it - so the view is published
+      // below, like every other change.
+      roomPageTitle = null
+      view = { ...view, page: roomPageView() }
+      void followRoomPage(event.page).then(() => fillPageTitle(event.page))
+      break
     case 'refused':
       // A bad_room is not a member: nothing is seated, and the panel keeps the
       // app's own sentence beside the join box it came from.
@@ -549,6 +646,7 @@ export function joinRoom(target: JoinTarget, name: string): void {
   // and neither is the page the last room was watching (T257).
   roomPlayback = null
   roomPage = null
+  roomPageTitle = null
   publish()
   publishReports()
   void client.start()
@@ -594,7 +692,7 @@ export async function restoreRoom(): Promise<void> {
         onEvent: applyRoomEvent,
       })
       client = restored
-      view = { joined: true, code: parked.code, memberCount: 0, messages: [], sentence: null }
+      view = { joined: true, code: parked.code, memberCount: 0, messages: [], page: roomPageView(), sentence: null }
       publish()
       publishReports()
       await restored.start()
@@ -738,6 +836,19 @@ export const LEAVE_SITE_HELD =
 export const LEAVE_GRANT_UNNAMED =
   'The room has ended, but the add-on could not tell which site to release; check its own settings.'
 
+/**
+ * T265: a `switchSite` for a tab the stored record does not name. Leave's rule
+ * (D3): nothing about the room comes back to another tab - but the card asked a
+ * question, so it gets one sentence rather than silence.
+ */
+export const NOT_ROOMS_TAB = 'That tab is not the one the room belongs to.'
+
+/**
+ * T265: the tab a person pressed for was closed, or the browser will not let the
+ * add-on move it. The registration and the record stand; the tab does not.
+ */
+export const TAB_GONE = 'The add-on could not find that tab; it may have been closed.'
+
 /** One dynamic script, as `chrome.scripting.registerContentScripts` takes it (T257). */
 export interface DynamicScript {
   id: string
@@ -861,6 +972,7 @@ export function endRoom(local: AddonStore = addonStore()): void {
   view = emptyView()
   roomPlayback = null
   roomPage = null
+  roomPageTitle = null
   joinedTabId = null
   sentTo.clear()
   void local.remove(SEAT_KEY)
@@ -952,7 +1064,10 @@ export async function completeJoin(deps: TabDeps, granted: readonly string[]): P
   // answers a prompt. The tab that is the room's now gets the page the room is
   // on, which is the whole point of the card's Join. T261: read from storage as
   // it is followed, not from what this worker remembers.
-  if (roomPage !== null) void followRoomPage(roomPage, deps)
+  if (roomPage !== null) {
+    const page = roomPage
+    void followRoomPage(page, deps).then(() => fillPageTitle(page))
+  }
   return notInjected === null ? { ok: true, joined } : { ok: true, joined, sentence: notInjected }
 }
 
@@ -1077,17 +1192,23 @@ export function askedTabId(message: unknown, sender: SenderLike | null): number 
  *                 at once when the site is already granted
  *   isJoinedTab   yes or no, read from storage - no other tab gets anything else
  *   leave         the room, the joined tab, the registration and the grant
+ *   switchSite    (T265) switch the add-on on for the site the room moved to and
+ *                 take the joined tab there - the card has already asked for it
  *
  * A verb naming a tab that is not the room's gets nothing back: that is the
  * boundary this phase draws in code, because the browser's grant is per origin
  * and never per tab (D3). `sender` is the browser's word on where the message
- * came from, and it answers the tab a message does not name (T262).
+ * came from, and it answers the tab a message does not name (T262). `api` and
+ * `sent` are `chrome.tabs` and its loop guard, injected so a unit test can read
+ * what a press moved (T265).
  */
 export async function handleTabRequest(
   message: unknown,
   deps: TabDeps,
   room: RoomControl,
   sender: SenderLike | null = null,
+  api: TabsLike | null = tabsApi(),
+  sent: Map<number, string> = sentTo,
 ): Promise<RoomAnswer | null> {
   if (!isTabRequest(message)) return null
   // The room's own tab, as storage has it: this is the wake path too.
@@ -1121,6 +1242,38 @@ export async function handleTabRequest(
       return { ok: done.ok, sentence: done.sentence }
     }
     return { ok: true }
+  }
+
+  if (message.type === 'switchSite') {
+    // T265 / D2: the card has asked the browser for the page's own origin; this
+    // half switches the add-on on for that site and takes the joined tab there.
+    if (tabId === null) return { ok: false, sentence: NO_TAB_SENTENCE }
+    // D3: the room's own tab, read from storage, and no other. Another tab learns
+    // nothing about the room - only that the press was not its to make.
+    const joined = joinedTabOf(await deps.session.get(JOINED_TAB_KEY))
+    if (joined === null || joined.tabId !== tabId) {
+      return { ok: false, joined: false, sentence: NOT_ROOMS_TAB }
+    }
+    const named = typeof message.url === 'string' ? message.url : ''
+    const page = pageTarget(roomPage ?? named)
+    const site = page === null ? null : pageSite(page, deps.family)
+    if (page === null || site === null) return { ok: false, sentence: UNFOLLOWABLE_PAGE }
+    // The registration comes first: a tab sent to a site the add-on is not
+    // switched on for would load the room's page with no panel on it.
+    const failure = await switchSiteOn(deps.scripting, site.pattern)
+    if (failure !== null) return { ok: false, sentence: failure }
+    // The record carries the site the person has just granted, so Leave releases
+    // that one and not the invitation's (T257, T262).
+    const record: JoinedTab = { tabId, sitePattern: site.pattern }
+    await deps.session.set(JOINED_TAB_KEY, record)
+    joinedTabId = tabId
+    const move = await moveTabTo(page, tabId, api, sent)
+    if (move !== null) return { ok: false, sentence: move }
+    roomPage = page
+    view = { ...view, page: roomPageView() }
+    publish()
+    void fillPageTitle(page, api)
+    return { ok: true, joined: true }
   }
 
   // leave

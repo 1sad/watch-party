@@ -31,22 +31,28 @@ import {
   SEAT_KEY,
   seatTarget,
   storedSeat,
+  UNFOLLOWABLE_PAGE,
   type AddonStore,
   type RoomEvent,
   type SocketLike,
   type Timers,
 } from '../../extension/src/room.ts'
 import {
+  applyRoomEvent,
   completeJoin,
   CONTENT_SCRIPT_ID,
   endRoom,
+  fillPageTitle,
   followRoomPage,
   handleTabRequest,
   LEAVE_GRANT_UNNAMED,
   NO_TAB_SENTENCE,
+  NOT_ROOMS_TAB,
+  roomView,
   SCRIPT_NOT_INJECTED,
   SCRIPT_NOT_REGISTERED,
   storedRoom,
+  TAB_GONE,
   tabIsJoined,
   type DynamicScript,
   type Injection,
@@ -56,7 +62,14 @@ import {
   type TabsLike,
 } from '../../extension/src/background.ts'
 import type { PermissionsLike } from '../../extension/src/permission.ts'
-import { emptyView, isJoinTarget, isTabRequest, isViewMessage, viewMessage } from '../../extension/src/bridge.ts'
+import {
+  emptyView,
+  isJoinTarget,
+  isTabRequest,
+  isViewMessage,
+  pageSite,
+  viewMessage,
+} from '../../extension/src/bridge.ts'
 import { ERROR_SENTENCES } from '../../src/shared/protocol.ts'
 import { APP_GONE_SENTENCE, REFUSED_DIAL_MS } from '../../src/ui/reconnect.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
@@ -637,20 +650,36 @@ class FakeRoom implements RoomControl {
 class RecordingTabs implements TabsLike {
   readonly here: Record<number, string>
   readonly updated: Array<{ tabId: number; url: string }> = []
+  /** T265: what this browser will tell the add-on about a tab's title. */
+  readonly titles: Record<number, string>
 
-  constructor(here: Record<number, string>) {
+  constructor(here: Record<number, string>, titles: Record<number, string> = {}) {
     this.here = here
+    this.titles = titles
   }
 
-  async get(tabId: number): Promise<{ url?: string } | undefined> {
+  async get(tabId: number): Promise<{ url?: string; title?: string } | undefined> {
     const url = this.here[tabId]
-    return url === undefined ? undefined : { url }
+    if (url === undefined) return undefined
+    const title = this.titles[tabId]
+    return title === undefined ? { url } : { url, title }
   }
 
   async update(tabId: number, properties: { url: string }): Promise<unknown> {
     this.updated.push({ tabId, url: properties.url })
     this.here[tabId] = properties.url
     return undefined
+  }
+}
+
+/** A browser with no such tab: the tab closed while the card was open (T265). */
+class GoneTabs implements TabsLike {
+  async get(): Promise<{ url?: string; title?: string } | undefined> {
+    throw new Error('No tab with id: 7')
+  }
+
+  async update(): Promise<unknown> {
+    throw new Error('No tab with id: 7')
   }
 }
 
@@ -1109,4 +1138,161 @@ test('a page ask that names no tab is answered from its sender (T262)', async ()
   })
   assert.equal(rig.room.leaves, 1, 'the room\'s own tab ended it')
   assert.equal(rig.session.data.has(JOINED_TAB_KEY), false)
+})
+
+/* -------------------------------------------------------------------------- *
+ * T265 / D2: the card names the site the room is watching, and a press grants
+ * and enters it.
+ *
+ * The card cannot read a tab's address itself (T259's report: a browser hides it
+ * until the add-on holds that origin's grant), so the background is where the
+ * page the room is watching becomes a value - the view's `page` - and
+ * `switchSite` is the verb after the card's own ask.
+ * -------------------------------------------------------------------------- */
+
+/** A page the room moved to, on a site the invitation never granted. */
+const WATCHED_PAGE = 'https://player.test:8443/watch?v=7'
+/** What Chrome asks for it: that origin and nothing wider (D2 keeps the port). */
+const WATCHED_SITE = 'https://player.test:8443/*'
+
+test('the view carries the page the room is watching, and the one site it names (T265)', async () => {
+  const rig = tabRig()
+  // The room's page, as a `welcome` or a `pageCommitted` announces it.
+  const event: RoomEvent = { type: 'page', page: WATCHED_PAGE, from: 'welcome' }
+  applyRoomEvent(event)
+  assert.deepEqual(roomView().page, { url: WATCHED_PAGE, title: null }, 'the browser gave no title')
+
+  // The card reads the same page the same way: one origin, one pattern, one name.
+  assert.deepEqual(pageSite(WATCHED_PAGE, 'chrome'), {
+    pattern: WATCHED_SITE,
+    origin: 'https://player.test:8443',
+    site: 'player.test:8443',
+  })
+  // Firefox drops the port, never the origin.
+  assert.deepEqual(pageSite(WATCHED_PAGE, 'firefox'), {
+    pattern: 'https://player.test/*',
+    origin: 'https://player.test',
+    site: 'player.test',
+  })
+  // A page that is not a site is nothing to ask for.
+  assert.equal(pageSite('chrome://newtab', 'chrome'), null)
+  assert.equal(pageSite('not an address', 'chrome'), null)
+
+  // A title reaches the view only when the browser will give one for the tab the
+  // joined tab really is - and the card paints what it is told.
+  rig.sites.request({ origins: [SITE] })
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  const tabs = new RecordingTabs({ 7: WATCHED_PAGE }, { 7: 'Episode 7' })
+  await fillPageTitle(WATCHED_PAGE, tabs)
+  assert.deepEqual(roomView().page, { url: WATCHED_PAGE, title: 'Episode 7' })
+
+  // Leave forgets it: a new room's page is not the last room's (T257's rule).
+  endRoom(rig.local.store)
+  assert.equal(roomView().page, null)
+})
+
+test('a press for the room\'s new site switches that one site on and moves the joined tab only (T265)', async () => {
+  const rig = tabRig()
+  rig.sites.request({ origins: [SITE] })
+  const tabs = new RecordingTabs({ 7: ELSEWHERE, 8: ELSEWHERE })
+  const sent = new Map<number, string>()
+
+  // The join the room's own invitation made: tab 7 is the room's tab, on the old
+  // site - and tab 8 is another tab on the same site, which is never moved.
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+
+  // The card has already asked for the watched page's origin; this is the half
+  // after the grant.
+  rig.sites.request({ origins: [WATCHED_SITE] })
+  const answer = await handleTabRequest(
+    { type: 'switchSite', tabId: 7, url: WATCHED_PAGE },
+    rig.deps,
+    rig.room,
+    null,
+    tabs,
+    sent,
+  )
+  assert.deepEqual(answer, { ok: true, joined: true })
+
+  // One registration, for that one site, and it replaced the invitation's.
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[WATCHED_SITE]])
+  // The joined tab went to the room's page; the other tab did not move.
+  assert.deepEqual(tabs.updated, [{ tabId: 7, url: WATCHED_PAGE }])
+  assert.equal(tabs.here[8], ELSEWHERE)
+  // And the record now carries the site the person granted, so Leave releases
+  // that one rather than the invitation's (T257, T262).
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: WATCHED_SITE })
+  assert.deepEqual(roomView().page, { url: WATCHED_PAGE, title: null })
+
+  // Leave drops exactly the grant the press made.
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+  assert.deepEqual(rig.sites.removed, [WATCHED_SITE])
+})
+
+test('a switch for another tab does nothing but say so (T265)', async () => {
+  const rig = tabRig()
+  rig.sites.request({ origins: [SITE] })
+  const tabs = new RecordingTabs({ 7: ELSEWHERE, 8: ELSEWHERE })
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+
+  // D3: the room belongs to one tab, and a verb naming another is not its to make.
+  const answer = await handleTabRequest(
+    { type: 'switchSite', tabId: 8, url: WATCHED_PAGE },
+    rig.deps,
+    rig.room,
+    null,
+    tabs,
+    new Map(),
+  )
+  assert.deepEqual(answer, { ok: false, joined: false, sentence: NOT_ROOMS_TAB })
+  assert.deepEqual(tabs.updated, [], 'no tab is moved for another tab\'s ask')
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE]], 'and no site is switched on')
+})
+
+test('a registration or a tab the browser refuses is one sentence each (T265)', async () => {
+  // The registration: the site is the browser's, but the add-on cannot switch on.
+  const refuses = tabRig()
+  refuses.sites.request({ origins: [SITE] })
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, refuses.deps, refuses.room)
+  refuses.scripting.refuse = true
+  const tabs = new RecordingTabs({ 7: ELSEWHERE })
+  assert.deepEqual(
+    await handleTabRequest({ type: 'switchSite', tabId: 7, url: WATCHED_PAGE }, refuses.deps, refuses.room, null, tabs, new Map()),
+    { ok: false, sentence: SCRIPT_NOT_REGISTERED },
+  )
+  assert.deepEqual(tabs.updated, [], 'and nothing is moved towards a site with no panel on it')
+
+  // The tab: registered first, because a tab sent to a site the add-on is not on
+  // would load the room's page with no panel - then the press says the tab is gone.
+  const gone = tabRig()
+  gone.sites.request({ origins: [SITE] })
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, gone.deps, gone.room)
+  assert.deepEqual(
+    await handleTabRequest(
+      { type: 'switchSite', tabId: 7, url: WATCHED_PAGE },
+      gone.deps,
+      gone.room,
+      null,
+      new GoneTabs(),
+      new Map(),
+    ),
+    { ok: false, sentence: TAB_GONE },
+  )
+  assert.deepEqual(gone.scripting.registered.map((one) => one.matches), [[WATCHED_SITE]])
+
+  // A page the app cannot canonicalise is not followed at all.
+  assert.deepEqual(
+    await handleTabRequest(
+      { type: 'switchSite', tabId: 7, url: 'not an address' },
+      gone.deps,
+      gone.room,
+      null,
+      new RecordingTabs({ 7: ELSEWHERE }),
+      new Map(),
+    ),
+    { ok: false, sentence: UNFOLLOWABLE_PAGE },
+  )
 })

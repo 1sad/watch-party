@@ -1,5 +1,6 @@
 /**
- * The toolbar card's own page - the shell (T254) and the card itself (T259).
+ * The toolbar card's own page - the shell (T254), the card itself (T259), and
+ * (T265) the row that names the site the room is watching.
  *
  * This is an extension page, not a content script and not a worker, so it is the
  * one add-on entry that may be an ES module: its `<script type="module">` lives in
@@ -36,8 +37,9 @@
  *
  * Log lines stay ASCII (AGENTS.md rule 10).
  */
-import { isViewMessage, ROOM_PORT, type RoomView } from './bridge.ts'
+import { isViewMessage, pageSite, ROOM_PORT, type RoomPage, type RoomView } from './bridge.ts'
 import {
+  hasSite,
   permissionsApi,
   requestSite,
   SITE_NOT_GRANTED,
@@ -94,6 +96,12 @@ export const TAB_IS_ROOMS = 'This tab holds the room.'
 /** The room is joined but nobody has been counted yet. */
 export const WAITING_MEMBERS = 'Waiting for the room'
 
+/** T265: between the row's press and the browser's answer. */
+export const WATCH_STATUS = 'Asking this browser for that site...'
+
+/** T265: the card knows the room is on a page but not which site it is, so there is nothing to ask for. */
+export const NO_PAGE_SITE = 'The add-on could not tell which site the room is watching.'
+
 /** How many people are in the room, in the card's own words. */
 export function memberLine(count: number): string {
   if (count <= 0) return WAITING_MEMBERS
@@ -107,6 +115,36 @@ export function memberLine(count: number): string {
 /** Which face the card shows. */
 export type CardFace = 'invite' | 'joined'
 
+/**
+ * The page the room is watching, as the card shows it (T265, D2).
+ *
+ * `url` and `title` are the background's: the card cannot read a tab's address
+ * itself, because a browser hides a tab's address and its title until the add-on
+ * holds that site's grant - which is exactly the state `covered: false` is about.
+ * `site` is the one name the row says, `pattern` the one origin it asks for, and
+ * `covered` the browser's own answer about the grant the add-on holds now: null
+ * until it has been asked, false when the row should be offered.
+ */
+export interface Watching {
+  url: string
+  title: string | null
+  /** The page's site, as the row names it: its host, with the port Chrome keeps (D2). */
+  site: string
+  /** The one pattern for that origin, in this browser's grammar - one site, never all sites. */
+  pattern: string
+  /** Whether the grant the add-on holds already covers the page, or null until the browser said. */
+  covered: boolean | null
+}
+
+/**
+ * Whether the card offers D2's row: the room is on a site this browser has not
+ * let the add-on into. A covered page offers nothing - there is nothing to ask.
+ */
+export function showsWatchRow(state: CardState): boolean {
+  if (state.face !== 'joined' || state.watching === null) return false
+  return state.watching.covered === false
+}
+
 /** Everything the card draws, as one value: the glue paints it, the tests read it. */
 export interface CardState {
   face: CardFace
@@ -118,6 +156,8 @@ export interface CardState {
   memberCount: number
   /** Whether this tab is the room's tab (D3). */
   joinedTab: boolean
+  /** The page the room is watching (T265), or null before the background has named one. */
+  watching: Watching | null
   /** The one status line. */
   status: string
   /** The one error line, or null - the card is never blank, and never says two things. */
@@ -136,6 +176,7 @@ export function initialCard(): CardState {
     code: null,
     memberCount: 0,
     joinedTab: false,
+    watching: null,
     status: INVITE_STATUS,
     sentence: null,
     busy: false,
@@ -311,6 +352,21 @@ export async function pressLeave(state: CardState, apis: CardApis): Promise<Card
 }
 
 /**
+ * The page a view names, as the card's own value (T265): one origin, one pattern,
+ * one name - and the grant answer kept from the last time it was asked, because
+ * views arrive on every chat line and re-asking the browser there would flicker
+ * the row.
+ */
+function watchingFrom(state: CardState, page: RoomPage | null, family: SiteFamily): Watching | null {
+  if (page === null) return null
+  const site = pageSite(page.url, family)
+  if (site === null) return null
+  const known = state.watching
+  const covered = known !== null && known.pattern === site.pattern ? known.covered : null
+  return { url: page.url, title: page.title, site: site.site, pattern: site.pattern, covered }
+}
+
+/**
  * The background's view, as the card's state (T257's port, the same one the
  * panel reads).
  *
@@ -320,20 +376,95 @@ export async function pressLeave(state: CardState, apis: CardApis): Promise<Card
  * the first `seated`: it is not a reason to take the room away from the person
  * who just pressed Join, and it is not a reason to wipe the sentence a refused
  * grant has just written either.
+ *
+ * T265: the page the room is watching rides in the same view, and `family` says
+ * which grammar its one pattern is written in - the card's own, because the row
+ * is the card's.
  */
-export function cardFromView(state: CardState, view: RoomView): CardState {
+export function cardFromView(state: CardState, view: RoomView, family: SiteFamily = 'chrome'): CardState {
   const sentence = typeof view.sentence === 'string' ? view.sentence : null
   if (!view.joined) {
     if (sentence === null) return state
-    return { ...state, face: 'invite', joinedTab: false, code: null, memberCount: 0, sentence }
+    return {
+      ...state,
+      face: 'invite',
+      joinedTab: false,
+      code: null,
+      memberCount: 0,
+      watching: null,
+      sentence,
+    }
   }
   return {
     ...state,
     face: 'joined',
     code: typeof view.code === 'string' ? view.code : state.code,
     memberCount: typeof view.memberCount === 'number' ? view.memberCount : 0,
+    watching: watchingFrom(state, view.page, family),
     status: JOINED_STATUS,
     sentence,
+  }
+}
+
+/**
+ * Ask the browser whether the grant the add-on holds already covers the page the
+ * room is on (T265, D2), through T256's own `contains` wrapper. A browser that
+ * cannot answer reads as "not covered": the row is the way to ask, and the press
+ * says why when there is nothing to ask with.
+ */
+export async function settleWatching(state: CardState, apis: CardApis): Promise<CardState> {
+  const watching = state.watching
+  if (watching === null || watching.covered !== null) return state
+  const answer = await hasSite(apis.permissions, watching.pattern)
+  return { ...state, watching: { ...watching, covered: answer.kind === 'held' } }
+}
+
+/**
+ * The row's press (T265, D2), in the one order that works:
+ *
+ *   1. this card's tab, because every verb names one (D3)
+ *   2. the browser is asked for that page's one origin - `permission.ts`'s ask,
+ *      never a second copy, and one pattern rather than all sites
+ *   3. only after the grant: the background switches the add-on on for that site
+ *      and takes the joined tab there - the tab, and no other
+ *
+ * A refused grant changes nothing about the room: this tab is still the room's
+ * tab, the row is still offered, and the refusal is one sentence. A grant that
+ * the background could not act on - a registration the browser refused, a tab it
+ * cannot find - is that background's own sentence, and the row goes because the
+ * site is the browser's now.
+ */
+export async function pressWatch(state: CardState, apis: CardApis): Promise<CardState> {
+  if (state.busy) return state
+  const watching = state.watching
+  if (watching === null) return { ...state, sentence: NO_PAGE_SITE }
+  // The row is drawn only for a site the add-on may not enter yet; a press for one
+  // it already holds has nothing to ask for.
+  if (watching.covered === true) return state
+
+  const tabId = state.tabId ?? (await tabIdOf(apis))
+  if (tabId === null) return { ...state, sentence: NO_TAB }
+
+  // Step 2: exactly that origin, asked by the card because only an extension page
+  // may ask (D4), and by `permission.ts` so the grammar has one home.
+  const answer = await requestSite(apis.permissions, watching.pattern)
+  if (answer.kind !== 'granted') {
+    const sentence =
+      answer.kind === 'denied' || answer.kind === 'refused' ? answer.sentence : SITE_NOT_GRANTED
+    return { ...state, tabId, sentence, watching: { ...watching, covered: false } }
+  }
+
+  // Step 3: the grant is the browser's; the registration and the move are the
+  // background's, and it moves the joined tab only.
+  const asked = await askWorker(apis, { type: 'switchSite', tabId, url: watching.url })
+  if (asked === null) return { ...state, tabId, sentence: NO_ANSWER, watching: { ...watching, covered: true } }
+  const sentence = typeof asked.sentence === 'string' ? asked.sentence : null
+  return {
+    ...state,
+    tabId,
+    status: JOINED_STATUS,
+    sentence: asked.ok === true ? sentence : sentence ?? NO_ANSWER,
+    watching: { ...watching, covered: true },
   }
 }
 
@@ -409,7 +540,7 @@ function setShown(doc: Document, id: string, shown: boolean): void {
   if (element !== null) element.hidden = !shown
 }
 
-/** The card, as the markup draws it: two faces, one status line, one error line. */
+/** The card, as the markup draws it: two faces, one status line, one error line, and (T265) the page the room is on. */
 export function paintCard(doc: Document, state: CardState): void {
   setText(doc, 'version', versionLine(version))
   setShown(doc, 'invite', state.face === 'invite')
@@ -419,16 +550,27 @@ export function paintCard(doc: Document, state: CardState): void {
   setText(doc, 'room-members', state.face === 'joined' ? memberLine(state.memberCount) : '')
   setText(doc, 'room-tab', state.face === 'joined' && state.joinedTab ? TAB_IS_ROOMS : '')
   setShown(doc, 'room-tab', state.face === 'joined' && state.joinedTab)
+
+  // T265: the page the room is watching, and the one row that offers its site.
+  const watching = state.face === 'joined' ? state.watching : null
+  const title = watching === null ? null : watching.title
+  setText(doc, 'room-title', title ?? '')
+  setShown(doc, 'room-title', title !== null && title !== '')
+  setText(doc, 'room-page', watching === null ? '' : watching.url)
+  setShown(doc, 'room-page', watching !== null)
+  setText(doc, 'watch-site', watching === null ? '' : `Watch on ${watching.site}`)
+  setShown(doc, 'watch-site', showsWatchRow(state))
+
   setText(doc, 'error', state.sentence ?? '')
   setShown(doc, 'error', state.sentence !== null)
 
   const invitation = doc.getElementById('invitation') as HTMLInputElement | null
   if (invitation !== null && invitation.value !== state.invitation) invitation.value = state.invitation
   const sendable = !state.busy
-  const join = doc.getElementById('join') as HTMLButtonElement | null
-  if (join !== null) join.disabled = !sendable
-  const leave = doc.getElementById('leave') as HTMLButtonElement | null
-  if (leave !== null) leave.disabled = !sendable
+  for (const id of ['join', 'leave', 'watch-site']) {
+    const button = doc.getElementById(id) as HTMLButtonElement | null
+    if (button !== null) button.disabled = !sendable
+  }
 }
 
 /**
@@ -457,7 +599,16 @@ function openCard(): void {
   // code, who is in it, and the one sentence when the room is gone.
   const port = browser?.runtime?.connect?.({ name: ROOM_PORT }) ?? null
   port?.onMessage?.addListener((message: unknown) => {
-    if (isViewMessage(message)) show(cardFromView(state, message.view))
+    if (!isViewMessage(message)) return
+    const painted = cardFromView(state, message.view, apis.family)
+    show(painted)
+    // T265: whether the held grant already covers the page the room is on is the
+    // browser's answer, so the row is settled after the view is painted - and only
+    // if the view that named that page is still the one on screen.
+    void settleWatching(painted, apis).then((settled) => {
+      if (settled === painted || state.watching !== painted.watching) return
+      show({ ...state, watching: settled.watching })
+    })
   })
 
   const invitation = document.getElementById('invitation') as HTMLInputElement | null
@@ -473,6 +624,10 @@ function openCard(): void {
   const leave = document.getElementById('leave')
   leave?.addEventListener('click', () => {
     void press((from) => pressLeave(from, apis), null)
+  })
+  const watch = document.getElementById('watch-site')
+  watch?.addEventListener('click', () => {
+    void press((from) => pressWatch(from, apis), WATCH_STATUS)
   })
 
   paintCard(document, state)
