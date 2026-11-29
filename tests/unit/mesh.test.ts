@@ -349,6 +349,54 @@ test('T247b: the app the room superseded is dialled by this side, and again unti
   mesh.close()
 })
 
+test('T247c: one line per telling says why it did or did not dial', async () => {
+  const lines: string[] = []
+  const opened: FakeSocket[] = []
+  const mesh = createMesh({
+    code: () => 'ROOM01',
+    address: () => '127.0.0.1:6002',
+    open: (url) => {
+      const socket = new FakeSocket(url)
+      opened.push(socket)
+      return socket
+    },
+    pingMs: 40,
+    silenceMs: 60,
+    log: (line) => lines.push(line),
+  })
+  const tellLines = (): string[] => lines.filter((line) => line.startsWith('[mesh] tell'))
+
+  // The pair's own rule would have the peer dial this side, and there is no
+  // link: the telling dials anyway, and says so before it does (T247c - this is
+  // the line T247b's live run did not have, which hid a dial that never opened).
+  mesh.tell('127.0.0.1:6001')
+  assert.deepEqual(opened.map((socket) => socket.url), ['ws://127.0.0.1:6001/'])
+  assert.deepEqual(tellLines(), [
+    '[mesh] tell addr=127.0.0.1:6001 own=127.0.0.1:6002 linked=no told=yes via=tell why=dial',
+  ])
+
+  // The peer answers, so it is a live end with this node's hello already on it:
+  // a second link to the same address is one the pair does not allow, so the
+  // telling dials nothing and the line names the gate that closed (`linked`).
+  opened[0]?.emit('open')
+  opened[0]?.emit('message', JSON.stringify({ type: 'ping', t0: 1 }))
+  mesh.tell('127.0.0.1:6001')
+  assert.equal(opened.length, 1, 'a live peer holds one link, and a telling dials no second')
+  assert.equal(
+    tellLines().at(-1),
+    '[mesh] tell addr=127.0.0.1:6001 own=127.0.0.1:6002 linked=yes told=yes via=tell why=linked',
+  )
+
+  // The peer went quiet past the silence rung, so the link is gone and the
+  // sweep's own retry dials the address again - as a `retry`, not a new telling.
+  await sleep(140)
+  const retried = tellLines().filter((line) => line.includes('via=retry'))
+  assert.ok(retried.length >= 1, 'the sweep retries a telling the room has not heard answered')
+  assert.match(retried[0] ?? '', /linked=no .* via=retry why=dial$/)
+  assert.ok(opened.length > 1, 'the retry dials a fresh link')
+  mesh.close()
+})
+
 test('T247b: a refused dial is no answer, and the room\'s own list takes the address back', async () => {
   const opened: FakeSocket[] = []
   const mesh = createMesh({

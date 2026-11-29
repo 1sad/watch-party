@@ -301,15 +301,40 @@ export function createMesh(options: MeshOptions): Mesh {
     })
   }
 
-  /** Dial this peer if the pair's rule makes this node the dialling side. */
-  const ensure = (address: string, told = false): void => {
+  /**
+   * Dial this peer if the pair's rule makes this node the dialling side.
+   *
+   * `via` names the telling this call is making, if any (`tell()` itself, or the
+   * sweep's retry loop): a telling is dialled whichever side the pair's rule
+   * names, because the app the room left behind may hold the newer room and, if
+   * the rule would have it dial us, it is frozen and cannot (T247b).
+   */
+  const ensure = (address: string, via: 'tell' | 'retry' | null = null): void => {
     const own = ownAddress()
-    if (own === null || address === own) return
-    if (links.has(address)) return
-    // T247b: an address this node must reach is dialled whichever side the pair's
-    // rule names - the app the room left behind may hold the newer room, and if
-    // the rule would have it dial us, it is frozen and cannot.
-    if (!told && !dialsFrom(own, address)) return
+    const link = links.get(address)
+    // T247c: one ASCII line per telling, **before** it decides (AGENTS.md rule
+    // 10). T247b's live run showed a promotion and then no dial at all, and
+    // nothing in the log said which of these gates had closed.
+    const why =
+      own === null
+        ? 'no-own'
+        : address === own
+          ? 'self'
+          : link?.open === true
+            ? 'linked'
+            : link !== undefined
+              ? 'pending'
+              : via === null && !dialsFrom(own, address)
+                ? 'not-mine'
+                : 'dial'
+    if (via !== null) {
+      log(
+        `[mesh] tell addr=${address} own=${own ?? 'none'} ` +
+          `linked=${link === undefined ? 'no' : 'yes'} told=${tells.has(address) ? 'yes' : 'no'} ` +
+          `via=${via} why=${why}`,
+      )
+    }
+    if (why !== 'dial') return
     dial(address)
   }
 
@@ -382,7 +407,7 @@ export function createMesh(options: MeshOptions): Mesh {
     for (const address of [...tells]) {
       if (at - (toldAt.get(address) ?? 0) < silenceMs) continue
       toldAt.set(address, at)
-      ensure(address, true)
+      ensure(address, 'retry')
     }
   }
 
@@ -397,7 +422,7 @@ export function createMesh(options: MeshOptions): Mesh {
       if (parseDialAddress(address) === null) return
       tells.add(address)
       toldAt.set(address, now())
-      ensure(address, true)
+      ensure(address, 'tell')
     },
 
     accept(address, reply) {
