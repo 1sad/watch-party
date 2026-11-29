@@ -86,6 +86,13 @@
  * arrives meanwhile is counted, not lost). A page that fullscreens the top
  * document's own element is the top document's claim, so nothing moves - that
  * is the fixture's old behaviour, unchanged.
+ *
+ * T264 makes one document's half idempotent: Join, Leave, Join again in the same
+ * tab injects this script a second time, and the second boot reads the marks T258
+ * writes (`bootStep`). A live boot means nothing is added - the panel, the key
+ * listeners, the port and the poll are already there - a live boot whose panel a
+ * page took away draws that panel again and nothing else, and Leave deletes the
+ * marks so the next join starts clean.
  */
 import { electFilm, type ElectedFilm, type FrameVideos, type FrameVideo } from './election.ts'
 import {
@@ -1841,6 +1848,53 @@ export function leaveDocument(panel: { destroy(): void } | null, root: Document 
   for (const mark of PANEL_MARKS) delete dataset[mark]
 }
 
+/**
+ * What one boot of the page half finds in the document it lands in (T264).
+ *
+ * The marks are T258's: they live in `documentElement.dataset`, so they last
+ * exactly as long as this document and go with it on a reload. `root` stands in
+ * for the document so a unit case can count boots with a fake one (D2).
+ */
+export interface BootSite {
+  /** The document this boot lands in: its element carries T258's marks. */
+  root: { documentElement: { dataset: Record<string, string | undefined> } | null }
+  /** Whether the document still holds a panel host. */
+  hasPanel: boolean
+  /** Whether this document is the top one: only the top document draws the tab's panel. */
+  top: boolean
+}
+
+/** What one boot does, given what is already in the document (T264). */
+export type BootStep = 'fresh' | 'panel' | 'rejoin'
+
+/**
+ * Whether this document already holds a live boot of this script (T264).
+ *
+ * `wpAddon` is the mark `boot` writes and `leaveDocument` takes away, so its
+ * presence is exactly "a boot is live in this document": a reload loses the
+ * whole `dataset` with the element, and Leave deletes every mark. With that mark
+ * present, a top document whose panel host a page has taken away is a boot that
+ * has lost its face - it draws one and adds nothing else - while every other
+ * document already has everything a second boot would add (the key guard, the
+ * key listeners, the port, the poll, the film's election), so it does nothing.
+ */
+export function bootStep(site: BootSite): BootStep {
+  const marks = site.root.documentElement?.dataset
+  if (marks === undefined || marks.wpAddon === undefined) return 'fresh'
+  if (site.top && !site.hasPanel) return 'panel'
+  return 'rejoin'
+}
+
+/** What this page's own document says (T264). Outside a page there are no marks. */
+export function pageBootSite(): BootSite {
+  if (typeof document === 'undefined') return { root: { documentElement: null }, hasPanel: false, top: false }
+  return {
+    root: document,
+    hasPanel: existingPanel() !== null,
+    top: typeof window === 'undefined' ? false : isTopFrame(),
+  }
+}
+
 /** The bits of a `chrome.runtime.Port` this file uses. */
 type ChromePort = {
   postMessage(message: unknown): void
@@ -2281,7 +2335,13 @@ export function run(): void {
   // Every frame, not only the top one (T223): the panel can be drawn in a
   // cross-origin player frame, and the guard has to be registered before that
   // frame's own scripts, which run after this one at `document_start`.
-  installPanelKeyGuard()
+  //
+  // T264: unless this document already holds a live boot of this script. A
+  // second injection of the same bundle then installs no second key guard (the
+  // first boot's is on the window, and `keys.ts` answering twice would be two
+  // listeners per key), and `beginFrame` adds nothing else. A fresh page, and a
+  // live boot whose panel a page took away, still get a guard.
+  if (bootStep(pageBootSite()) !== 'rejoin') installPanelKeyGuard()
   whenDocumentElement(() => {
     void beginFrame()
   })
@@ -2295,19 +2355,47 @@ export function run(): void {
  *
  * `begin` is `start` in the page and a one-call stand-in in a unit case; the
  * answer is whether this document began anything at all.
+ *
+ * T264: a document that already holds a live boot of this script is answered
+ * without a second boot - Join, Leave, Join is one document, one panel, one set
+ * of key listeners, one port and one poll. The marks are written before `begin`
+ * so a boot that throws still leaves the fact that it started, and `Leave` (T258)
+ * clears them so the join after it is a fresh one.
  */
 export async function beginFrame(
   runtime: ChromeRuntime | null = chromeRuntime(),
-  begin: () => void = start,
+  begin: (step: BootStep) => void = start,
+  site: BootSite | null = null,
 ): Promise<boolean> {
   if (!(await askJoinedTab(runtime))) return false
-  begin()
+  const where = site ?? pageBootSite()
+  const step = bootStep(where)
+  // Nothing is added to a document that has a live boot: no guard, no listener,
+  // no port, no poll, no panel - it already holds them.
+  if (step === 'rejoin') return false
+  const element = where.root.documentElement
+  if (element !== null) element.dataset.wpAddon = version
+  begin(step)
   return true
 }
 
-function start(): void {
+function start(step: BootStep = 'fresh'): void {
+  if (step === 'rejoin') return
   boot()
   const top = isTopFrame()
+  if (step === 'panel') {
+    // T264: the mark says a boot is live here but the panel is gone - a page took
+    // the host away. Draw one again, painted over its own port, and add nothing
+    // else: the live boot still owns the poll, the listeners, the election and
+    // the fullscreen claim, so a second of each would be the very doubling this
+    // ticket removes.
+    currentPanel = new Panel()
+    // T211b: the guard this boot installed (a repair is not a `rejoin`, so `run`
+    // put one on the window) answers for this panel from now on.
+    guardPanel = currentPanel
+    connectRoom({ panel: () => currentPanel, sender: null, obey: null })
+    return
+  }
   const reporter = top ? new FilmReporter() : null
   // Every frame has one: the elected film is only ever in one of them, and the
   // top frame is what says which (`ELECTED_KIND`).

@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 
 import { RoomClient, type AddonStore, type RoomEvent, type SocketLike, type Timers } from '../../extension/src/room.ts'
 import { GateAnswer } from '../../extension/src/bridge.ts'
-import { askJoinedTab, beginFrame, JOINED_TAB_ASK, joinedAnswer, type ChromeRuntime } from '../../extension/src/content.ts'
+import { askJoinedTab, beginFrame, bootStep, JOINED_TAB_ASK, joinedAnswer, leaveDocument, version, type BootSite, type BootStep, type ChromeRuntime } from '../../extension/src/content.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
 import { GATE_DEADLINE_MS } from '../../src/shared/timing.ts'
 
@@ -320,4 +320,73 @@ test('a frame whose tab is the room\'s begins its half, once (T258)', async () =
   }), true)
   assert.equal(began, 1, 'the joined tab\'s half is what runs')
   assert.equal(chrome.asked.length, 1)
+})
+
+/**
+ * T264: joining twice in one document boots the page half once.
+ *
+ * T261 injects the content script into the joined tab's current document, so a
+ * person who presses Join, Leave, Join again in one tab runs this script twice in
+ * one document. The second boot reads the marks T258 leaves (`bootStep`): with a
+ * live boot in the document it begins nothing, because the panel, the key
+ * listeners (installed by `run` only while the step is not `rejoin`), the port
+ * and the poll are already there - so counting boots is counting all four. The
+ * fake document below is a `dataset` and the count of panel hosts a boot would
+ * find, and the stand-in `begin` draws the tab's panel, as the real `start` does.
+ */
+test('Join, Leave, Join again in one document boots once, and the join after Leave is fresh (T264)', async () => {
+  const dataset: Record<string, string | undefined> = {}
+  const site: BootSite = { root: { documentElement: { dataset } }, hasPanel: false, top: true }
+  const chrome = fakeChrome(async () => ({ ok: true, joined: true }))
+  const steps: BootStep[] = []
+  const begin = (step: BootStep): void => {
+    steps.push(step)
+    // What `start` does for the top document: the tab's one panel host.
+    site.hasPanel = true
+  }
+
+  // Join: the joined tab's document begins.
+  assert.equal(await beginFrame(chrome.runtime, begin, site), true)
+  assert.deepEqual(steps, ['fresh'], 'the first join boots the page half')
+  assert.equal(dataset.wpAddon, version, 'and leaves the mark a later boot reads')
+
+  // Join again, no Leave: this is the fault - a second boot of content.ts in one
+  // document, doubling the guard, the port, the poll and the election.
+  assert.equal(await beginFrame(chrome.runtime, begin, site), false, 'the second boot began nothing')
+  assert.deepEqual(steps, ['fresh'], 'one panel, one set of key listeners, one port, one poll')
+  assert.equal(chrome.connects, 0, 'and no second port was opened')
+
+  // The mark is live and the panel is gone: a page took the host away. The boot
+  // draws one again rather than leaving the document with no panel - and adds
+  // nothing else, because the live boot still owns the rest.
+  site.hasPanel = false
+  assert.equal(await beginFrame(chrome.runtime, begin, site), true)
+  assert.deepEqual(steps, ['fresh', 'panel'], 'the panel is rebuilt, not the whole half')
+
+  // Leave (T258): R62 takes the panel and every mark away.
+  site.hasPanel = true
+  leaveDocument({ destroy: (): void => {} }, site.root as unknown as Document)
+  assert.equal(dataset.wpAddon, undefined, 'Leave clears the mark')
+  assert.equal(bootStep(site), 'fresh', 'so this document holds no live boot any more')
+
+  // Join again after Leave: a fresh boot, because there is nothing left to rejoin.
+  assert.equal(await beginFrame(chrome.runtime, begin, site), true)
+  assert.deepEqual(steps, ['fresh', 'panel', 'fresh'], 'the join after Leave starts clean')
+})
+
+test('a frame that never draws the tab\'s panel needs no repair: a live mark is the whole answer (T264)', () => {
+  const dataset: Record<string, string | undefined> = { wpAddon: '0.8.0' }
+  const root = { documentElement: { dataset } }
+
+  // The top document: a live boot with no panel host is the one repair case.
+  assert.equal(bootStep({ root, hasPanel: true, top: true }), 'rejoin')
+  assert.equal(bootStep({ root, hasPanel: false, top: true }), 'panel')
+
+  // Every other frame draws no panel of the tab's, so a missing one is not a fault.
+  assert.equal(bootStep({ root, hasPanel: false, top: false }), 'rejoin')
+  assert.equal(bootStep({ root, hasPanel: true, top: false }), 'rejoin')
+
+  // And no mark at all is a fresh page, whatever the panel count says.
+  assert.equal(bootStep({ root: { documentElement: { dataset: {} } }, hasPanel: false, top: true }), 'fresh')
+  assert.equal(bootStep({ root: { documentElement: null }, hasPanel: true, top: true }), 'fresh')
 })
