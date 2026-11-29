@@ -290,6 +290,24 @@ export function joinRoom(
       existing.status = member.status
       existing.lastSeen = member.lastSeen
       existing.transport = member.transport
+      // T248 / §14 row 5, R33, ADR-016 ("the old host never reclaims"): the
+      // owner's control is the room's first grant, made because the room was
+      // that seat's (ADR-030). When the authority has moved to another seat the
+      // room is not its own any more, so the returning seat keeps its row and
+      // its name and loses only the grant it drew from being the owner - it is
+      // an ordinary member, and its presses are refused like anyone else's. The
+      // room that never moved authority is untouched: there the authority seat
+      // is this one, and nothing is withdrawn.
+      if (
+        room.owner === member.id &&
+        room.authority.memberId !== '' &&
+        room.authority.memberId !== member.id
+      ) {
+        setControllers(
+          room,
+          room.controllers.filter((id) => id !== member.id),
+        )
+      }
       room.revision += 1
       // T02 / ADR-061: a room started from a replica never held this proof and
       // so cannot quote one back; the member keeps the secret it just proved.

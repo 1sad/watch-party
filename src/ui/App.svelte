@@ -1180,6 +1180,19 @@
       // T03 / §4.4: the snapshot names the host too, so a window that reconnects
       // during a transfer reads who has the room from the same frame as the film.
       authorityMemberId = frame.room.authority.memberId
+      // T248 / §14 row 5, R33: a window that held this room and lands in it
+      // again under another seat is an ordinary member - the room keeps its row,
+      // its name and its seat, and its presses are refused - and it says §14's
+      // one line rather than letting the join quietly re-seat it as if nothing
+      // had happened. The room's own snapshot names both facts: the owner is the
+      // seat that would hold the room (ADR-016: the owner never moves), and the
+      // authority is who holds it now. A room whose authority is its owner has
+      // not moved and says nothing.
+      if (roomOwner !== null && roomOwner === selfId && authorityMemberId !== selfId) {
+        notice('authority', 'Someone else has the room', {
+          until: performance.now() + AUTHORITY_NOTICE_MS,
+        })
+      }
       // §4.2 + invariant 9: the snapshot also says which file; a window landing
       // here plays it and realigns below, so a late joiner or a reload arrives
       // where the room is (T9a3).
@@ -1431,16 +1444,29 @@
       // T03 / `spec.md` §4.4 rule 2, ADR-033: the room has a new host. One line,
       // and nothing else moves - the player is not reloaded or remounted, and
       // the film's position keeps advancing across the transfer.
+      //
+      // T248 / §14 row 5: the frame that names the same holder this window
+      // already knows is not news, so it says nothing. That is how the line
+      // stays said **once** in the old host's window: it reads §14's sentence
+      // when the room goes, and the frame that repeats the new holder on its
+      // re-dial does not replace it with "X has the room now". The room's own
+      // snapshot says whether this seat is the one the room used to be its own.
+      const known = frame.memberId === authorityMemberId
+      const wasOurs = roomOwner !== null && roomOwner === selfId
       epoch = frame.epoch
       authorityMemberId = frame.memberId
       const host = members.find((member) => member.id === frame.memberId)
-      notice(
-        'authority',
-        frame.memberId === selfId
-          ? 'You have the room now'
-          : `${host?.displayName ?? 'Another window'} has the room now`,
-        { until: performance.now() + AUTHORITY_NOTICE_MS },
-      )
+      if (!known) {
+        notice(
+          'authority',
+          frame.memberId === selfId
+            ? 'You have the room now'
+            : wasOurs
+              ? 'Someone else has the room'
+              : `${host?.displayName ?? 'Another window'} has the room now`,
+          { until: performance.now() + AUTHORITY_NOTICE_MS },
+        )
+      }
     } else if (frame.type === 'roomOver') {
       // T98 / §14: the room's own last word, and the only thing that may end a
       // room. The sidecar closes every socket straight after this frame, so the

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import { isRoomCode, newRoomCode, ROOM_CODE_ALPHABET, ROOM_CODE_LENGTH } from '../../src/shared/room.ts'
 import {
+  applyCommand,
   createRoom,
   discardRoom,
   joinRoom,
@@ -206,4 +207,56 @@ test('T245: the roster row and the snapshot list never disagree about a seat', (
     )
   }
   assert.deepEqual(holdersInRoster(room), ['bea'], 'a grant that replaced the owner moved the whole answer')
+})
+
+/**
+ * T248 / §14 rows 3 and 5, R33, ADR-016 ("the old host never reclaims"): a room
+ * belongs to whoever holds it now. A host that comes back to a room a successor
+ * took keeps its row and its name, and is an ordinary member: its press is
+ * refused `not_controller` like any other member's, and the seats the frames
+ * carry name only the room's new holder. A room whose authority never moved is
+ * unchanged - its owner is still the owner, control and all.
+ */
+test('T248 / §14 row 5: a returned host is an ordinary member with no control', () => {
+  // 1. The room that never moved. The owner's grant is the owner's: made when its
+  //    seat arrives, and not re-made (ADR-030, ADR-033 rule 1) on a re-seat.
+  const unmoved = createRoom('STAY01')
+  const ada = joinRoom(unmoved, seated('ada', 1), { isLocal: true })
+  assert.equal(ada.ok, true)
+  if (!ada.ok) return
+  assert.deepEqual(snapshot(unmoved).controllers, ['ada'], 'the owner holds the room it started')
+  joinRoom(unmoved, seated('ada', 9), { isLocal: true, proof: ada.proof })
+  assert.deepEqual(snapshot(unmoved).controllers, ['ada'], 'a return to its own room keeps the grant')
+  assert.equal(unmoved.members.get('ada')?.joinedAt, 1, 'and the row is the row it left')
+  assert.equal(applyCommand(unmoved, 'ada', { type: 'pause', position: 3 }).ok, true)
+
+  // 2. The room that moved. §4.4 rule 2's promotion is the epoch going up, the
+  //    successor taking the authority, and the room's own holders gaining it -
+  //    the replica it was restored from still holds the grant the old owner's
+  //    join made (`promote()` adds the new host, it withdraws nothing).
+  const moved = createRoom('MOVED1')
+  const old = joinRoom(moved, seated('ada', 1), { isLocal: true })
+  assert.equal(old.ok, true)
+  if (!old.ok) return
+  joinRoom(moved, seated('bea', 2), { isLocal: false })
+  moved.authority = { memberId: 'bea', epoch: 1 }
+  assert.equal(setControllers(moved, [old.member.id, 'bea']), true, 'control travels with the room')
+
+  // 3. The old host restarts on its profile: same id, same proof, same row - and
+  //    the room it lands in is somebody else's.
+  const back = joinRoom(moved, seated('ada', 9), { isLocal: true, proof: old.proof })
+  assert.equal(back.ok, true)
+  if (!back.ok) return
+  assert.equal(back.seatClaimRefused, false, 'the proof re-seats it: this is its seat, not a new one')
+  assert.equal(back.member.id, 'ada', 'it keeps its seat')
+  assert.equal(back.member.name, 'ada', 'and its name')
+  assert.equal(moved.members.get('ada')?.joinedAt, 1, 'the roster row is the one it left')
+  assert.deepEqual(snapshot(moved).controllers, ['bea'], 'the room names only the seat that holds it')
+  assert.deepEqual(holdersInRoster(moved), ['bea'], 'and so does the roster every window reads')
+
+  // 4. Its presses are refused the way any member's are (R33); the seat that
+  //    holds the room applies the same one.
+  const refused = applyCommand(moved, back.member.id, { type: 'pause', position: 3 })
+  assert.deepEqual(refused, { ok: false, code: 'not_controller' })
+  assert.equal(applyCommand(moved, 'bea', { type: 'pause', position: 3 }).ok, true)
 })
