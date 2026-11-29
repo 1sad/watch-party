@@ -2008,3 +2008,26 @@ does not know), but it is a node's frame travelling on a page's socket, and narr
 node links themselves. E7's cross-network half (three machines, three networks) is the owner's check; one
 machine can rehearse the kill.
 
+
+## ADR-062 - A member's own layout choice is kept in a cookie on the app's host
+
+**Decision.** The one per-person choice the page makes about the room's shape - the chat **column** or **cinema**
+(R28) - is kept in a cookie on the app's own host, beside the seat cookie ADR-053 already sets (`wp_member`), under
+its own name `wp_layout`. The page reads it at boot and writes it when the person presses the toggle. Nothing about
+it is sent to the room: not a frame, not a member row, not chat (R34's rule applies to a personal choice wherever it
+is kept).
+
+**Why.** The page is served on `127.0.0.1:<port>` and the sidecar asks the system for a free port each run, so any
+origin-scoped store is gone at the next start - ADR-053 measured this for the seat. A cookie is keyed on the host, not
+on host and port, so it is the one store the page can set that survives a run. R28's "remembered per member" is that.
+
+**Rejected.** (a) `localStorage` - dies with the port, measured (ADR-053). (b) A member-row setting on the authority,
+or a frame - the layout is not the room's business, and the row is gone when the evening is; the offset is kept there
+because the authority acts on it, and this is not. (c) The host's placement file - the app view would have to ask the
+host for a page preference, and a browser guest (R52) has no host file, so the same page could not serve both.
+
+**Cost.** One more plain-text cookie on that host, at the same trust the room's plain HTTP already assumes (ADR-023);
+two people sharing one Windows account share a choice, exactly as they share a seat. A cookie the browser refuses
+leaves the column, the default.
+
+**Amends.** Nothing. It is ADR-053's argument, applied to a preference rather than an identity.
