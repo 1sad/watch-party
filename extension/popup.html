@@ -1,0 +1,44 @@
+<!doctype html>
+<!--
+  The toolbar card's own page (T254). It is an extension page, so its one script is
+  `popup.js`, named here with a relative source rather than written inline: an
+  extension page's CSP refuses inline script without saying so (the panel's lesson,
+  T207), and the refusal is silent. The build copies this file beside `popup.js` in
+  both `extension/dist/` folders.
+
+  The page holds no version number of its own - the one line it shows is written by
+  `popup.js` from the build's define, so the card, the manifest and the app carry one
+  number (D1, D2). T259 paints the card itself: the invitation box, Join, Leave.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Watch Party</title>
+    <style>
+      :root {
+        color-scheme: dark light;
+      }
+      body {
+        margin: 0;
+        padding: 12px;
+        min-width: 240px;
+        font: 13px/1.4 system-ui, sans-serif;
+      }
+      h1 {
+        margin: 0 0 4px;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      #version {
+        margin: 0;
+        opacity: 0.7;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Watch Party</h1>
+    <p id="version"></p>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

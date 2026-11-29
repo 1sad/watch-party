@@ -15,7 +15,7 @@
 # The version is package.json's - the same number scripts/build-addon.mjs stamps into both manifests and
 # both bundles, so the zip, the manifest a browser reads and the app are one number.
 #
-# It refuses, one line on stderr and exit 2, when a bundle folder or one of its three files is missing
+# It refuses, one line on stderr and exit 2, when a bundle folder or one of its five files is missing
 # (run `npm run addon` first) and when docs/install-addon.md is missing.
 #
 # The zips are written entry by entry through System.IO.Compression, with '/'-separated names, rather than
@@ -24,7 +24,7 @@
 # the API Compress-Archive itself wraps (AGENTS.md rule 5 is untouched).
 #
 # Every zip's own entry list is read back from the finished file and printed beside its size, so "the
-# three files sit at the root of the zip" is measured rather than assumed.
+# five files sit at the root of the zip" is measured rather than assumed.
 #
 # It signs nothing, uploads nothing and attaches nothing: the Mozilla account is the owner's and the
 # release is the owner's call (D14, AGENTS.md rule 11). The last line it prints says so.
@@ -55,8 +55,9 @@ try { $version = (Get-Content -Raw -LiteralPath (Join-Path $root 'package.json')
 catch { Stop-WithLine "package.json is not readable JSON - nothing packaged" }
 if ([string]::IsNullOrWhiteSpace($version)) { Stop-WithLine "package.json carries no version - nothing packaged" }
 
-# The three files each bundle must hold, and the two bundles.
-$files = @('manifest.json', 'content.js', 'background.js')
+# The five files each bundle must hold - the toolbar card's page and its script are two of them
+# (T254) - and the two bundles.
+$files = @('manifest.json', 'content.js', 'background.js', 'popup.html', 'popup.js')
 $bundles = @(
   @{ browser = 'chrome'; folder = 'extension\dist\chrome' },
   @{ browser = 'firefox'; folder = 'extension\dist\firefox' }
