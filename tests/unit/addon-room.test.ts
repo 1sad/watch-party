@@ -51,6 +51,9 @@ import {
   leaveHeldSentence,
   NO_TAB_SENTENCE,
   NOT_ROOMS_TAB,
+  PENDING_FILM_KEY,
+  pendingFilmOf,
+  ROOM_PAGE_READ_MS,
   roomView,
   SCRIPT_NOT_INJECTED,
   SCRIPT_NOT_REGISTERED,
@@ -1220,8 +1223,9 @@ test('a press for the room\'s new site switches that one site on and moves the j
   )
   assert.deepEqual(answer, { ok: true, joined: true })
 
-  // One registration, for that one site, and it replaced the invitation's.
-  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[WATCHED_SITE]])
+  // One registration, and it carries both origins the join holds (T272): the
+  // invitation's own stays registered, rather than being replaced by the newest.
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]])
   // The joined tab went to the room's page; the other tab did not move.
   assert.deepEqual(tabs.updated, [{ tabId: 7, url: WATCHED_PAGE }])
   assert.equal(tabs.here[8], ELSEWHERE)
@@ -1287,7 +1291,7 @@ test('a registration or a tab the browser refuses is one sentence each (T265)', 
     ),
     { ok: false, sentence: TAB_GONE },
   )
-  assert.deepEqual(gone.scripting.registered.map((one) => one.matches), [[WATCHED_SITE]])
+  assert.deepEqual(gone.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]])
 
   // A page the app cannot canonicalise is not followed at all.
   assert.deepEqual(
@@ -1424,4 +1428,166 @@ test('a page cannot end a room no record names, and the card\'s leave still does
   assert.equal(rig.room.leaves, 1, 'the card\'s own leave ended it')
   assert.equal(await storedRoom(rig.local.store), null)
   assert.equal(rig.scripting.registered.length, 0)
+})
+
+/* -------------------------------------------------------------------------- *
+ * T272 / D2: the registration keeps every grant the join holds, and the
+ * background's own half of T270 is read here.
+ *
+ * Three things the phase review found. A "Watch on <site>" press registered the
+ * newest site alone, so the join's other granted origin was held by the browser
+ * and not switched on - a room that returned to it followed the tab and drew no
+ * panel, and the card had nothing to offer because the grant was still there.
+ * T270's one-prompt join had only the card's fake behind it, so the background's
+ * own verbs (`roomPage`, its timeout, a two-origin `completeJoin`, Leave's film
+ * record) are driven below as they are, with no card in the way.
+ * -------------------------------------------------------------------------- */
+
+/** A page on the room's own site: the earlier origin a room can return to (T272). */
+const BACK_HOME = 'http://10.0.0.9:8123/watch?v=9'
+/** A third site a room can move to, so "every origin" is more than two. */
+const THIRD_PAGE = 'https://third.test/film'
+const THIRD_SITE = 'https://third.test/*'
+
+test('a Watch press registers every origin the join holds, so a room can come home (T272)', async () => {
+  const rig = tabRig()
+  endRoom(rig.local.store)
+  const tabs = new RecordingTabs({ 7: ELSEWHERE })
+  rig.sites.request({ origins: [SITE] })
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE]], 'the Join registered its own origin')
+
+  // The room follows its host to the film site, and the person presses for it (T265).
+  rig.sites.request({ origins: [WATCHED_SITE] })
+  assert.deepEqual(
+    await handleTabRequest(
+      { type: 'switchSite', tabId: 7, url: WATCHED_PAGE },
+      rig.deps,
+      rig.room,
+      null,
+      tabs,
+      new Map(),
+    ),
+    { ok: true, joined: true },
+  )
+  // One registration, and its pattern list is every origin the join holds - not the
+  // newest one alone. That list is what the browser injects the panel by, so the
+  // earlier origin is switched on, not merely granted.
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]])
+  assert.deepEqual(rig.scripting.registered.map((one) => one.js), [['content.js']])
+
+  // The room returns to the site the invitation granted: the held registration still
+  // names it, which is the reader's proof that page gets its panel. Before T272 this
+  // registration named the film site only, and the grant alone put no panel anywhere.
+  await followRoomPage(BACK_HOME, rig.deps, tabs, new Map())
+  assert.deepEqual(tabs.updated.at(-1), { tabId: 7, url: BACK_HOME })
+  assert.equal(rig.scripting.registered[0]?.matches.includes(SITE), true, 'the earlier origin is still switched on')
+
+  // A third site adds a third origin and drops none: the registration only grows.
+  applyRoomEvent({ type: 'page', page: THIRD_PAGE, from: 'pageCommitted' })
+  rig.sites.request({ origins: [THIRD_SITE] })
+  assert.deepEqual(
+    await handleTabRequest({ type: 'switchSite', tabId: 7 }, rig.deps, rig.room, null, tabs, new Map()),
+    { ok: true, joined: true },
+  )
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE, THIRD_SITE]])
+})
+
+test('the room page is answered for a pending join only, and written beside it (T272)', async () => {
+  const rig = tabRig()
+  endRoom(rig.local.store)
+
+  // Nothing waiting for a prompt: no page is read and none is written.
+  assert.deepEqual(await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room), {
+    ok: false,
+    page: null,
+  })
+
+  // The card's Join, waiting for the browser's own prompt (D2).
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  // Another tab's ask is not this join's: the one prompt belongs to the tab that pressed.
+  assert.deepEqual(await handleTabRequest({ type: 'roomPage', tabId: 8 }, rig.deps, rig.room), {
+    ok: false,
+    page: null,
+  })
+  assert.equal(rig.session.data.has(PENDING_FILM_KEY), false, 'and nothing was written for it')
+
+  // The room names the page it is watching - its `welcome`'s page frame - and the read
+  // hands it back and writes it beside the pending join, which is what makes the one
+  // prompt's second origin a site `completeJoin` can register, remember and follow.
+  applyRoomEvent({ type: 'page', page: WATCHED_PAGE, from: 'welcome' })
+  assert.deepEqual(await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    page: { url: WATCHED_PAGE, title: null },
+  })
+  assert.deepEqual(pendingFilmOf(rig.session.data.get(PENDING_FILM_KEY)), { tabId: 7, url: WATCHED_PAGE })
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), true, 'the read leaves the pending join waiting')
+
+  // A click without a sender and without a tab is answered as "cannot say", never a page.
+  assert.deepEqual(await handleTabRequest({ type: 'roomPage' }, rig.deps, rig.room), { ok: false, page: null })
+})
+
+test('a room page read that never answers falls back to the invitation\'s origin alone (T272)', async () => {
+  const rig = tabRig()
+  endRoom(rig.local.store)
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+
+  // A room that says nothing at all: the read waits its deadline and gives up.
+  const started = Date.now()
+  assert.deepEqual(await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    page: null,
+  })
+  assert.equal(
+    Date.now() - started >= ROOM_PAGE_READ_MS - 100,
+    true,
+    'the read waited its short deadline rather than answering at once',
+  )
+  assert.equal(rig.session.data.has(PENDING_FILM_KEY), false, 'a page nobody found is not written beside the join')
+
+  // The press therefore asks for the invitation's origin alone, and the join is D2's
+  // first draft: one registration, one remembered grant, and Leave gives that one back.
+  rig.sites.request({ origins: [SITE] })
+  assert.equal((await completeJoin(rig.deps, [SITE])).ok, true)
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE]])
+  assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [SITE])
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+  assert.deepEqual(rig.sites.removed, [SITE])
+  assert.equal(rig.sites.granted.size, 0)
+})
+
+test('a join with a film page registers both matches, and Leave releases both (T272)', async () => {
+  const rig = tabRig()
+  endRoom(rig.local.store)
+  // The card's Join: the browser holds neither origin, so the join waits for a prompt.
+  assert.deepEqual(
+    await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room),
+    { ok: true },
+  )
+  // The room's page, found by the card's short read and written beside the join.
+  applyRoomEvent({ type: 'page', page: WATCHED_PAGE, from: 'welcome' })
+  await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room)
+
+  // The browser asks once and the person answers once: both origins arrive together.
+  rig.sites.request({ origins: [SITE, WATCHED_SITE] })
+  const done = await completeJoin(rig.deps, [SITE, WATCHED_SITE])
+  assert.equal(done.ok, true)
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]], 'one registration, both matches')
+  assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [SITE, WATCHED_SITE], 'and both are remembered for Leave')
+  assert.equal(rig.session.data.has(PENDING_FILM_KEY), false, 'the film record is spent by the join that used it')
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
+
+  // Leave gives both back: the list, not the record's one pattern, is what it reads.
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+  assert.deepEqual([...rig.sites.removed].sort(), [SITE, WATCHED_SITE].sort(), 'both origins are dropped')
+  assert.equal(rig.sites.granted.size, 0, 'no grant the one prompt took survives')
+  assert.equal(rig.session.data.has(GRANTS_KEY), false)
+  assert.equal(rig.session.data.has(PENDING_FILM_KEY), false, 'and the film record goes with the room')
 })

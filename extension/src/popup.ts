@@ -402,7 +402,7 @@ export async function pressJoin(state: CardState, apis: CardApis): Promise<CardS
  * says why - a card that showed the invite over a live room would be lying.
  *
  * A Leave that ends the room but leaves the site granted says so in the
- * background's own sentence (`LEAVE_SITE_HELD`), and it is the error line.
+ * background's own sentence (`leaveHeldSentence`, T266), and it is the error line.
  *
  * T267: a Leave the background **refuses** is not a Leave nobody answered. Its
  * `leave` answers `{ ok: false }` with no sentence for a tab that is not the room's

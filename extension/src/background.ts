@@ -883,12 +883,6 @@ export const SCRIPT_NOT_INJECTED =
 export const NO_TAB_SENTENCE = 'The add-on could not tell which tab this card belongs to.'
 
 /**
- * The room is over, but the browser would not let go of the site (T257's Leave).
- * T266: the sentence is `leaveHeldSentence` below, because a join path can hold
- * more than one grant and the person is owed the names of the ones that survive.
- */
-
-/**
  * T262: Leave ended the room, but the tab record that carried the site's pattern
  * was already gone (a browser restart, or a registration that failed), so the
  * add-on cannot name the grant to ask the browser for. Said in words: the room
@@ -1250,6 +1244,11 @@ function sameSite(origin: string, pattern: string, bare: string): boolean {
  * given the add-on the site, so a registration that names both is not a wider
  * permission than the grants behind it.
  *
+ * T272: a `switchSite` hands it every origin the join still holds, not only the
+ * site the card pressed for, so a press for a later site never narrows the room
+ * back to one origin - the registration and the list Leave releases are the same
+ * set.
+ *
  * Returns the sentence to show, or null when the site is switched on.
  */
 async function switchSiteOn(scripting: ScriptingLike | null, patterns: readonly string[]): Promise<string | null> {
@@ -1445,7 +1444,17 @@ export async function handleTabRequest(
     if (page === null || site === null) return { ok: false, sentence: UNFOLLOWABLE_PAGE }
     // The registration comes first: a tab sent to a site the add-on is not
     // switched on for would load the room's page with no panel on it.
-    const failure = await switchSiteOn(deps.scripting, [site.pattern])
+    // T272: and it keeps **every** origin this join holds - the invitation's own,
+    // the film site the one Join prompt granted, and this press's - because one
+    // registration for the newest site alone left the earlier origins granted but
+    // not registered: a room that returned to one of them followed the tab and
+    // drew no panel, and the card had nothing to offer while the grant was still
+    // held. The two lists are the ones Leave reads, so what is registered and what
+    // is released stay the same set.
+    const patterns = new Set(grantedOf(await deps.session.get(GRANTS_KEY)))
+    patterns.add(joined.sitePattern)
+    patterns.add(site.pattern)
+    const failure = await switchSiteOn(deps.scripting, [...patterns])
     if (failure !== null) return { ok: false, sentence: failure }
     // T266: the press granted this site, so it is remembered beside the
     // invitation's own origin. Leave releases every pattern the join path took,
