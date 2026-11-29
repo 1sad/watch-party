@@ -26,6 +26,7 @@
  *   nothing else on screen is a demand, so the line never becomes one.
  */
 
+import type { PlayerReason } from '../shared/player.ts'
 import { ERROR_SENTENCES } from '../shared/protocol.ts'
 
 /**
@@ -400,4 +401,63 @@ export function refusalNotice(
 ): Notice | null {
   if (saidAt !== null && now < saidAt + REFUSAL_REPEAT_MS) return null
   return { id: REFUSAL_NOTICE_ID, text: refusalSentence(name), until: now + REFUSAL_NOTICE_MS }
+}
+
+/**
+ * T242, `spec.md` §14's "The page's player is replaced by the site mid-film" row:
+ * the realign says so. ADR-029 rule 1 makes every player a follower, so a site
+ * that rebuilds its own player mid-film - a mirror switch, an episode change, a
+ * quality reload - is put back on the room's position instead of restarting at 0.
+ * T238's row 7 measured that happening on `probe-swap.html` (`{"now":"now 6.38",
+ * "t":6.5,"paused":false}`) and `sentence: null` with it: the realign lands
+ * silently. This is the row's words, drawn in the notice slot (ADR-049), never
+ * chat - it is about this window's own picture, and a late joiner has nothing to
+ * be told.
+ *
+ * The two decisions a picture cannot check twice live here, as the header asks:
+ *
+ * - **which election is a replacement.** `replaced`, `removed` and `outscored`
+ *   put a *new* element where the page was already playing one, which is
+ *   ADR-029's rebuilt player. `appeared` is the page's first player - a page load
+ *   or a commit, where the slot was empty and there is nothing to reconnect to -
+ *   and `null` is an ordinary report. A room seek never reaches this decision at
+ *   all: the plan for one is `planFromState`, not the follower step, so a page
+ *   that obeys a seek stays silent.
+ * - **when the line goes.** Two ends, whichever arrives first: the landing, which
+ *   is `waiting()` turning false - the page answers it from the replaced player's
+ *   first report *after* it is back on the room's position - and its own short
+ *   stretch for a site that never answers. So a realign that lands inside a
+ *   report is a blink, and one the site ignores does not outlive the fault.
+ */
+export const RECONNECT_NOTICE_ID = 'reconnect'
+
+/** §14's words, as the row gives them. */
+export const RECONNECT_SENTENCE = 'Reconnecting to the player.'
+
+/** How long the line stays when the replacement never reports again: long enough
+ *  to be read over the picture, short enough not to outlive the wait it names. */
+export const RECONNECT_NOTICE_MS = 4_000
+
+/**
+ * Whether this election is the site replacing a player the page already had. The
+ * three reasons left out are a page's first player (`appeared`) and "nothing
+ * changed" (`null`), and neither is a replaced player.
+ */
+export function replacedPlayer(reason: PlayerReason | null): boolean {
+  return reason === 'replaced' || reason === 'removed' || reason === 'outscored'
+}
+
+/**
+ * The line for one replacement, gone by whichever end comes first. `waiting` is
+ * the realign itself: true until the new element reports from the room's
+ * position. Raising it again replaces the line under the same id, so a site that
+ * rebuilds its player twice running still says so once.
+ */
+export function reconnectNotice(now: number, waiting: () => boolean): Notice {
+  return {
+    id: RECONNECT_NOTICE_ID,
+    text: RECONNECT_SENTENCE,
+    until: now + RECONNECT_NOTICE_MS,
+    when: waiting,
+  }
 }

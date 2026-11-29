@@ -96,7 +96,9 @@
     peerLineSentence,
     raiseNotice,
     reapNotices,
+    reconnectNotice,
     refusalNotice,
+    replacedPlayer,
     settleLoadFailure,
     settlePeerLine,
     type LoadFailedState,
@@ -1896,6 +1898,12 @@
   let alignWaitingSince: number | null = null
   let alignTimer: ReturnType<typeof setTimeout> | undefined
   /**
+   * T242: a replaced player's line is up until that player is back on the room's
+   * position - the first report the site sends afterwards is the landing
+   * (`ui/notices.ts` holds both of the line's ends).
+   */
+  let replacedPending = false
+  /**
    * §4.1's controllers, as the last `welcome` stated them. ADR-030's one writer
    * decides, but this window also has to: a guest's click on the site's own
    * player is corrected back rather than sent to a room that would refuse it.
@@ -2064,6 +2072,9 @@
       })
       const step = followSite(electPlayer(), newDocument)
       if (!step.report) return
+      // T242: a report may go out only once the page is on the room's position
+      // again, so this is the replaced player's realign landing.
+      replacedPending = false
       // The same report also carries the elected element's playhead, which is
       // §5's `report` (T06 item 2) when this frame holds the winner.
       reportFromSite(source, candidates)
@@ -2233,7 +2244,16 @@
     if (step.unaligned && !unaligned) startAlignWatch()
     if (!step.unaligned) stopAlignWatch()
     unaligned = step.unaligned
-    if (step.realign !== null) postToSite(step.realign)
+    if (step.realign !== null) {
+      // T242 / §14: a replaced player is put back on the room's position
+      // silently otherwise (T238 row 7), so the line goes up while the write is
+      // in flight and comes down when that report lands, or at its own stretch.
+      if (replacedPlayer(reason)) {
+        replacedPending = true
+        notices = raiseNotice(notices, reconnectNotice(performance.now(), () => replacedPending))
+      }
+      postToSite(step.realign)
+    }
     return step
   }
 
