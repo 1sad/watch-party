@@ -1,14 +1,20 @@
 <!doctype html>
 <!--
-  The toolbar card's own page (T254). It is an extension page, so its one script is
-  `popup.js`, named here with a relative source rather than written inline: an
-  extension page's CSP refuses inline script without saying so (the panel's lesson,
-  T207), and the refusal is silent. The build copies this file beside `popup.js` in
-  both `extension/dist/` folders.
+  The toolbar card's own page (T254, T259). It is an extension page, so its one
+  script is `popup.js`, named here with a relative source rather than written
+  inline: an extension page's CSP refuses inline script without saying so (the
+  panel's lesson, T207), and the refusal is silent. The build copies this file
+  beside `popup.js` in both `extension/dist/` folders.
 
-  The page holds no version number of its own - the one line it shows is written by
-  `popup.js` from the build's define, so the card, the manifest and the app carry one
-  number (D1, D2). T259 paints the card itself: the invitation box, Join, Leave.
+  The page holds no version number of its own - the one line it shows is written
+  by `popup.js` from the build's define, so the card, the manifest and the app
+  carry one number (D1, D2).
+
+  One narrow column, no horizontal scroll: everything is sized in percent or in
+  the one width below, and the longest thing the card ever shows - a room code -
+  wraps rather than widens the popup. Nothing here needs a pointer: the field is
+  focused when the card opens (by `popup.js`, because nothing inline may run),
+  Tab reaches the buttons, Enter in the field submits the form.
 -->
 <html lang="en">
   <head>
@@ -22,23 +28,84 @@
       body {
         margin: 0;
         padding: 12px;
-        min-width: 240px;
+        width: 296px;
         font: 13px/1.4 system-ui, sans-serif;
       }
+      [hidden] {
+        display: none !important;
+      }
       h1 {
-        margin: 0 0 4px;
+        margin: 0 0 2px;
         font-size: 14px;
         font-weight: 600;
       }
       #version {
-        margin: 0;
+        margin: 0 0 10px;
         opacity: 0.7;
+      }
+      label {
+        display: block;
+        margin: 0 0 4px;
+        font-weight: 600;
+      }
+      input {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 6px;
+        font: inherit;
+      }
+      button {
+        margin: 8px 0 0;
+        padding: 6px 12px;
+        font: inherit;
+      }
+      #status,
+      #error,
+      #room-code,
+      #room-members,
+      #room-tab {
+        margin: 8px 0 0;
+        overflow-wrap: anywhere;
+      }
+      #status {
+        opacity: 0.8;
+      }
+      #room-code {
+        font-weight: 600;
+      }
+      #error {
+        font-weight: 600;
       }
     </style>
   </head>
   <body>
     <h1>Watch Party</h1>
     <p id="version"></p>
+
+    <form id="invite" autocomplete="off">
+      <label for="invitation">Invitation</label>
+      <input
+        id="invitation"
+        name="invitation"
+        type="text"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        placeholder="Paste the link your friend sent"
+      />
+      <button id="join" type="submit">Join</button>
+    </form>
+
+    <section id="room" hidden>
+      <p id="room-code"></p>
+      <p id="room-members"></p>
+      <p id="room-tab"></p>
+      <button id="leave" type="button">Leave</button>
+    </section>
+
+    <p id="status" aria-live="polite"></p>
+    <p id="error" role="alert"></p>
+
     <script type="module" src="popup.js"></script>
   </body>
 </html>
