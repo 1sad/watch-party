@@ -153,6 +153,9 @@ The docs are honest about where they are thin:
   `spec.md §4.5`).
 - The ready gate uses `readyState >= 3`, which may be the wrong signal with MSE (`open-questions.md` §D).
 - Plain HTTP on an opened port means chat is readable by anyone on the path (ADR-023). Accepted, not solved.
+- **A browser guest whose host's machine vanishes rather than refuses** keeps saying "Reconnecting…": a browser cannot
+  tell a hang from a blink, so the ladder cannot end itself. A refused dial does end it, and 2 s is the measured
+  latency of a refusal on a LAN (ticket 06a2, `.scratch/m4-peer-mesh/`).
 - **Windows Firewall asks once per program path** the first time a copy listens: allow **private networks** only (the
   public box is for machines on the same untrusted wifi, and chat is plain text). Every new folder is a new program to
   Windows, so a fresh packaged copy asks again. Cancelling blocks friends but breaks no test here - two windows on one
