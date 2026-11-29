@@ -44,8 +44,11 @@ import {
   endRoom,
   fillPageTitle,
   followRoomPage,
+  GRANTS_KEY,
+  grantedOf,
   handleTabRequest,
   LEAVE_GRANT_UNNAMED,
+  leaveHeldSentence,
   NO_TAB_SENTENCE,
   NOT_ROOMS_TAB,
   roomView,
@@ -612,6 +615,8 @@ class FakeScripting implements ScriptingLike {
 class FakeSites implements PermissionsLike {
   readonly granted = new Set<string>()
   readonly removed: string[] = []
+  /** T266: the sites this browser will not let go of - `remove` answers `false`. */
+  readonly hold = new Set<string>()
 
   request(options: { origins: string[] }): boolean {
     for (const origin of options.origins) this.granted.add(origin)
@@ -620,6 +625,7 @@ class FakeSites implements PermissionsLike {
 
   remove(options: { origins: string[] }): boolean {
     this.removed.push(...options.origins)
+    if (options.origins.some((origin) => this.hold.has(origin))) return false
     const had = options.origins.some((origin) => this.granted.has(origin))
     for (const origin of options.origins) this.granted.delete(origin)
     return had
@@ -1219,17 +1225,17 @@ test('a press for the room\'s new site switches that one site on and moves the j
   // The joined tab went to the room's page; the other tab did not move.
   assert.deepEqual(tabs.updated, [{ tabId: 7, url: WATCHED_PAGE }])
   assert.equal(tabs.here[8], ELSEWHERE)
-  // And the record now carries the site the person granted, so Leave releases
-  // that one rather than the invitation's (T257, T262).
+  // And the record now carries the site the person granted (T257, T262).
   assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: WATCHED_SITE })
   assert.deepEqual(roomView().page, { url: WATCHED_PAGE, title: null })
 
-  // Leave drops exactly the grant the press made.
+  // Leave drops the grant the press made **and** the one the join did: the record
+  // carries one pattern, and both were taken from the browser (T266).
   assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
     ok: true,
     joined: false,
   })
-  assert.deepEqual(rig.sites.removed, [WATCHED_SITE])
+  assert.deepEqual(rig.sites.removed, [SITE, WATCHED_SITE])
 })
 
 test('a switch for another tab does nothing but say so (T265)', async () => {
@@ -1295,4 +1301,127 @@ test('a registration or a tab the browser refuses is one sentence each (T265)', 
     ),
     { ok: false, sentence: UNFOLLOWABLE_PAGE },
   )
+})
+
+/* -------------------------------------------------------------------------- *
+ * T266 / R62: Leave releases every grant the join path took, and a page cannot
+ * end a room it does not name.
+ *
+ * Two holes the phase review found. The joined record carries one pattern - the
+ * last site a press switched to (T265) - so after "Watch on <site>" Leave gave
+ * back the new site and left the room's own origin granted, which is the grant
+ * the person gave at Join. And the branch that ends a room whose session records
+ * are gone compared no tab id at all, so any page on a granted origin could end
+ * the room after a browser restart.
+ * -------------------------------------------------------------------------- */
+
+test('leave releases the invitation\'s grant and the site a press added (T266)', async () => {
+  const rig = tabRig()
+  const tabs = new RecordingTabs({ 7: ELSEWHERE })
+  // The browser already holds the room's site, so the join finishes on the verb.
+  rig.sites.request({ origins: [SITE] })
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [SITE], 'the join remembered its own origin')
+
+  // The room follows its host to another site, and the person presses for it
+  // (T265): a second grant, on a second origin.
+  rig.sites.request({ origins: [WATCHED_SITE] })
+  assert.deepEqual(
+    await handleTabRequest(
+      { type: 'switchSite', tabId: 7, url: WATCHED_PAGE },
+      rig.deps,
+      rig.room,
+      null,
+      tabs,
+      new Map(),
+    ),
+    { ok: true, joined: true },
+  )
+  assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [SITE, WATCHED_SITE])
+  // The record carries the last site, which is exactly why the list has to exist.
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: WATCHED_SITE })
+
+  // Leave gives both back, and says nothing, because nothing is still held.
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+  assert.deepEqual([...rig.sites.removed].sort(), [SITE, WATCHED_SITE].sort(), 'both origins are dropped')
+  assert.equal(rig.sites.granted.size, 0, 'no grant the add-on took survives')
+  assert.equal(rig.session.data.has(GRANTS_KEY), false, 'and the list goes with the room')
+})
+
+test('a grant the browser will not release is one sentence naming what survives (T266)', async () => {
+  const rig = tabRig()
+  const tabs = new RecordingTabs({ 7: ELSEWHERE })
+  rig.sites.request({ origins: [SITE] })
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  rig.sites.request({ origins: [WATCHED_SITE] })
+  await handleTabRequest(
+    { type: 'switchSite', tabId: 7, url: WATCHED_PAGE },
+    rig.deps,
+    rig.room,
+    null,
+    tabs,
+    new Map(),
+  )
+  // The browser takes the room's own origin away and keeps the site a press added.
+  rig.sites.hold.add(WATCHED_SITE)
+
+  const answer = await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room)
+  assert.equal(answer?.ok, true, 'the room still ends: the grant left behind is the browser\'s')
+  assert.equal(answer?.sentence, leaveHeldSentence([WATCHED_SITE]))
+  assert.equal(answer?.sentence?.includes(WATCHED_SITE), true, 'the sentence names what survives')
+  assert.equal(answer?.sentence?.includes(SITE), false, 'and not the site it did release')
+  assert.equal(answer?.sentence?.includes('\n'), false, 'one sentence')
+  assert.equal(rig.sites.granted.has(WATCHED_SITE), true)
+  assert.equal(rig.sites.granted.has(SITE), false)
+  assert.equal(rig.session.data.has(GRANTS_KEY), false, 'nothing about this room outlives the press')
+})
+
+test('a page cannot end a room no record names, and the card\'s leave still does (T266)', async () => {
+  const rig = tabRig()
+  // Exactly what a browser restart leaves: the seat (and the clock) in local, the
+  // registration still in place on purpose (`persistAcrossSessions`), and no
+  // session record naming a tab.
+  rig.local.data.set(SEAT_KEY, { id: 'm1', proof: 'p1', code: CODE, name: 'Ana', address: INVITATION })
+  rig.local.data.set(CLOCK_KEY, { code: CODE, offset: 12, rtt: 4 })
+  rig.scripting.registerContentScripts([
+    {
+      id: CONTENT_SCRIPT_ID,
+      matches: [SITE],
+      js: ['content.js'],
+      runAt: 'document_start',
+      allFrames: true,
+      persistAcrossSessions: true,
+    },
+  ])
+
+  // A page on the granted origin asks to leave: the sender is the browser's own
+  // word on the tab it came from, and no record says that tab is the room's.
+  assert.deepEqual(await handleTabRequest({ type: 'leave' }, rig.deps, rig.room, { tab: { id: 9 } }), {
+    ok: false,
+    joined: false,
+  })
+  // Naming a tab of its own does not help a page either: with no record nothing
+  // names it as the room's.
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 11 }, rig.deps, rig.room, { tab: { id: 11 } }), {
+    ok: false,
+    joined: false,
+  })
+  assert.equal(rig.room.leaves, 0, 'the room is still live after a page asked twice')
+  assert.notEqual(await storedRoom(rig.local.store), null, 'and nothing a wake would dial has gone')
+  assert.equal(rig.scripting.registered.length, 1, 'the site is still switched on')
+  assert.deepEqual(rig.sites.removed, [], 'and no grant was asked about')
+
+  // The card is an extension page: no sender tab, and it names its own tab. Its
+  // Leave still ends this room, as T262 built it.
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 12 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+    sentence: LEAVE_GRANT_UNNAMED,
+  })
+  assert.equal(rig.room.leaves, 1, 'the card\'s own leave ended it')
+  assert.equal(await storedRoom(rig.local.store), null)
+  assert.equal(rig.scripting.registered.length, 0)
 })

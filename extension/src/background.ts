@@ -793,7 +793,8 @@ export function handleRequest(message: unknown, from: PortLike | null = null): R
  *
  *   chrome.storage.local     the seat (T215) - the room's address, and the only
  *                            home it has
- *   chrome.storage.session   { tabId, sitePattern } and the pending join
+ *   chrome.storage.session   { tabId, sitePattern }, the sites this join granted
+ *                            (T266) and the pending join
  *
  * Nothing here holds either in memory, so a worker woken by any verb - a report,
  * a chat line, a `leave` - rebuilds both from storage and answers as one that
@@ -823,9 +824,11 @@ export const SCRIPT_NOT_INJECTED =
 /** A verb that names no tab at all - the card could not read its own tab's id. */
 export const NO_TAB_SENTENCE = 'The add-on could not tell which tab this card belongs to.'
 
-/** The room is over, but the browser would not let go of the site (T257's Leave). */
-export const LEAVE_SITE_HELD =
-  'The room has ended, but this browser still holds that site; take it away in the add-on\'s own settings.'
+/**
+ * The room is over, but the browser would not let go of the site (T257's Leave).
+ * T266: the sentence is `leaveHeldSentence` below, because a join path can hold
+ * more than one grant and the person is owed the names of the ones that survive.
+ */
 
 /**
  * T262: Leave ended the room, but the tab record that carried the site's pattern
@@ -998,6 +1001,79 @@ export async function tabIsJoined(session: AddonStore, tabId: number): Promise<b
   return joined !== null && joined.tabId === tabId
 }
 
+/**
+ * T266 / R62: every site pattern the join path took and `leave` has not released
+ * - the invitation's own origin, and then each site a press added (T265).
+ *
+ * The joined record carries one pattern, the last site a press switched to, so
+ * the record alone lost the grant the person made at Join: Leave dropped the
+ * newest site and the browser still held the room's own origin. This is the list
+ * that keeps them all.
+ *
+ * It lives in **session** storage beside the joined record, for the same reason
+ * that record does (D3): a pattern is an origin, and the room's address must not
+ * gain a second home. The grant itself is the browser's and survives a restart;
+ * this list dies with the browser, so a Leave after a restart still cannot name
+ * the site (`LEAVE_GRANT_UNNAMED`, T262).
+ */
+export const GRANTS_KEY = 'wpAddonGrantedSites'
+
+/** The granted patterns as stored - data from another day, so read it as data (T266). */
+export function grantedOf(stored: unknown): string[] {
+  if (!Array.isArray(stored)) return []
+  const patterns: string[] = []
+  for (const one of stored) {
+    if (typeof one !== 'string') continue
+    const pattern = one.trim()
+    if (pattern === '' || patterns.includes(pattern)) continue
+    patterns.push(pattern)
+  }
+  return patterns
+}
+
+/**
+ * Remember one pattern the join path has just taken from the browser (T266). It
+ * is written before the registration is switched on, because a registration the
+ * browser refuses does not give the grant back: the add-on has it either way, so
+ * Leave must be able to release it either way.
+ */
+async function rememberGrant(session: AddonStore, pattern: string): Promise<void> {
+  const patterns = grantedOf(await session.get(GRANTS_KEY))
+  if (patterns.includes(pattern)) return
+  await session.set(GRANTS_KEY, [...patterns, pattern])
+}
+
+/**
+ * Let go of every site this room granted (T266): the patterns the join path
+ * remembered, plus the one the joined record carries - which covers a record
+ * written by a build that kept no list. Returns the patterns the browser still
+ * holds, or would not answer about, so Leave can name them in one sentence
+ * rather than assume they went.
+ */
+async function releaseSites(deps: TabDeps, recordPattern: string | null): Promise<string[]> {
+  const patterns = new Set(grantedOf(await deps.session.get(GRANTS_KEY)))
+  if (recordPattern !== null) patterns.add(recordPattern)
+  const held: string[] = []
+  for (const pattern of patterns) {
+    const answer = await dropSite(deps.permissions, pattern)
+    // `dropped` is the only answer that says the browser let go; `kept` and
+    // `refused` both mean it may still hold the site.
+    if (answer.kind !== 'dropped') held.push(pattern)
+  }
+  await deps.session.remove(GRANTS_KEY)
+  return held
+}
+
+/**
+ * T266 / R62: what Leave says when the browser would not let go of a site. It
+ * names every pattern that survives, because there can be more than one - the
+ * invitation's origin and each site a press added - and the add-on's own
+ * settings are the only other place a person can see them.
+ */
+export function leaveHeldSentence(held: readonly string[]): string {
+  return `The room has ended, but this browser still holds ${held.join(', ')}; take it away in the add-on's own settings.`
+}
+
 /** What a completed join leaves behind, for the caller that asked. */
 export interface JoinDone {
   ok: boolean
@@ -1032,6 +1108,10 @@ export async function completeJoin(deps: TabDeps, granted: readonly string[]): P
     // Another site's grant arrived: this join is still waiting for its own.
     return { ok: false, joined: null }
   }
+  // T266: this grant is the room's own origin, so the add-on has taken it - and
+  // it is remembered before the registration, because the browser keeps a grant
+  // whose registration failed, and Leave has to be able to give it back.
+  await rememberGrant(deps.session, reading.pattern)
   const failure = await switchSiteOn(deps.scripting, reading.pattern)
   await deps.session.remove(PENDING_JOIN_KEY)
   if (failure !== null) {
@@ -1191,7 +1271,8 @@ export function askedTabId(message: unknown, sender: SenderLike | null): number 
  *                 closes the card at its own prompt), start the room, and finish
  *                 at once when the site is already granted
  *   isJoinedTab   yes or no, read from storage - no other tab gets anything else
- *   leave         the room, the joined tab, the registration and the grant
+ *   leave         the room, the joined tab, the registration and every grant the
+ *                 join path took (T266)
  *   switchSite    (T265) switch the add-on on for the site the room moved to and
  *                 take the joined tab there - the card has already asked for it
  *
@@ -1262,6 +1343,10 @@ export async function handleTabRequest(
     // switched on for would load the room's page with no panel on it.
     const failure = await switchSiteOn(deps.scripting, site.pattern)
     if (failure !== null) return { ok: false, sentence: failure }
+    // T266: the press granted this site, so it is remembered beside the
+    // invitation's own origin. Leave releases every pattern the join path took,
+    // not only the one this record carries.
+    await rememberGrant(deps.session, site.pattern)
     // The record carries the site the person has just granted, so Leave releases
     // that one and not the invitation's (T257, T262).
     const record: JoinedTab = { tabId, sitePattern: site.pattern }
@@ -1279,6 +1364,11 @@ export async function handleTabRequest(
   // leave
   const joined = joinedTabOf(await deps.session.get(JOINED_TAB_KEY))
   const pending = pendingJoinOf(await deps.session.get(PENDING_JOIN_KEY))
+  // T266: who asked. A message from a page always carries its sender's tab, and
+  // the card - an extension page - never does; the card names its own tab in the
+  // message instead (T259, T262).
+  const senderTab = sender?.tab?.id
+  const fromPage = typeof senderTab === 'number' && Number.isInteger(senderTab) && senderTab >= 0
   if (joined === null && pending === null) {
     // T262: a live room the session records no longer name. A browser restart
     // clears `chrome.storage.session` and keeps the seat, and a registration the
@@ -1287,36 +1377,48 @@ export async function handleTabRequest(
     // (`restoreRoom`). Leave ends it through the seat's own path (`room.leave`),
     // so nothing is left for a wake to dial. With nothing stored at all - or a
     // worker memory alone - Leave is still idempotent and says ok.
+    //
+    // T266: and this branch is the door nobody named. With no record there is no
+    // tab the room can be said to belong to, so a leave that came **from a page**
+    // is not the room's: it ends nothing and answers no. A page on a granted
+    // origin reaches this after a restart, when the record that named its tab is
+    // gone - it must not be able to end the room it merely sits in. The card has
+    // no sender tab, so its Leave still ends this room (T262).
+    if (fromPage) return { ok: false, joined: false }
     const seat = storedSeat(await deps.local.get(SEAT_KEY))
     if (seat === null && client === null) return { ok: true, joined: false }
     // The registration's one id is fixed (`CONTENT_SCRIPT_ID`), so the site still
-    // comes off. The grant does not: `dropSite` asks for the pattern, and the
-    // pattern died with the record - so Leave says that in words rather than
-    // leaving the person to find it in the browser's own settings.
+    // comes off. T266: the grants the join path remembered come off with it, and
+    // whatever the browser keeps is named in the sentence below. A record that
+    // died with the browser leaves no pattern to ask about - that is
+    // `LEAVE_GRANT_UNNAMED`, and it is said rather than swallowed.
     await switchSiteOff(deps.scripting)
     // A record the reads above could not parse is still a record: it goes too, so
     // nothing about this room outlives the press.
     await deps.session.remove(JOINED_TAB_KEY)
     await deps.session.remove(PENDING_JOIN_KEY)
+    const known = grantedOf(await deps.session.get(GRANTS_KEY))
+    const heldHere = await releaseSites(deps, null)
     room.leave(deps.local)
     joinedTabId = null
-    return { ok: true, joined: false, sentence: LEAVE_GRANT_UNNAMED }
+    if (heldHere.length > 0) return { ok: true, joined: false, sentence: leaveHeldSentence(heldHere) }
+    if (known.length === 0) return { ok: true, joined: false, sentence: LEAVE_GRANT_UNNAMED }
+    return { ok: true, joined: false }
   }
   if (joined !== null && joined.tabId !== tabId) return { ok: false, joined: false }
   if (joined === null && pending !== null && pending.tabId !== tabId) return { ok: false, joined: false }
   await deps.session.remove(JOINED_TAB_KEY)
   await deps.session.remove(PENDING_JOIN_KEY)
   await switchSiteOff(deps.scripting)
-  const pattern = joined?.sitePattern ?? null
-  const dropped = pattern === null ? null : await dropSite(deps.permissions, pattern)
+  // T266: every grant the join path took, not only the site the record happens to
+  // carry - the invitation's own origin and each site a press added (T265). What
+  // the browser would not let go of is named in the sentence, because Leave is
+  // over and the access is not, and the person can take it away themselves in the
+  // add-on's own settings.
+  const held = await releaseSites(deps, joined?.sitePattern ?? null)
   room.leave(deps.local)
   joinedTabId = null
-  // The grant is the browser's, and `dropSite` is the one place that asks it to
-  // let go. A `kept` answer - the browser still holds the site - is said in
-  // words, because Leave is over and the access is not, and the person can take
-  // it away themselves in the add-on's own settings.
-  const stillHeld = dropped !== null && dropped.kind !== 'dropped'
-  return stillHeld ? { ok: true, joined: false, sentence: LEAVE_SITE_HELD } : { ok: true, joined: false }
+  return held.length > 0 ? { ok: true, joined: false, sentence: leaveHeldSentence(held) } : { ok: true, joined: false }
 }
 
 // Registered at the top level so a woken service worker answers a connecting
