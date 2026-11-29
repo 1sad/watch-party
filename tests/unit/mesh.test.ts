@@ -349,7 +349,15 @@ test('T247b: the app the room superseded is dialled by this side, and again unti
   mesh.close()
 })
 
-test('T247c: one line per telling says why it did or did not dial', async () => {
+test('T247c: one line per telling says why it did or did not dial', (t) => {
+  // T250: the sweep's interval is mocked and the mesh's clock injected, so each
+  // of the three lines below is decided by a step in this case, not by when a
+  // loaded machine happens to run the sweep. On the real interval the sweep's
+  // silence rung (a gap *greater* than `silenceMs`) and its retry pace (a gap of
+  // at least `silenceMs`) both open at 60 ms; a tick landing exactly there reads
+  // the link as still open, and the retry line says `linked=yes ... why=linked`.
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let at = 1_000
   const lines: string[] = []
   const opened: FakeSocket[] = []
   const mesh = createMesh({
@@ -360,6 +368,7 @@ test('T247c: one line per telling says why it did or did not dial', async () => 
       opened.push(socket)
       return socket
     },
+    now: () => at,
     pingMs: 40,
     silenceMs: 60,
     log: (line) => lines.push(line),
@@ -389,11 +398,18 @@ test('T247c: one line per telling says why it did or did not dial', async () => 
 
   // The peer went quiet past the silence rung, so the link is gone and the
   // sweep's own retry dials the address again - as a `retry`, not a new telling.
-  await sleep(140)
-  const retried = tellLines().filter((line) => line.includes('via=retry'))
-  assert.ok(retried.length >= 1, 'the sweep retries a telling the room has not heard answered')
-  assert.match(retried[0] ?? '', /linked=no .* via=retry why=dial$/)
-  assert.ok(opened.length > 1, 'the retry dials a fresh link')
+  // One tick past the rung, so the sweep drops the link and dials in the same
+  // pass; the clock does not move again, so no second retry can appear.
+  at += 61
+  t.mock.timers.tick(20)
+  assert.deepEqual(tellLines().slice(2), [
+    '[mesh] tell addr=127.0.0.1:6001 own=127.0.0.1:6002 linked=no told=yes via=retry why=dial',
+  ])
+  assert.equal(opened.length, 2, 'the retry dials a fresh link')
+
+  // The retry is paced by the silence rung, not one per sweep tick.
+  t.mock.timers.tick(20)
+  assert.equal(tellLines().length, 3, 'a retry is paced, not one per tick')
   mesh.close()
 })
 
