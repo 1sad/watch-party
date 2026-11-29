@@ -395,3 +395,98 @@ test('T07: a file room still ends, in one sentence, when the owner\'s window clo
     await owner.kill()
   }
 })
+
+/**
+ * T09 / `spec.md` §14, ADR-061: the seat with no node, in the room that moves.
+ *
+ * T07 wrote both halves of one close: a website room whose owner's window goes
+ * cleanly **moves** to another node, and a browser guest or the add-on - a seat
+ * with no node to carry its page - is told the room is over instead
+ * (`src/server/socket.ts`'s moving branch sends it `roomOver{owner_left}` and
+ * closes the socket). The survivor's room moving and a seat's room ending in the
+ * same breath is the branch nothing exercised. It is read here by the frames each
+ * side got: the app heir promotes and hears `authorityChanged`, the node-less
+ * page hears `roomOver` and never `authorityChanged`.
+ */
+test('T09: a moving website room ends for the node-less page while the app heir takes it', async () => {
+  const authority = await startApp('T09R01')
+  const nodeB = await startApp('T09B01')
+  try {
+    // The owner's window, one other app's window (a node, so an heir), and a page
+    // with no `?node=` - a browser guest's seat, which cannot follow the room.
+    const sam = await openPage(authority.port, 'sam')
+    assert.equal((await hello(sam, 'T09R01', 'sam')).type, 'welcome')
+    const bob = await openPage(nodeB.port, 'bob', `?node=127.0.0.1:${authority.port}`)
+    const welcomedBob = await hello(bob, 'T09R01', 'bob')
+    assert.equal(welcomedBob.type, 'welcome')
+    if (welcomedBob.type !== 'welcome') return
+    const guest = await openPage(authority.port, 'guest')
+    const welcomedGuest = await hello(guest, 'T09R01', 'guest')
+    assert.equal(welcomedGuest.type, 'welcome')
+    if (welcomedGuest.type !== 'welcome') return
+
+    // Two nodes (sam's own window and bob's app) and one seat with none: exactly
+    // the census `src/server/socket.ts` reads to decide the room can move.
+    await waitFor(() => authority.room.nodes.size === 2, 3000, 'the room to learn its two nodes')
+    assert.equal(
+      authority.room.nodes.has(welcomedGuest.selfId),
+      false,
+      'the page with no node is a seat, not a node',
+    )
+    await waitFor(() => nodeB.replica.latest() !== null, 3000, 'the replica to hold the room')
+
+    // A website room worth moving: its page, and a playhead (§4.2: no file).
+    sam.send({ type: 'setPage', page: PAGE, epoch: 0 })
+    await waitFor(() => authority.room.page === PAGE, 15_000, 'the page commit')
+    sam.send({ type: 'play', position: 12 })
+    await waitFor(() => nodeB.replica.latest()?.room.playback.playing === true, 3000, 'the play')
+
+    // The owner's window closes cleanly while the sidecar still runs (T07's path).
+    await sam.close()
+
+    // One heir, so the room moves - and the app says so, not that it ended.
+    await waitFor(
+      () =>
+        authority.log.some((line) =>
+          line.startsWith('[room] moved reason=owner_left epoch=0 heirs=1'),
+        ),
+      3000,
+      'the owner\'s app to leave the room to move',
+    )
+    assert.equal(
+      authority.log.some((line) => line.startsWith('[room] over ')),
+      false,
+      'a room with a node to move to is not over',
+    )
+
+    // The node-less page is told the room ended, with T07's reason, and its socket
+    // closes behind the line (§14: one plain sentence, no retry loop).
+    const over = await guest.next((frame) => frame.type === 'roomOver')
+    assert.equal(over.type === 'roomOver' ? over.reason : null, 'owner_left')
+    await waitFor(() => guest.closed, 3000, 'the guest socket to close behind the line')
+
+    // The heir takes the room (epoch + 1) and its window hears the new host.
+    await waitFor(
+      () => nodeB.log.some((line) => line.startsWith('[node] promoted ')),
+      2000,
+      'the successor to take the moved room',
+    )
+    assert.equal(nodeB.room.authority.memberId, welcomedBob.selfId)
+    assert.equal(nodeB.room.authority.epoch, 1, 'the epoch went up by one')
+    assert.equal(nodeB.room.page, PAGE, 'the room\'s page survived')
+    const line = await bob.next((frame) => frame.type === 'authorityChanged')
+    assert.equal(line.type === 'authorityChanged' ? line.memberId : null, welcomedBob.selfId)
+
+    // The seat that ended and the room that moved are two different answers: the
+    // node-less page was never offered the room that is still running.
+    assert.equal(
+      guest.frames.some((frame) => frame.type === 'authorityChanged'),
+      false,
+      'the node-less page was not offered the moved room',
+    )
+    await bob.close()
+  } finally {
+    await nodeB.kill()
+    await authority.kill()
+  }
+})

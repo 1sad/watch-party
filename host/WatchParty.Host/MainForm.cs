@@ -124,6 +124,17 @@ public sealed class MainForm : Form
     /// </summary>
     private readonly TaskCompletionSource<bool> _roomOverSpoken =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>
+    /// T09: the sidecar's other true answer. A website room with another node to
+    /// move to does not end when this window closes (§12's Stop line, ADR-061):
+    /// the sidecar prints <c>[room] moved reason=owner_left epoch=n heirs=n</c>
+    /// instead of the goodbye, and the host must say that rather than "no
+    /// goodbye". It completes with the sidecar's own line, so the host quotes it.
+    /// </summary>
+    private readonly TaskCompletionSource<string> _roomMovedSpoken =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>Everything the sidecar prints for a room that moved, before `reason=`.</summary>
+    private const string RoomMovedPrefix = "[room] moved ";
     /// <summary>The goodbye is in flight: a second close click waits for it.</summary>
     private bool _goodbyeStarted;
     /// <summary>The goodbye finished and the close this class asked for is the next one.</summary>
@@ -1787,6 +1798,13 @@ public sealed class MainForm : Form
             {
                 _roomOverSpoken.TrySetResult(true);
             }
+            // T09: a website room that legitimately moved says the other line
+            // (`src/server/socket.ts`'s `[room] moved reason=owner_left ...`), and
+            // that is a true answer too - the close must not call it silence.
+            else if (line.Data.StartsWith(RoomMovedPrefix, StringComparison.Ordinal))
+            {
+                _roomMovedSpoken.TrySetResult(line.Data);
+            }
             if (PortLine.TryParse(line.Data, out int port))
             {
                 BeginInvoke(() => OnPortParsed(port));
@@ -2681,7 +2699,10 @@ public sealed class MainForm : Form
     /// <c>roomOver</c> frame to every guest and closes their sockets, and only then
     /// does the form close (and, in <see cref="OnFormClosed"/>, the sidecar stop).
     /// The wait is bounded by <see cref="RoomGoodbyeBudgetMs"/>; a goodbye that
-    /// never arrives is a log line, not a hung window.
+    /// never arrives is a log line, not a hung window. T09: a website room with
+    /// another node to carry it says <c>[room] moved</c> instead of the goodbye,
+    /// and the host says that - quoting the sidecar's own line - so the two truly
+    /// different outcomes are not one wording.
     /// </summary>
     private async Task EndRoomThenCloseAsync()
     {
@@ -2690,10 +2711,15 @@ public sealed class MainForm : Form
             // about:blank is what the app view's navigation lock allows besides the
             // sidecar's own origin, and the unload is what closes the socket.
             _page.CoreWebView2?.Navigate("about:blank");
-            await Task.WhenAny(_roomOverSpoken.Task, Task.Delay(RoomGoodbyeBudgetMs));
+            await Task.WhenAny(
+                _roomOverSpoken.Task,
+                _roomMovedSpoken.Task,
+                Task.Delay(RoomGoodbyeBudgetMs));
             HostLog.Write(_roomOverSpoken.Task.IsCompleted
                 ? "closing: the room said its goodbye"
-                : $"closing: the room said no goodbye inside {RoomGoodbyeBudgetMs} ms");
+                : _roomMovedSpoken.Task.IsCompleted
+                    ? $"closing: the room moved, it did not end: {_roomMovedSpoken.Task.Result}"
+                    : $"closing: the room said no goodbye inside {RoomGoodbyeBudgetMs} ms");
         }
         catch (Exception error)
         {
