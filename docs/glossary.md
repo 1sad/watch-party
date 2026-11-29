@@ -225,6 +225,16 @@ plain `querySelector` from outside.
 **MV3** — Manifest v3, the current extension format. Stricter than the old one; notably the background worker can
 be killed.
 
+**Grant** — a browser permission for one site, asked from the toolbar card and given by the person pressing it: the
+add-on reads nothing on a site it has not been granted (ADR-065). Chrome's grants are per site, never per tab.
+
+**Joined tab** — the one browser tab the add-on's room belongs to. The background remembers its id, and every frame
+that is not that tab does nothing: no panel, no chat, no film reports. **Leave** ends it (R62, ADR-065).
+
+**Toolbar card** — the small page behind the add-on's toolbar icon, and the only place a room is joined: the invitation
+goes in, **Join** grants that room's site and takes the tab to the room's page, **Leave** ends it. A content script
+cannot ask for a site, which is why the door cannot be on the page (ADR-065).
+
 ## Serverless (ADR-005)
 
 **Signaling** — the initial handshake two browsers need before they can talk directly. WebRTC does not provide it;

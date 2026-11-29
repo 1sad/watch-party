@@ -153,6 +153,9 @@ unaffected (ADR-024, §4.4).
 | R57 | The plain address is a way in for the app too: an app window accepts a pasted `http://<address>:<port>/join?c=<code>` address exactly as it accepts its own join link, joining the same room, so one link can be sent to everyone | pasting the plain address into the app's field joins the room the hosting app is in, on the same seat and the same code, and a malformed or foreign address is refused in words (ADR-054) |
 | R58 | A room can be watched in a browser whatever it is on: a browser guest watches a room whose page is an ordinary streaming website, not only a file or a YouTube video, installing nothing; where a site's own player cannot be driven from another page, the picture reaches the guest by one of the two routes already planned - the extension a guest installs (M5, R18/R19) or the host's relay (M6, R25) - and the first site tested is one the owner names (animex.one, 2026-11-26); the route is an add-on for **Chrome and Firefox**, installed from this project's GitHub releases, and the host's relay in a later phase (ADR-057) | a browser guest in the owner's named site room sees the picture, and one play, one pause and one seek from the host reach it and stay inside the deadband; that room's route is named (extension or relay); a browser without the extension still reads the sentence R54 requires (ADR-006 as amended; E2 and E6 still unmeasured) |
 | R59 | The relay is the host's choice and it is on screen: a **visible toggle**, placed in the window's own chrome where it already has room (the room strip or the chat column's head - never a hidden settings screen), turns the room's relay on or off and shows its state without hovering; what the toggle means is **reusing the site's own stream**, the route preferred over any capture, and **capturing the host's picture and sound is not in scope** - if it is ever added it gets its own separate toggle, is never switched on as a fallback, and cannot be turned on by default (ADR-058) | the toggle's two states are shown and photographed in the app's window, and turning it off stops the relay; a room with relay on serves guests a plain video inside the deadband; nothing in the page or the app can switch capture on, and no other setting toggles it (the default state is the owner's to say when M6 is planned) |
+| R60 | The add-on asks first: nothing is loaded, injected or read on any page until a person presses **Join** in the toolbar card - no host permission and no content script at install, one origin granted from that press, per site | a fresh install leaves `document.documentElement.dataset.wpAddon` `undefined` and no panel on any page, and the manifest the browser loaded declares no site access (ADR-065) |
+| R61 | One site at a time, and it is named: joining grants the room's own origin, and a site the room later follows to is granted by a press in the card that names it - never "all sites", never silently at a navigation | the card's prompt for a room on `192.168.1.5:8123` names that one origin; a room following to another site offers "Watch on &lt;site&gt;" and reads nothing there until it is pressed (ADR-065) |
+| R62 | A joined room lives in one tab: another tab of the same site has no panel, no chat and sends no film report, and **Leave** ends the room, the panel and that site's grant in the joined tab | in a second tab of the joined site the attribute and the panel are both absent, one message from the joined tab appears once in the app's chat, and Leave leaves the tab a plain page (ADR-065; `phase-9-addon-gate` D3) |
 
 Rows tagged *v2* are requirements that survive the reordering (ADR-027) but are not built in v1. Nothing was
 deleted: R16 is the only one genuinely dropped, because rooms no longer outlive their members.
@@ -685,11 +688,16 @@ player, carry chat. No local files, no relaying, no media library. ADR-022 expla
 cannot do that the app can.
 
 ```
-manifest.json   MV3; host_permissions ["<all_urls>"]; content_scripts all_frames:true, run_at "document_start"
-content.js      find the playing <video> (incl. shadow DOM and a cross-origin player frame, §10.1), in every frame
-                report play/pause/seeked/ratechange + currentTime; apply commands; suppress echoes
-background.js   owns the room's one WebSocket, so the page holds only the panel; keeps the seat in chrome.storage
-panel           on the page, not a toolbar popup: join/leave, the room's chat, the member count, "sync this tab"
+manifest.json   MV3; no host_permissions and no content_scripts; optional_host_permissions ["<all_urls>"], and one origin
+                is granted by a press in the toolbar card, never at install (ADR-065)
+content.js      loaded only on a granted origin and only while a tab is joined; find the playing <video> (incl. shadow
+                DOM and a cross-origin player frame, §10.1), in every frame report play/pause/seeked/ratechange +
+                currentTime; apply commands; suppress echoes
+background.js   owns the room's one WebSocket, so the page holds only the panel; keeps the seat and the joined tab's id
+                in extension storage
+popup           the toolbar card is the door: the invitation goes in there, Join grants that room's origin and takes the
+                tab to the page the room is watching; Leave ends it. The panel on the page is the room's chat once joined
+                (§10.6), not a second way in
 ```
 
 ### 10.1 Frame election
@@ -719,6 +727,12 @@ and after a `scripts/cdp.mjs worker-stop`, and the failure that remains is one a
 "Could not reach that room."). `scripts/cdp.mjs worker-stop` ends the worker on demand, which is how a check proves it
 (ticket 216).
 
+**M5b adds one more thing that must live in storage, not in the worker** (ADR-065): the joined tab's id, and the site
+pattern whose grant is in `chrome.permissions`. A worker woken by any verb - a report from the joined tab, a chat line
+from the card, a `leave` - answers from `chrome.storage.session` exactly as it answers about the room, and a verb that
+names another tab gets nothing back. The one thing that is *not* storage is the grant itself: it is the browser's, it
+outlives the worker, and only `leave` or the person's own settings take it away.
+
 ### 10.3 Page following
 
 `room.page` is set by a member who holds control (R21, R33); on join or on change, the add-on navigates the tab if it
@@ -745,9 +759,10 @@ Both are Manifest V3, but the background differs and one manifest cannot be ship
   30 s timer.
 - Write the shared code against promise-based APIs and load `webextension-polyfill` (or a 20-line shim) so
   `browser.*` works in both.
-- Firefox displays requested host permissions in the install prompt from version 127; Chrome shows them too. Either
-  way the user sees "read and change your data on all sites", which is normal for this category but worth a plain
-  explanation in the one-page install guide the M5 plan owes (ADR-057).
+- Firefox displays requested host permissions in the install prompt from version 127; Chrome shows them too. **M5b
+  removes that install-time sentence entirely** (ADR-065): nothing is requested at install, and the one prompt a person
+  meets is the room's own origin, asked for from the toolbar card. The install guide says that instead, and keeps the
+  explanation of why an add-on can touch the film at all (ADR-057).
 - **Distribution: the release, never a store** (ADR-057; the owner's call of 2026-11-28). **Chrome is installed by
   hand from the release's zip** — unzipped, `chrome://extensions`, Developer mode on, **Load unpacked** — and it does
   not go to the Chrome Web Store; a `.crx` from outside the store is refused by consumer Chrome. **Firefox takes the
@@ -756,10 +771,12 @@ Both are Manifest V3, but the background differs and one manifest cannot be ship
   Developer-mode banner and its install warning are accepted, and both routes are one-time setup.
 
 `npm run addon` writes what ships, `extension/dist/chrome/` and `extension/dist/firefox/`, each with `content.js`,
-`background.js` and `manifest.json`. Permissions are exactly `storage` and host `<all_urls>`, and content scripts run
-at `document_start` (§10.6). The version comes from `package.json` and is stamped into both manifests and both
-bundles, so the page's marker and the installed add-on cannot drift (installed and measured as 0.5.0). Firefox is
-checked by unit tests only so far; nothing has been run in a real Firefox.
+`background.js`, `popup.html`, `popup.js` and `manifest.json`. **No host permission and no content script is declared**
+(ADR-065): permissions are `storage` and `scripting`, the site access is the optional grant a press in the card asks for,
+and the content script is registered for that one origin while a tab is joined (§10.2). The version comes from
+`package.json` and is stamped into both manifests and both bundles, so the page's marker and the installed add-on cannot
+drift (installed and measured as 0.5.0). Firefox is checked by unit tests only so far; nothing has been run in a real
+Firefox.
 
 ### 10.6 Chat overlay (the add-on's front door)
 
@@ -768,8 +785,9 @@ and the sync controls that aren't available through the site's own player (align
 Same messages, same code path as the app's chat panel — that is what makes R18 true rather than aspirational, and
 it is why chat lives on the room rather than in either client.
 
-The panel is the add-on's only front door and it lives on the page: no toolbar popup, no second window — joining the
-room, the member count and the chat all happen in it.
+The panel is the room's chat and it lives on the page. **M5b changed who is the door** (ADR-065): joining happens in the
+toolbar card, because a content script cannot ask the browser for a site, so the panel carries the chat, the member
+count and the offset controls, and one line says joining is the toolbar icon.
 
 Keep it genuinely simple: message list, input, member count, offset controls. No threads, no reactions, no
 attachments, no typing indicators.
@@ -870,6 +888,7 @@ Milestones, not modes: each one is demoable. R-numbers are in §2.
 | **M3 Gate and resilience** | ready gate, buffering UI, reconnects, source-mismatch badges, quit/join polish, **cinema mode (T29)**, **realign triggers (T35)**, **peer-to-peer block (T37)** | R8, R10, R28, R32, R35; a member on a different mirror is visibly flagged and can fix it in one click |
 | **M4 Peer mesh and takeover** | every app connects to every app, room replication, authority transfer with no interruption | R22, R27; the owner closes their app mid-film and nobody's picture stops, chat keeps working, a new host appears within 2 s - **built** (`.scratch/m4-peer-mesh/`, tickets 01-06): three windows on one machine, the authority killed, a new authority in 353 ms and the line on screen in 414 ms, both survivors' positions unbroken, a chat crossed, no external connection (E7's Results); E7's three-network half is the owner's check |
 | **M5 Add-on** | website-mode extension, Chrome + Firefox manifests, chat overlay, **installed from GitHub, no store** (ADR-057) | R18, R19, R58; add-on and app share a room; typing "ar" in chat on a site where "a" seeks does not seek |
+| **M5b The add-on asks first** | nothing at install, the toolbar card as the only door, one site granted per press, the room confined to the joined tab, Leave (ADR-065) | R60-R62; a fresh install reads nothing on any page, joining from the card lands one tab on the room's page with its chat, a second tab of the same site is clean, and Leave takes it all away (`.scratch/phase-9-addon-gate/`) |
 | **M6 Rescue and Linux** | rescue relay, Linux build | R25, R58, R59; one stranded member is relayed while everyone else stays on the site; the relay has a visible on/off toggle in the window's chrome and never captures the host's picture (ADR-058) |
 | **M7 Portable build** | one self-contained executable, and a second with the browser engine bundled; no installer, no rework of the room logic | R38; copied into a fresh folder on a clean machine it starts a room and passes the two-window gate |
 | **v2 and later** | single-file library, subtitles for files, HLS relay, transcode, audio languages, Android | as written in §8, §9, §11 and research §23 |

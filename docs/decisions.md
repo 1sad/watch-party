@@ -46,7 +46,7 @@ converge on.
 
 **Rejected.** Broadcasting imperative "seek to 41:12 now" commands and hoping everyone applies them simultaneously.
 
-**Cost.** Requires a decent clock-offset estimate (ADR-003 depends on В§6.1 of the spec). Without it, the formula
+**Cost.** Requires a decent clock-offset estimate (ADR-003 depends on ВÂ§6.1 of the spec). Without it, the formula
 is confidently wrong.
 
 ---
@@ -262,7 +262,7 @@ and it is the library every reference project uses.
 
 **Decision.** Browser only, server-relayed control, one media at a time.
 
-**Why.** These are the three scope items that most plausibly explain Metastream's bug load (see research В§16):
+**Why.** These are the three scope items that most plausibly explain Metastream's bug load (see research ВÂ§16):
 shipping a browser, making correctness depend on five NATs, and building a queue nobody asked for.
 
 **Cost.** No desktop app, no "watch my local file without uploading" between friends. Deliberate.
@@ -401,7 +401,7 @@ the work. (b) Embedding a third-party chat (Discord widget) вЂ” external dep
 "same room" idea. (c) A separate always-on-top chat window as the *primary* UI вЂ” actually less fragile, but it
 loses the in-page context, so it is the fallback rather than the design.
 
-**Cost.** The overlay needs the four survival tricks in spec В§10.6 (shadow DOM, constructed stylesheet,
+**Cost.** The overlay needs the four survival tricks in spec ВÂ§10.6 (shadow DOM, constructed stylesheet,
 fullscreen re-parenting, keyboard/click isolation). That is a day of work and the main source of "it looks broken
 on site X" reports.
 
@@ -443,7 +443,7 @@ ad and tracker requests at the network level. The browser add-on is a later, *na
 navigate the tab to the room's page, sync it, carry chat.
 
 **Why.** Four of the riskiest problems in the add-on plan disappear entirely, because we own the browser instead of
-negotiating with someone else's page: the chat panel that gets lost when a site goes fullscreen (spec В§10.6), the
+negotiating with someone else's page: the chat panel that gets lost when a site goes fullscreen (spec ВÂ§10.6), the
 site's keyboard shortcuts stealing the chat input, strict page policies blocking our styling, and the background
 worker being killed mid-film. Ad filtering is a product requirement on these sites, and an app is where that
 belongs вЂ” an add-on cannot block ads for someone who does not already run an adblocker. It also avoids asking five
@@ -478,7 +478,7 @@ WebRTC/STUN/TURN.
 
 **Why.** It is the user's stated requirement, and it is sufficient because of what travels: only chat and
 play/pause/seek вЂ” kilobytes per second вЂ” never video, because in website mode every app streams from the site
-itself. The earlier blocker (see the tunnel research in `research.md` В§27) was bandwidth, and bandwidth is not on
+itself. The earlier blocker (see the tunnel research in `research.md` ВÂ§27) was bandwidth, and bandwidth is not on
 this path. Dropping WebRTC also drops NAT traversal *as a negotiation problem*: one side has an open door, the
 other dials out, which is what NAT is built to allow.
 
@@ -556,7 +556,7 @@ replaced by ordinary authority transfer (a returning member is a normal member, 
 
 **Amended 2026-11-29 (ADR-063).** "The owner has it always" holds only while the owner's room is the one that moved
 nothing: a seat that returns to a room whose authority has moved is an ordinary member, and `joinRoom` withdraws the
-owner's grant from that seat alone (T248; §14 row 5).
+owner's grant from that seat alone (T248; Â§14 row 5).
 
 ---
 
@@ -573,13 +573,13 @@ worth of the owner's upload, adds no link-hunting (ADR-007 stays intact вЂ” 
 legitimately has), and needs no new protocol beyond a request and an approval.
 
 **Rejected.** (a) Relaying for the whole room вЂ” spends the owner's upload for everybody and puts them squarely in
-the distributing position research В§9 and В§15 warn about. (b) A built-in link extractor вЂ” ADR-007. (c) Telling the
+the distributing position research ВÂ§9 and ВÂ§15 warn about. (b) A built-in link extractor вЂ” ADR-007. (c) Telling the
 stranded person to sort out their connection вЂ” the honest but useless answer.
 
 **Cost.** Only works where the page's stream is fetchable from the owner's machine outside the browser, which many
 sites make hard by tying URLs to the browser session: that is **E6**, and it may fail on some sites. The owner's
 upload carries that viewer for the whole film. And this is the single feature that makes the owner a distributor
-of someone else's stream, which is the risk research В§15 named вЂ” accepted by the user, recorded here.
+of someone else's stream, which is the risk research ВÂ§15 named вЂ” accepted by the user, recorded here.
 
 ---
 
@@ -603,7 +603,7 @@ and `open-questions.md` records that honestly rather than keeping them in a mile
 ## Research note вЂ” tunnels and public links (2026-11-16)
 
 Recorded because it was checked and the answer is what makes ADR-023 viable on a zero budget. Sources and dates in
-`research.md` В§27.
+`research.md` ВÂ§27.
 
 - **Tailscale Funnel** gives a public `https://machine.tailnet.ts.net` URL that outsiders can open with no client,
   but the bandwidth limit is **unpublished and non-configurable** (a third party measured ~7 Mbit/s вЂ” right at a
@@ -733,10 +733,10 @@ blocking.
 
 ## ADR-032 вЂ” Room changes are staged for two seconds before they commit
 
-> **Amended 2026-11-21 (ADR-029, `spec.md` В§5):** while a change is pending, the initiator's page is a **preview** вЂ”
+> **Amended 2026-11-21 (ADR-029, `spec.md` ВÂ§5):** while a change is pending, the initiator's page is a **preview** вЂ”
 > not a follower yet. No realignment runs against it, it sends no position reports, and no room command reaches it
 > until the window ends. On Cancel it navigates back and realigns to the committed room; on commit it becomes the
-> page, and the room's playback resets to position 0, paused (В§5, `pageCommitted`).
+> page, and the room's playback resets to position 0, paused (ВÂ§5, `pageCommitted`).
 
 > **Amended 2026-11-24 (phase 6, R31):** the stage is **five seconds**, not two вЂ” the owner found two too short to
 > catch a misclick. The countdown, the Cancel and the commit order are unchanged. The title and the "Why" paragraph
@@ -837,7 +837,7 @@ in its three-argument form with `WebResourceRequested` for ad filtering (R20; th
 `ContainsFullScreenElementChanged` for app-owned fullscreen (ADR-028), `AddScriptToExecuteOnDocumentCreatedAsync` вЂ”
 which runs before any page script and in child frames too вЂ” for blocking peer-to-peer plumbing (ADR-031),
 `PermissionRequested` for granting the page the `Autoplay` permission so a scheduled start is not refused by the
-autoplay policy (В§14), and `ExecuteScriptAsync`/CDP for driving the player (M2). The alternative hosts are thin
+autoplay policy (ВÂ§14), and `ExecuteScriptAsync`/CDP for driving the player (M2). The alternative hosts are thin
 cross-language wrappers over the same runtime вЂ” the Go, Rust and C++ "webview" libraries, Python's pywebview вЂ” which
 expose a single JS-evaluation bridge and none of those hooks. Choosing one of those is choosing to reopen this
 decision at M2. .NET is the supported path, it installs per user with no admin rights and no system change, and its
@@ -846,7 +846,7 @@ surface here is a few hundred lines that one person can read in a sitting.
 > **Amended 2026-11-21 (measurement, no new decision):** the `PermissionRequested` lever above is **not** a lever we
 > have. Measured on WebView2 runtime 157 (phase 1, ticket 01): it does not fire for autoplay, so nothing in the app can
 > grant the page the `Autoplay` permission that way. The rest of the capability list stands. What does let a scheduled
-> start play (`spec.md` В§14) is unmeasured; when it is measured, this line names it.
+> start play (`spec.md` ВÂ§14) is unmeasured; when it is measured, this line names it.
 
 > **Amended 2026-11-26 (ticket 184):** a start that fails says which of the two faults it is. No engine at all keeps
 > the missing-runtime sentence, which names both ways to get one. An engine that is installed and still will not start
@@ -907,7 +907,7 @@ v2, ADR-013). New in this phase:
   DOM.
 - **No HTTP framework** (`express`, `fastify`). The sidecar serves one page and one file: `node:http` plus `node:fs`
   is smaller than any framework's own dependency tree.
-- **No `mime` package.** File mode plays MP4/WebM and refuses the rest (R11, В§7.2), so a four-entry map
+- **No `mime` package.** File mode plays MP4/WebM and refuses the rest (R11, ВÂ§7.2), so a four-entry map
   (`mp4`, `m4v`, `webm`, `mov`) is the whole requirement.
 - **No `uuid` package.** `node:crypto` has `randomUUID`.
 - **No database, ORM or state library.** The room is in memory and stays there (ADR-010).
@@ -1006,7 +1006,7 @@ not.
 >
 > **Amended 2026-11-22 (ticket 37, the user's answer):** a room that holds a file **may take a page**. The address
 > bar stays available while a file plays, so that transition has a route, and the page commit clears the file in
-> every window: `media` becomes `null` in the same handler that sets `roomPage`, so `spec.md` В§4.2's invariant holds
+> every window: `media` becomes `null` in the same handler that sets `roomPage`, so `spec.md` ВÂ§4.2's invariant holds
 > from that moment and the site view is the one that is shown and navigated.
 >
 > **Amended 2026-11-22 (ticket 41, what the stage shows):** while a room that holds a file stages a page, the room is
@@ -1034,7 +1034,7 @@ not.
   to the app view together with the source frame's URL. App to site: a command is posted to the site view and handed to
   the bridge, which applies it to the elected player.
 - **With no page, there is no site view.** File mode hides it and the app view fills the window exactly as in M1: a
-  room is either a site or a file, never both (В§4.2), and the file-mode picture must not be squeezed into a column.
+  room is either a site or a file, never both (ВÂ§4.2), and the file-mode picture must not be squeezed into a column.
   The one exception is the staged preview described above: the room is still a file, the site view appears at once,
   and the column lasts only until the commit or the cancel.
 - **Popups never open a window.** A site view's `NewWindowRequested` is cancelled and the app says so in one line
@@ -1067,7 +1067,7 @@ relay and the fullscreen toggle are window mechanics, not product logic.
 
 ## ADR-039 - The room may sit a quarter of a second apart
 
-**Decision.** The correction ladder's deadband is **0.25 s**, not the 0.1 s borrowed from Syncplay (`spec.md` В§6.3): a
+**Decision.** The correction ladder's deadband is **0.25 s**, not the 0.1 s borrowed from Syncplay (`spec.md` ВÂ§6.3): a
 window within a quarter of a second of `expected` is left alone, and the rate nudge runs from 0.25 s up to 4 s - the
 1.5-4 s band nudges too - and the nudge stops when the gap is back under 0.25 s. The four-second hard seek, the
 "more than 1.75 s behind" trigger, the two
@@ -1079,7 +1079,7 @@ reason a person asked for. Asked how far apart two windows may be, the user answ
 A quarter covers the jitter and still corrects what a real stall needs.
 
 **Amended 2026-11-28 (ticket 221b2).** The deadband has one place it must not be applied: the end of the film. The
-comparison target was clamped by §4.5's seek bound (`duration - 0.25`), so a member standing correctly on the media's
+comparison target was clamped by Â§4.5's seek bound (`duration - 0.25`), so a member standing correctly on the media's
 own end read a drift of exactly 0.250 s - never inside the deadband - and the sidecar snapped it every ~5.4 s for as
 long as the room lasted (31 snaps, strikes to 104, measured on the owner's site). The rule is now: the target is bounded
 by the duration itself, and a report whose target has reached the media's end is not corrected at all. Seeking toward
@@ -1152,7 +1152,7 @@ whether WebView2 can be assumed - by measuring it on a machine that lacks it.
 
 **Rejected.** (a) Rewriting the room's logic in C# so the whole app is one .NET program: it would delete the constraint
 the user set (no rework), duplicate the timing maths that ADR-036 and `AGENTS.md` keep in one place, and buy nothing a
-bundled runtime does not. (b) Installer-only, as В§13 previously assumed: it needs trust and a click, and it cannot be
+bundled runtime does not. (b) Installer-only, as ВÂ§13 previously assumed: it needs trust and a click, and it cannot be
 carried on a stick. (c) A single build either way: without the browser it fails on a stripped Windows install, and
 with it, every share is ~300 MB for a machine that already had the engine. (d) A folder of files (exe, Node, page):
 that is a portable install, not one file, and the user asked for one.
@@ -1304,7 +1304,7 @@ friend reported as eight silent seconds - the router was answering, and the app 
 **Rejected.** Patching or forking the dependency: its API exposes no port, so a patch pins us to a private copy of a
 library to change one line, and the next upstream release re-opens it. Relying on NAT-PMP alone: routers that offer
 only UPnP would never work, and NAT-PMP is absent on many. Leaving it and reporting "no router answered" for ever:
-dishonest, because the router does answer, and `spec.md` В§14 asks for the true reason.
+dishonest, because the router does answer, and `spec.md` ВÂ§14 asks for the true reason.
 
 **Cost / risk.** A hundred and fifty lines or so against a protocol with real variants across vendors; SOAP faults have
 to be surfaced rather than swallowed; a mapping left behind must be removed when the room closes, or given a lease, so
@@ -1369,7 +1369,7 @@ window owns:
 - **The first screen** вЂ” invite and join. It shows the host's room **in full**: the room code, the invite link and
   its Copy button, the raw address-and-code fallback, the same-network link, the router's state ("Asking your router
   to open a portвЂ¦"), and when no public link exists the failure card with **Try again** and the manual port-forward
-  instructions (`spec.md` В§8, В§14). Below them is the join box and the line a failed link leaves. It has no picture,
+  instructions (`spec.md` ВÂ§8, ВÂ§14). Below them is the join box and the line a failed link leaves. It has no picture,
   no chat and no file picker.
 - **The watching screen** вЂ” the room. Pressing **Start a room** switches to it at once (the user's answer,
   2026-11-23), so a new room's link is in the invite bar from its first second. A guest who arrives by a link that
@@ -1454,7 +1454,7 @@ link is the host's to share.
 link are cleared, and the window's **entered** flag is reset, so the first screen is that machine's own front door
 again вЂ” its own sidecar's room, its own code and link. A bare socket close is **not** a room end: it keeps the
 watching screen with one lost-connection line and no retry control, because a wifi blip must not cost the room and
-rejoining is M3's (`spec.md` В§6's "connection drops", T17). Only a `roomOver` frame the room itself sent ends a room.
+rejoining is M3's (`spec.md` ВÂ§6's "connection drops", T17). Only a `roomOver` frame the room itself sent ends a room.
 The host's dead-sidecar page is unchanged: a sidecar that stops is a fault to report, not the end of a room.
 
 **Window size.** The first launch of a copy is maximised; after that the window reopens at the size and state it was
@@ -1495,7 +1495,7 @@ a row on a 640 px-wide window, which is why the bar's controls are one row and c
 
 ## ADR-048 - The room follows the page's own navigation, not only the address bar
 
-> **Amends nothing.** It completes R21 and `spec.md` В§1's second route ("or simply browses inside the app: search,
+> **Amends nothing.** It completes R21 and `spec.md` ВÂ§1's second route ("or simply browses inside the app: search,
 > pick a title, pick an episode"), which ADR-038's two views made possible but never wired. It lives beside ADR-032
 > (staged changes) and ADR-030 (personal choices stay in the window).
 
@@ -1525,7 +1525,7 @@ typed into the address bar:
   navigation the preview itself caused is ignored. The comparison uses `canonicalPage` (ADR-032's rule), so a
   trailing difference in case or a fragment never causes a second stage.
 - **What is shared is unchanged.** The room still stores `protocol//host/path`; the query string and fragment are
-  dropped (ADR-032, `spec.md` В§10.3), and which mirror, quality or subtitles the page is showing stays in each window
+  dropped (ADR-032, `spec.md` ВÂ§10.3), and which mirror, quality or subtitles the page is showing stays in each window
   (ADR-030).
 
 **What this answers.** On 2026-11-23 the user reported switching episode inside `animex.one`'s own thumbnail list: the
@@ -1546,7 +1546,7 @@ and the host still holds no room decision вЂ” it says where the site went, a
 people with no undo, against ADR-032. (b) Letting a guest's navigation change the room вЂ” R21's "whoever holds
 control", and it would turn a stray ad click into a page change for everyone. (c) Comparing the elected player
 frame's URL instead of the top document's вЂ” the player is often a cross-origin iframe, so its URL is not the room's
-page. (d) Sharing the query string so `?ep=2` sites follow too вЂ” it reverses В§10.3's "never store a tokenised link"
+page. (d) Sharing the query string so `?ep=2` sites follow too вЂ” it reverses ВÂ§10.3's "never store a tokenised link"
 for a convenience, and that is a separate ADR with the user's answer attached.
 
 **Cost.** One relayed message per navigation and per route change (a site that rewrites its address in a loop is
@@ -1554,16 +1554,16 @@ throttled by the bridge's change check, not by the room). A page whose episode l
 not followed; the address bar remains the way, and the limitation is written down rather than silently half-fixed. The
 bridge now carries one more responsibility, so every existing site test must still pass unchanged.
 
-**Amends.** Nothing. It adds the page half to `spec.md` В§7.1's realignment sentence, which now lists four moments - the
+**Amends.** Nothing. It adds the page half to `spec.md` ВÂ§7.1's realignment sentence, which now lists four moments - the
 new one "when the site changes its own address without a reload (an episode picked inside the site's own page, ADR-048)"
-- and it completes R21, whose second route ("or by browsing inside the app") В§1 described but nothing wired. The relay's
+- and it completes R21, whose second route ("or by browsing inside the app") ВÂ§1 described but nothing wired. The relay's
 whitelist and the bridge's message kinds gain `pageAddress`; nothing else about the two views changes.
 
 ---
 
 ## ADR-049 - The chat column is the room's log
 
-> **Amends nothing.** It gives `spec.md` В§4.6 its display and its lifetime, and it is the interface half of phase 6
+> **Amends nothing.** It gives `spec.md` ВÂ§4.6 its display and its lifetime, and it is the interface half of phase 6
 > (R42, R43). It builds on ADR-038's chat column and ADR-047's layout; neither changes.
 
 **Decision.**
@@ -1571,7 +1571,7 @@ whitelist and the bridge's message kinds gain `pageAddress`; nothing else about 
 - **A page or file change is announced.** When a page change commits or a file is picked, the authority posts one
   **system line** in the chat - "Moved to <address>", "Opened <file>" - in the same list as the messages and dimmed.
   It is posted at the commit, never at the stage: a cancelled five-second preview posts nothing (the stage was two seconds until 2026-11-24, ADR-032 as amended).
-- **Every message carries a small time**, drawn beside the author from the `ts` already on the wire (В§4.6). No new
+- **Every message carries a small time**, drawn beside the author from the `ts` already on the wire (ВÂ§4.6). No new
   field.
 - **A notice has an end.** The room's transient lines (mute for 10 s, "too many messages", "the player has not
   caught up", "put back") are notices, not chat: each is removed when its end arrives - a timer for the mute, the
@@ -1592,7 +1592,7 @@ whitelist and the bridge's message kinds gain `pageAddress`; nothing else about 
 - **The owner wears a crown** in the roster. Control may be granted (ADR-033), so the crown marks the room's owner,
   not whoever currently holds control.
 - **A member keeps one seat.** A reconnect reuses the stored member id (ADR-033 rule 1), and the roster shows only
-  members the authority has heard from: `offline` after 20 s of silence (В§4.4). A rejoin replaces a row; it never
+  members the authority has heard from: `offline` after 20 s of silence (ВÂ§4.4). A rejoin replaces a row; it never
   adds one.
 
 **Why.** The chat is where the evening is remembered, and the roster is a fact ("five of us"), not a list to scroll
@@ -1607,7 +1607,7 @@ computer runs the room.
 
 **Cost.** A shared notice store with an end and a dismiss; one system line per commit; one `/name` parser shared by
 the page and its test; a presence sweep in the sidecar. No field is added to `chat`: `ts` and `kind: 'system'` already
-exist (В§4.6). It does add `warning.retryAfterMs` (required) and `error.retryAfterMs` (optional), so a mute notice knows
+exist (ВÂ§4.6). It does add `warning.retryAfterMs` (required) and `error.retryAfterMs` (optional), so a mute notice knows
 its end; the seat's `hello.id` arrived with ADR-053, and `hello.proof` with `welcome.proof` with its 2026-11-25
 amendment.
 
@@ -1650,14 +1650,14 @@ from the last film applied to the new one.
 window to an ad. (c) Carry volume on the wire - R41 and ADR-030 say a personal choice stays in the window. (d) Trust
 the site's own position on a new episode - it is the site's memory, not the room's.
 
-**Cost.** Three reset points and one per-window latch; `В§4.2` and `В§5` gain the "a pick resets playback" line; the
+**Cost.** Three reset points and one per-window latch; `ВÂ§4.2` and `ВÂ§5` gain the "a pick resets playback" line; the
 bridge gains a volume store and a re-seek on metadata; ADR-048 gains its bound.
 
 ---
 
 ## ADR-051 - YouTube plays in a player the app owns
 
-> **Amends ADR-048** for one host (the put-back does not apply to the embed) and **В§10.3** for one host (the video id
+> **Amends ADR-048** for one host (the put-back does not apply to the embed) and **ВÂ§10.3** for one host (the video id
 > is kept in the room's address). It is the user's answer on 2026-11-24 to "how do sites like sync-tube.de and
 > watch2gether do it?"; R46.
 
@@ -1666,7 +1666,7 @@ bridge gains a volume store and a re-seek on metadata; ADR-048 gains its bound.
 - A YouTube address (`youtube.com/watch?v=<id>`, `youtu.be/<id>`, `youtube.com/shorts/<id>`) becomes the room's page
   like any other, and the room stores it **normalised to `https://www.youtube.com/watch?v=<id>`** - one form for one
   film, so a share link with a tracking parameter and a typed link are the same page. This is the one exception to
-  В§10.3's "never store a tokenised link": on YouTube the query **is** the film, not a session token. The address bar
+  ВÂ§10.3's "never store a tokenised link": on YouTube the query **is** the film, not a session token. The address bar
   shows what the room is on.
 - The picture for that page is **the sidecar's own embed page** (`/embed/youtube.html?id=<id>`), loaded in the site
   view and driven through the YouTube IFrame Player API: `playVideo()`, `pauseVideo()`, `seekTo(s, allowSeekAhead)`,
@@ -1697,7 +1697,7 @@ forbids embedding cannot be watched. No protocol change, no new dependency.
 
 ## ADR-052 - A pasted page keeps its query and its fragment
 
-> **Amends ADR-048's Rejected (d), and `spec.md` В§4.3 invariant 5, В§10.3 and R21.** The owner answered on 2026-11-24
+> **Amends ADR-048's Rejected (d), and `spec.md` ВÂ§4.3 invariant 5, ВÂ§10.3 and R21.** The owner answered on 2026-11-24
 > (phase 6, ticket 160): the whole pasted link is shared with the room.
 
 **Decision.** The page the room stores - the address every other window navigates to, and the address ADR-048's
@@ -1705,7 +1705,7 @@ put-back restores - carries the pasted address's **query string and fragment**, 
 still name the page; the query is part of what the sender meant by it. Two addresses that differ only in their query are
 two different pages, and a committed change to one of them is a change.
 
-**Why.** The previous rule (В§10.3, invariant 5) stripped the query so a tokenised or private link was never copied into
+**Why.** The previous rule (ВÂ§10.3, invariant 5) stripped the query so a tokenised or private link was never copied into
 the room. Ticket 160 measured what that costs: a pasted `вЂ¦/probe-2.html?x=1` reached the pasting window, the room's
 stored page, the guest's window and the put-back all as `вЂ¦/probe-2.html`, and every streaming site whose episode lives
 in the query lands five people on the front page. The owner's judgement is that a link shared with the four friends
@@ -1916,7 +1916,7 @@ minimal overlay in which only new messages appear; pointing at it brings the ent
 between "steps back" and "stays on screen" for the session. Chat is not a choice between the film and the conversation.
 
 **Why.** Measured on the owner's site, 2026-11-28: the site fullscreens the cross-origin `plyr.animex.one` **iframe** of
-1439 s. В§10.6's rule - re-parent the host into `document.fullscreenElement` - has nowhere to go there, because an
+1439 s. ВÂ§10.6's rule - re-parent the host into `document.fullscreenElement` - has nowhere to go there, because an
 `<iframe>` element renders none of its own DOM children; the panel stayed a child of `<html>` and the fullscreen picture
 had no panel in it at all (phase 8 ticket 221, read 3). The owner answered the same day: a translucent panel that goes
 minimal, with a pin. That is what makes fullscreen usable for a group that watches with the chat open.
@@ -1938,18 +1938,18 @@ in memory" is about the room's state, not about a button's.
 
 **Cost.** One panel now has two possible homes, so the code must be able to build it in a frame's document with its own
 chat port, and hide the other. The rule that keeps it honest: one panel renders at a time, and the one that renders is
-the one in the fullscreen document. A fourth control joins the panel (the pin), so В§10.6's "keep it genuinely simple"
+the one in the fullscreen document. A fourth control joins the panel (the pin), so ВÂ§10.6's "keep it genuinely simple"
 still binds: no threads, no reactions, no typing indicators.
 
 ## ADR-060 - "Align here" subtracts the room from my copy, and the offset has one home
 
 **Decision.** A member's `timelineOffset` is **how far that member's copy runs ahead of the room's**, and "Align here"
-sets it to `my.position - room.position`. §4.5 is amended to say so; its own `expectedFor = expected(room) + offset`,
-its sign table and §6.7's `target = expected + offset` are unchanged, and the derivation is the test: after a press,
+sets it to `my.position - room.position`. Â§4.5 is amended to say so; its own `expectedFor = expected(room) + offset`,
+its sign table and Â§6.7's `target = expected + offset` are unchanged, and the derivation is the test: after a press,
 `targetFor(room, {timelineOffset}) === my.position` — the picture does not move. `targetFor`, `reportFrom` and the align
 arithmetic live in `src/shared/timing.ts` and nowhere else: neither the page nor the authority re-derives the sign.
 
-**Why.** §4.5's setting line said `room.position - my.position`, which is the opposite of the offset its own formula,
+**Why.** Â§4.5's setting line said `room.position - my.position`, which is the opposite of the offset its own formula,
 its worked example ("a viewer whose copy runs 6 s ahead simply has `timelineOffset = +6`") and its sign table all
 describe. Ticket 230's worker implemented the surrounding arithmetic rather than the sentence, and its live read said
 why the code is right: with the prose's subtraction, a member on a dub with a 5 s front logo, aligned at 15 s against a
@@ -1968,7 +1968,7 @@ copies, not a preference, and a wrong choice would be chased for ever.
 
 **Cost.** One press is silent by construction, which means the ladder must not treat the member's own offset as drift:
 the report side subtracts nothing now, and the target side adds the offset once. The add-on's panel has no offset
-controls yet, so an add-on member cannot align itself (§4.5's scope reaches it in session 2 of M3).
+controls yet, so an add-on member cannot align itself (Â§4.5's scope reaches it in session 2 of M3).
 
 ---
 
@@ -1985,7 +1985,7 @@ epoch), and a seat's proof is replicated only as `sha256(proof)`, so a node that
 a re-dialling seat without being able to quote it. A node link is gated by the room code in `hello` (ADR-044) and is
 never a roster member. A browser guest and the add-on, which have no node, stay direct clients of the authority's app
 and end with it: one plain sentence, no retry loop. File mode is unchanged - a file room ends when the owner's app
-goes (§14).
+goes (Â§14).
 
 **Why.** The milestone's line is that the owner closes their app mid-film and nobody's picture stops (R22). The room
 lives in the host's sidecar, so it must be able to move to another app's sidecar, and a page cannot accept a
@@ -2041,18 +2041,18 @@ leaves the column, the default.
 
 **Decision.** `controllers` keeps the owner while the room's authority has not moved. A seat that joins or re-joins a
 room whose `authority.memberId` is another seat is an ordinary member: `joinRoom` does not leave the owner's grant on
-it, its room actions are refused with the same `not_controller` any member's are (R33), and it reads �14 row 5's one
+it, its room actions are refused with the same `not_controller` any member's are (R33), and it reads §14 row 5's one
 line ("someone else has the room") once. A room whose authority never moved is unchanged, and a grant given to a
 guest by hand is kept across that guest's reconnect (ADR-033 rule 1).
 
-**Why.** �14 row 5 says "rejoins as an ordinary member with a 'someone else has the room' notice; cannot reclaim", and
+**Why.** §14 row 5 says "rejoins as an ordinary member with a 'someone else has the room' notice; cannot reclaim", and
 M3's transfer (T247, `mesh`'s silence rung) made that row reachable: until T248 a returned host was re-granted the
 owner's control at join (ADR-030's "always includes the owner") and a real press on its page was applied by the new
 authority - measured on T239's row 5 (`state rev=17 reason=pause ... by=8a015d44-...`). Two rules cannot both be
 true, and a room that moved must not have two people able to act.
 
 **Rejected.** (a) Taking `owner` away from the returned seat - the owner's app still serves the room's file bytes and a
-file room still dies with it; �4.1's owner "never moves". (b) A new `authority` value or a second grant list -
+file room still dies with it; §4.1's owner "never moves". (b) A new `authority` value or a second grant list -
 `controllers` is the one list and the withdrawal is one predicate on join. (c) A notice the client derives from local
 memory - a restarted page has no memory, so the page reads it from the room's own snapshot (`owner === selfId &&
 authority !== selfId`).
@@ -2060,24 +2060,24 @@ authority !== selfId`).
 **Cost.** One predicate in `joinRoom`, and a grant that is re-given by hand after every transfer. A room where the
 returning owner is genuinely wanted back needs the new holder to grant it - which is what "cannot reclaim" means.
 
-**Amends.** ADR-030 (the owner's grant), and �14 row 5's wording is now the code's.
+**Amends.** ADR-030 (the owner's grant), and §14 row 5's wording is now the code's.
 
 
 ## ADR-064 - A node link carries `authorityChanged`, one hop, as the answer to a stale epoch
 
-**Decision.** �5's node link carries `peers`, `ping`, `pong` and `authorityChanged`. A node whose `lastEpoch` (on its
+**Decision.** §5's node link carries `peers`, `ping`, `pong` and `authorityChanged`. A node whose `lastEpoch` (on its
 `hello`) is ahead of this room's is the app that took the room: this app's `adoptNodeLink()` stands its room down and
 hands its windows to the peer the link came from, by that dial address, seat or no seat, and the window is told with
 the same `authorityChanged` frame a transfer sends. A hello whose epoch is behind is answered with `authorityChanged`
-and refused (`peerEpochStale`, `superseded`). The hello carries no holder seat; �5 gains no new field and no new
+and refused (`peerEpochStale`, `superseded`). The hello carries no holder seat; §5 gains no new field and no new
 frame.
 
 **Why.** M3's transfer moves the room after 20 s of silence, and the app that was frozen is still standing when it
 resumes: without the epoch crossing the node link it never learns the room moved (T247's live run: no mesh line at all
 after resume). The frame already exists for pages; sending it one hop on a node link is the smallest shape that
-carries a number already in �5's `hello`.
+carries a number already in §5's `hello`.
 
-**Rejected.** (a) A new `holderSeat` field on the node hello, so the returned host could be told by seat - �5 change
+**Rejected.** (a) A new `holderSeat` field on the node hello, so the returned host could be told by seat - §5 change
 for no gain: the address on the dialling link is a dial address and the step-down needs no seat (T247d). (b) A second
 frame type for node-to-node transfers - `authorityChanged` is already this message. (c) Only the returned host
 re-links and asks - its stale `wanted` list does not dial when the pair's rule names the other side, which is exactly
@@ -2086,3 +2086,45 @@ the ordering the live run showed.
 **Cost.** A node link can now carry one frame that is not a replica frame, so anything reading a node link's traffic
 must know two kinds of message; `readAuthorityChange` hardcodes `reason: 'link_closed'` today, and a future reader
 that wants the real reason must carry it. Recorded, not fixed.
+
+---
+
+## ADR-065 - The add-on asks first: nothing at install, one origin per press, the room in one tab
+
+**Decision.** The add-on's manifests declare **no** `host_permissions` and **no** declarative `content_scripts`. They
+declare `permissions: ["storage", "scripting"]`, an `action` whose `default_popup` is the toolbar card, and the site
+access in the optional grant key (`optional_host_permissions: ["<all_urls>"]`; the Firefox 121 shape is named in that
+manifest). Nothing on any page is loaded, injected or read until a person presses **Join** in the card and the browser
+asks, for the room's own origin only; `chrome.permissions.request` is called from the popup, the only place that may ask.
+The panel's own join box goes, because a content script cannot ask. The background keeps the joined tab's id and the
+room's address in extension storage, every verb carries a tab id, and a frame that is not the joined tab does nothing at
+all - no panel, no attribute, no port. `leave` removes the room, the registration and the site's grant. The phase that
+builds this is `.scratch/phase-9-addon-gate/`; its gate file is the proof.
+
+**Consequence, recorded before the build.** Chrome closes the card the moment its permission prompt is answered, so the
+pending join (invitation and intended tab id) is written to storage *before* the request and the background finishes the
+join from `chrome.permissions.onAdded` - otherwise the press would grant a site and then forget what it was for. Firefox
+121 has neither `optional_host_permissions` (it arrived in 128) nor ports in match patterns (bug 1362809), so its manifest
+carries `optional_permissions` and its pattern for the same room differs from Chrome's by the port. Both facts are the
+implementation's, not a reader's guess.
+
+**Why.** The owner, 2026-11-29: the add-on "is always on and has access to all data on all websites, which isn't good",
+it has "no user facing controls on the extension button", and "without joining it shouldn't be loaded". A watch-party
+room is a person's own evening on a site they chose, not a lens over their browsing: an add-on that reads every tab by
+default is a different product with a different risk. The card is also the only place a browser lets an extension ask for
+a site, so asking there is both the smaller permission and the only implementable one.
+
+**Rejected.** (a) Keep `<all_urls>` and gate only the code - the install prompt still says "read and change all your
+data on all websites", which is the owner's complaint, and a bug in the gate is then a lens over everything. (b)
+`activeTab` alone - the grant dies at the first navigation, and page following is a navigation by design (spec §10.3), so
+the joined tab would lose the room the moment the host opens the film. (c) One `<all_urls>` prompt at join - narrower in
+time, not in scope, and Chrome shows the same page-wide sentence. (d) A side panel instead of the in-page panel - it
+needs no site access for chat, but it throws away ADR-059's panel-inside-fullscreen and the owner's own answered choice
+of a translucent stepping-back panel. (e) Ask at each navigation from the page - a content script has no
+`permissions.request`, so that request would fail silently.
+
+**Cost.** Two presses where there was one: joining grants the room's origin, and a room that later follows to another
+site needs one more press that names that site (the card shows "Watch on `<site>`"). The boundary is code, not a browser
+primitive - Chrome's permissions are per origin, never per tab - so the second-tab read in `phase-9-addon-gate`'s gate is
+what keeps the claim honest, and a site granted once stays granted for that browser until Leave or the browser's own
+settings. The gated flow is also the first thing a friend meets, which makes the card's sentences part of the product.
