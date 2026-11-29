@@ -295,6 +295,11 @@ export type RoomEvent =
   // about a playhead, and the page's obeying half is where the DOM is (D3).
   | { type: 'state'; frame: StateFrame }
   | { type: 'nudge'; frame: NudgeFrame }
+  // 233 / §6.5: the gate is open - the room is waiting for this window's player
+  // to reach the seek's target. This client has no player, so the event is the
+  // question, and the answer comes back as `ackReady()` once the page's own
+  // elected element says it can play.
+  | { type: 'gate' }
   // 218 / §10.3: the room's page, at the two moments it arrives. `welcome` is the
   // snapshot a join carries (`welcome.room.page`); `pageCommitted` is the change
   // after it, and the sidecar sends that one to every socket by name
@@ -412,6 +417,15 @@ export class RoomClient {
   /** The one reconnect this ticket allows; a `welcome` earns it back. */
   private reconnects = 1
   private reports = 0
+  /**
+   * §6.5's gate: a count that only ever climbs (so no two gates share a number)
+   * and whether one is open right now. A `ready` frame opens one; a `state` - the
+   * room moving the playhead, which includes the gate's own release - closes it.
+   */
+  private gate = 0
+  private gateOpen = false
+  /** The gate this window has already answered. One ack per gate (T233). */
+  private ackedGate = 0
   private stopped = false
 
   constructor(options: RoomClientOptions) {
@@ -500,9 +514,26 @@ export class RoomClient {
     return true
   }
 
+  /**
+   * §6.5 step 3: the page's elected player can play the gate's seek, so this
+   * window answers the room (T233). One `readyAck` per gate however many times
+   * the page offers its answer - a page polls while a film loads, and a second
+   * ack would be the same answer said twice. False when no gate is open (or a
+   * `state` has released it), when this gate was already answered, or when the
+   * socket refuses the frame.
+   */
+  ackReady(): boolean {
+    if (!this.gateOpen || this.ackedGate === this.gate) return false
+    if (!this.send({ type: 'readyAck' })) return false
+    this.ackedGate = this.gate
+    return true
+  }
+
   /** Leave: close the socket, clear the timers, and reconnect to nothing. */
   stop(): void {
     this.stopped = true
+    // A gate belongs to the connection that asked it: nothing is open after this.
+    this.gateOpen = false
     this.clearTimers()
     const socket = this.socket
     this.socket = null
@@ -516,6 +547,8 @@ export class RoomClient {
   }
 
   private dial(): void {
+    // A gate belongs to the connection that asked it: a fresh dial has none.
+    this.gateOpen = false
     // T05 / ADR-061: the dial's own clock, and whether it ever got a connection -
     // a refusal is one round trip and a timeout is seconds, which is the whole
     // difference between "the app is gone" and "the link blinked".
@@ -612,6 +645,10 @@ export class RoomClient {
         return
       case 'state':
         // §5's one state frame: the room's decision, for the page to obey (210).
+        // T233: a `state` is also the gate's release - the room moving the
+        // playhead ends the seek this window was waiting to answer - so a page
+        // that offers its answer afterwards is offering it to nothing.
+        this.gateOpen = false
         this.emit({ type: 'state', frame })
         return
       case 'nudge':
@@ -619,12 +656,15 @@ export class RoomClient {
         this.emit({ type: 'nudge', frame })
         return
       case 'ready':
-        // §6.5: the room is waiting for this window to reach the seek's target.
-        // The page's own follower has already been told to seek there by the
-        // `state` that preceded this frame, so the answer is the frame itself -
-        // without it a room with an add-on member would wait out the whole 8 s
-        // deadline on every seek.
-        this.send({ type: 'readyAck' })
+        // §6.5 steps 2-3: the room is waiting for this window to reach the seek's
+        // target. The answer belongs to the **player** (T233), and this module has
+        // none - it has a socket and a clock (D3) - so it opens a gate and hands
+        // the question to the background, which asks the page and comes back
+        // through `ackReady()`. An add-on page that never answers lets the room's
+        // own 8 s deadline release the gate, exactly as §6.5 says.
+        this.gate += 1
+        this.gateOpen = true
+        this.emit({ type: 'gate' })
         return
       case 'error':
         this.refused(frame.code)

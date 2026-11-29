@@ -53,6 +53,7 @@ import {
 } from './room.ts'
 import {
   emptyView,
+  gateMessage,
   isJoinTarget,
   panelHomeMessage,
   pinMessage,
@@ -404,6 +405,15 @@ export function applyRoomEvent(event: RoomEvent): void {
       // nothing the panel shows depends on it.
       publishReports()
       return
+    case 'gate':
+      // 233 / §6.5: the room is waiting for this member's player to reach the
+      // seek's target, and the answer has to come from the player - which this
+      // worker has none of (D1a, D3). So the gate is asked of every page, and the
+      // one frame holding the elected element answers with `gateReady`. A page
+      // that cannot read a player answers nothing, and §6.5's 8 s deadline
+      // releases the room rather than an ack nobody's film stands behind.
+      sendToPorts(gateMessage())
+      return
     case 'state':
     case 'nudge':
       // 210: the room's decision goes to the pages untouched, with the clock
@@ -584,6 +594,13 @@ export function handleRequest(message: unknown, from: PortLike | null = null): R
     return null
   }
   if (request.type === 'chat' && typeof request.text === 'string') client?.sendChat(request.text)
+  if (request.type === 'gateReady') {
+    // 233 / §6.5 step 3: a page's elected player can play the gate's seek. The
+    // client keeps the one-ack-per-gate rule (`ackReady`), so a page that offers
+    // the same answer on several beats sends the room nothing extra.
+    client?.ackReady()
+    return null
+  }
   if (request.type === 'report') {
     // The five numbers and nothing else: a page cannot reach the room through
     // this path with anything but a measurement (T209's Safety line).

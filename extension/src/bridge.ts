@@ -20,7 +20,7 @@ import type {
   ReportFrame,
   StateFrame,
 } from '../../src/shared/protocol.ts'
-import type { OffsetEstimate } from '../../src/shared/timing.ts'
+import { GATE_READY_STATE, type OffsetEstimate } from '../../src/shared/timing.ts'
 import type { JoinTarget } from '../../src/ui/join.ts'
 
 /** The port the panel opens to the background. One name, both halves. */
@@ -83,12 +83,20 @@ export function isViewMessage(message: unknown): message is ViewMessage {
  * whether this document owns the fullscreen element, and (in the top document)
  * whether that element is a frame - so the background can name the one document
  * that draws the panel (ADR-059). T224c adds the fifth with the same shape: the
- * panel's pin, which is the session's rather than one document's.
+ * panel's pin, which is the session's rather than one document's. T233 adds the
+ * sixth: the player's word on §6.5's gate, which is the only ack the room takes.
  */
 export type RoomRequest =
   | { type: 'join'; target: JoinTarget; name: string }
   | { type: 'chat'; text: string }
   | { type: 'report'; frame: ReportFrame }
+  /**
+   * T233 / §6.5 step 3: this document's elected player is on the gate's seek and
+   * can play it (`readyState >= GATE_READY_STATE`). The background turns it into
+   * the one `readyAck` the socket sends for that gate; an offer for a gate that
+   * is not open - or already answered - is dropped.
+   */
+  | { type: 'gateReady' }
   | {
     type: 'fullscreen'
     token: string
@@ -107,6 +115,62 @@ export type RoomRequest =
    * every document with one value (`PIN_KIND` below).
    */
   | { type: 'pin'; pinned: boolean }
+
+/**
+ * §6.5's gate, as the background asks the page and the page answers it (T233).
+ *
+ * The ack has to come from the player, and the module that owns the socket
+ * (`room.ts`) has none - it has a socket and a clock (D3). So a `ready` frame
+ * becomes this message on every page, and the one frame holding the elected
+ * element answers through `GateAnswer` below. A page that cannot read a player
+ * answers nothing, and the room's own 8 s deadline releases the gate.
+ */
+export const GATE_KIND = 'wpAddonRoom:gate'
+
+export interface GateMessage {
+  kind: typeof GATE_KIND
+}
+
+export function gateMessage(): GateMessage {
+  return { kind: GATE_KIND }
+}
+
+export function isGateMessage(message: unknown): message is GateMessage {
+  if (typeof message !== 'object' || message === null) return false
+  return (message as { kind?: unknown }).kind === GATE_KIND
+}
+
+/**
+ * The page's own answer to §6.5's gate (T233): one ack per gate, and none until
+ * the elected player can play the seek. `GATE_READY_STATE` is the app's one
+ * number for "can play it" (`src/shared/timing.ts`), imported rather than
+ * re-typed, so the add-on and the app's two players cannot disagree.
+ *
+ * `asked()` on every `ready` frame the background relays, `answer()` with the
+ * element's own `readyState` - `null` where this document cannot read the
+ * elected element, which is the "no player" case: nothing is claimed. Once a
+ * gate is answered, later beats of the same gate are silent however ready the
+ * film has become, so the poll that catches a film reaching ready sends the
+ * room exactly one ack.
+ */
+export class GateAnswer {
+  /** The gate in question, and the one that was already answered. */
+  private gate = 0
+  private answered = 0
+
+  /** A `ready` frame arrived: a new gate, which may be answered once. */
+  asked(): void {
+    this.gate += 1
+  }
+
+  /** Whether this reading is the one ack the open gate gets. */
+  answer(readyState: number | null): boolean {
+    if (this.gate === 0 || this.answered === this.gate) return false
+    if (readyState === null || !(readyState >= GATE_READY_STATE)) return false
+    this.answered = this.gate
+    return true
+  }
+}
 
 /**
  * What the background tells its pages about reports (T209): how many report

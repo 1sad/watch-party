@@ -113,6 +113,8 @@ import {
 import { PLAYER_REPORT_TTL_MS, reportIsNewer, type FrameReport } from '../../src/shared/player.ts'
 import { readJoinLink, UNREACHABLE_ROOM } from '../../src/ui/join.ts'
 import {
+  GateAnswer,
+  isGateMessage,
   isPanelHomeMessage,
   isPinMessage,
   isReportsMessage,
@@ -1943,12 +1945,45 @@ export interface RoomBridge {
    * port is told the room again by the background's own connect path.
    */
   wake(): void
+  /**
+   * T233 / §6.5: offer the open gate's answer again. A `ready` frame asks at
+   * once, and a film that reaches the seek's ready state a beat later answers on
+   * the next poll - the room's 8 s deadline still bounds it. Nothing is sent
+   * while no gate is open or this document holds no player.
+   */
+  gate(): void
 }
 
 export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null = chromeRuntime()): RoomBridge {
-  if (runtime === null) return { wake: (): void => {} }
+  if (runtime === null) return { wake: (): void => {}, gate: (): void => {} }
   const sender = host.sender
   const obey = host.obey
+
+  /** T233: §6.5's gate, answered by the one frame that holds the elected film. */
+  const gate = new GateAnswer()
+
+  /**
+   * The elected element's own `readyState`, or null where this document cannot
+   * read it: the film is another frame's, or the element has gone. Null is the
+   * "no player" answer - nothing is claimed to the room, and §6.5's 8 s deadline
+   * releases the gate.
+   */
+  const readiness = (): number | null => {
+    const src = sender?.source ?? null
+    if (src === null || src === '') return null
+    const element = videoFor(src)
+    return element === null ? null : element.readyState
+  }
+
+  /** Offer the open gate's answer; a silent call while there is none to give. */
+  const answerGate = (): void => {
+    if (!gate.answer(readiness())) return
+    try {
+      openPort()?.postMessage({ type: 'gateReady' })
+    } catch {
+      // A port that went away mid-write: the next gate is a new question.
+    }
+  }
 
   /** The room's view as last sent, so a panel built later starts painted (T223). */
   let lastView: RoomView | null = null
@@ -2030,6 +2065,14 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
         // the elected film applies it once; every other frame has no element and
         // does nothing. From that apply on, the ordinary corrector owns it.
         obey?.onWelcome(message.playback, message.estimate)
+        return
+      }
+      if (isGateMessage(message)) {
+        // T233 / §6.5: the room is waiting for this member's player. The gate is
+        // asked of every frame; the one holding the elected film answers here if
+        // it can play the seek, and every other frame has no player to read.
+        gate.asked()
+        answerGate()
       }
     })
     opened.onDisconnect.addListener(() => {
@@ -2148,7 +2191,7 @@ export function connectRoom(host: RoomBridgeHost, runtime: ChromeRuntime | null 
 
   openPort()
 
-  return { wake }
+  return { wake, gate: answerGate }
 }
 
 /** The panel this page's script made, for the resize clamp and the key guard. */
@@ -2306,6 +2349,9 @@ function start(): void {
     // T223: every frame tells the background whether it owns the fullscreen
     // element. One report per change, so the poll costs a comparison.
     reportPanelHome()
+    // T233: a film that reached the gate's ready state after the frame arrived
+    // answers here, well inside §6.5's 8 s deadline.
+    bridge?.gate()
     if (reporter === null) {
       postCandidates()
       return
