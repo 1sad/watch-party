@@ -23,8 +23,8 @@ nothing is signed, uploaded or on a store - Firefox is unit-checked only and its
 account (ADR-057);
 **M3 "the room obeys"** (ready gate, buffering, reconnects, cinema mode - 7-9 tickets) follows it. 51 and 52 are `blocked` on
 the M3 plan (the phase record the owner keeps on their machine).
-**0.5.0 is the shipped build** — its portable files are attached
-to the `v0.5.0` tag in GitHub Releases; nothing is on a store or a server. The only status line kept current is the phase record on the owner's machine (`.scratch/<phase>/spec.md`) → `## Status`;
+**0.6.0 is the shipped build** — its portable files and both add-on files (the Firefox one signed by Mozilla as an
+unlisted build) are attached to the `v0.6.0` tag in GitHub Releases; nothing is on a store or a server. The only status line kept current is the phase record on the owner's machine (`.scratch/<phase>/spec.md`) → `## Status`;
 read it before believing any claim about what works. **The working record -
 specs, tickets, session notes, costs - is kept on the owner's machine and is not in this public repo**, so a fresh
 clone has the code and `docs/` only.

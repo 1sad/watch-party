@@ -33,24 +33,26 @@ program on your own network - no account, no server, and nothing about what you 
 says it **can't verify where this extension comes from**, which is true: it came from the release page, not the Web
 Store (ADR-057). If that is more than you want to hand over, do not install it; the app's own window works without it.
 
-## Firefox: a file, and for now a temporary load
+## Firefox: one signed file
 
-**4. Load the add-on for this session.**
+**4. Install the signed file.**
 
-![Step 4: Firefox's debugging page, with Load Temporary Add-on](images/step-4-firefox-debugging.png)
+**From 0.6.0 the release page carries a signed `.xpi`** - `watchparty-addon-<version>-firefox-signed.xpi`. Save it and
+open it from Firefox's Downloads list (or **Add-ons and themes > the gear > Install Add-on From File**), confirm the
+prompt, and Firefox keeps it across restarts. It is an unlisted build: nothing appears in Mozilla's public add-on list.
 
-**Firefox stays a temporary load per session until the owner signs the build.** That means: type `about:debugging` in
-the address bar, choose **This Firefox**, press **Load Temporary Add-on...** and pick `manifest.json` inside the
-unzipped Firefox folder. It works for the whole session and is gone when Firefox closes, so repeat it next time.
-
-**Once the owner has signed it**, a file ending in `.xpi` appears on the same release page: save it and open it, and
-Firefox installs it for good. Until that file is there, there is nothing to open.
+**Only while developing, an unsigned load.** The unsigned `watchparty-addon-<version>-firefox.zip` (and the unzipped
+folder inside it) loads from `about:debugging` > **This Firefox** > **Load Temporary Add-on...** > `manifest.json`. That
+works for one session and is gone when Firefox closes.
 
 ## For the owner, once per version
 
 - [ ] Submit `watchparty-addon-<version>-firefox.zip` to Mozilla as an **unlisted (self-distributed)** add-on - free,
       nothing in any public list - and wait for the automated validation.
-- [ ] Download the **signed** `.xpi` Mozilla sends back.
+- [ ] Download the **signed** `.xpi` Mozilla sends back (`npx web-ext sign --source-dir extension/dist/firefox
+      --channel unlisted --artifacts-dir release/amo --api-key <JWT issuer> --api-secret <JWT secret>`, keys from
+      `addons.mozilla.org/developers/addon/api/key/`). Mozilla names the file after the add-on's own id, not after the
+      zip: rename it to `watchparty-addon-<version>-firefox-signed.xpi`. Done for 0.6.0 on 2026-11-29.
 - [ ] Attach it to the GitHub release, beside the Chrome zip and this guide.
 
 Signing is the owner's Mozilla account and attaching is the owner's call; this repository stops at the files (D14).
