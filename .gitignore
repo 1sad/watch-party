@@ -22,3 +22,6 @@ logs/
 
 # The working record (specs, tickets, session notes, costs) stays on the machine and is not published
 .scratch/
+
+# T231: the peer-to-peer allow list is a machine's own file, written beside whatever folder the app runs from
+peer-allow.txt
