@@ -32,7 +32,7 @@ import {
   type HostHome,
 } from '../../extension/src/panel.ts'
 import { isPanelHomeMessage, panelHomeMessage } from '../../extension/src/bridge.ts'
-import { leaveDocument, PANEL_MARKS, Panel } from '../../extension/src/content.ts'
+import { leaveDocument, paintJoined, PANEL_MARKS, Panel } from '../../extension/src/content.ts'
 
 const SIZE = { width: 300, height: 380 }
 const VIEWPORT = { width: 1280, height: 800 }
@@ -289,6 +289,28 @@ test('the panel says joining is the toolbar icon, and has no join box left (T258
 
   assert.equal('join' in Panel.prototype, false, 'no press in a page can join any more')
   assert.equal('setJoinAddress' in Panel.prototype, false, 'and nothing fills a box that is gone')
+})
+
+/**
+ * T268: the line is shown in the one state the panel exists in.
+ *
+ * The case above reads the words; this one reads the paint. T258's `setJoined`
+ * hid the hint exactly when the panel was joined, so the only place a person
+ * ever saw the panel never told them where Leave lives. `paintJoined` is what
+ * `Panel.setJoined` paints its hint and field through, and the two stand-ins
+ * carry the one property the real elements answer with - so a unit case can read
+ * which of them is on screen without a DOM (D2).
+ */
+test('a joined panel shows the line naming the toolbar icon (T268)', () => {
+  const face = { hint: { hidden: true }, form: { hidden: true } }
+
+  paintJoined(face, true)
+  assert.equal(face.hint.hidden, false, 'joined, the panel still says where the toolbar icon is - and Leave with it')
+  assert.equal(face.form.hidden, false, 'and the entry field is the room\'s')
+
+  paintJoined(face, false)
+  assert.equal(face.hint.hidden, false, 'a panel with no room still says where joining is')
+  assert.equal(face.form.hidden, true, 'and the field waits for a room')
 })
 
 /**

@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 
 import { RoomClient, type AddonStore, type RoomEvent, type SocketLike, type Timers } from '../../extension/src/room.ts'
 import { GateAnswer } from '../../extension/src/bridge.ts'
-import { askJoinedTab, beginFrame, bootStep, JOINED_TAB_ASK, joinedAnswer, leaveDocument, version, type BootSite, type BootStep, type ChromeRuntime } from '../../extension/src/content.ts'
+import { askJoinedTab, beginFrame, bootStep, JOINED_TAB_ASK, joinedAnswer, leaveDocument, PANEL_MARKS, repairPanel, version, type BootSite, type BootStep, type ChromeRuntime, type Panel } from '../../extension/src/content.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
 import { GATE_DEADLINE_MS } from '../../src/shared/timing.ts'
 
@@ -389,4 +389,54 @@ test('a frame that never draws the tab\'s panel needs no repair: a live mark is 
   // And no mark at all is a fresh page, whatever the panel count says.
   assert.equal(bootStep({ root: { documentElement: { dataset: {} } }, hasPanel: false, top: true }), 'fresh')
   assert.equal(bootStep({ root: { documentElement: null }, hasPanel: true, top: true }), 'fresh')
+})
+
+/**
+ * T268: a Leave in the repaired document removes the panel the repair drew.
+ *
+ * T264's repair branch rebuilds the panel over the live boot's port, but it had
+ * no `onEnded`, so Leave took the live boot's panel and left the rebuilt one on
+ * the page. `repairPanel` is that branch's whole half, with its drawer and its
+ * port as parameters - so this read stands in for the DOM and the browser (D2)
+ * and follows the ticket: repair, then leave, then zero panels.
+ */
+test('a Leave in the repaired document leaves no panel behind (T268)', () => {
+  const dataset: Record<string, string | undefined> = { wpAddon: version, wpAddonRoom: 'ABC234' }
+  const root = { documentElement: { dataset } } as unknown as Document
+  // The live mark is here and its panel is gone: that is the repair case.
+  assert.equal(bootStep({ root, hasPanel: false, top: true }), 'panel')
+
+  const drawn: Array<{ destroyed: number; destroy(): void }> = []
+  const state = { kept: null as Panel | null, ended: null as (() => void) | null }
+
+  repairPanel({
+    draw: () => {
+      const panel = {
+        destroyed: 0,
+        destroy(): void {
+          panel.destroyed += 1
+        },
+      }
+      drawn.push(panel)
+      return panel as unknown as Panel
+    },
+    keep: (panel) => {
+      state.kept = panel
+    },
+    connect: (host) => {
+      state.ended = host.onEnded ?? null
+    },
+    root,
+  })
+
+  assert.equal(drawn.length, 1, 'the repair drew the tab\'s one panel again')
+  assert.equal(state.kept, drawn[0], 'and the document holds it, as a booted panel is held')
+  assert.notEqual(state.ended, null, 'it has the ending a booted panel gets - the fault T268 fixes')
+
+  state.ended?.()
+
+  assert.equal(drawn[0].destroyed, 1, 'Leave removes the rebuilt panel')
+  assert.equal(state.kept, null, 'and the document holds none: zero panels')
+  assert.equal(dataset.wpAddon, undefined, 'with every mark the page half wrote')
+  for (const mark of PANEL_MARKS) assert.equal(mark in dataset, false, `${mark} must go too`)
 })

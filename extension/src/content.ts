@@ -819,6 +819,29 @@ export interface PanelOptions {
   idleMs?: number
 }
 
+/** The two things a panel's joined state decides the look of. */
+export interface JoinedFace {
+  /** The DOM's own type: a legacy `hidden` may also be a string. */
+  hint: { hidden: boolean | string }
+  form: { hidden: boolean | string }
+}
+
+/**
+ * T258 / D4, T268: the panel's face for the room it has, or has not.
+ *
+ * The line naming the toolbar icon stays in **both** states. A content script
+ * cannot ask the browser for a site, so the card behind that icon is the one
+ * door - joining from it, and, once joined, Leave in it. T258 hid the line in
+ * exactly the state the panel exists in, so the one place a person sees the
+ * panel never told them where Leave was (T268). The entry field is the joined
+ * state's alone. Stated over the two elements, not the panel, so a unit case can
+ * read the painted state without a DOM (D2).
+ */
+export function paintJoined(face: JoinedFace, joined: boolean): void {
+  face.hint.hidden = false
+  face.form.hidden = !joined
+}
+
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
   const made = document.createElement(tag)
   made.className = className
@@ -1404,12 +1427,12 @@ export class Panel {
 
   /**
    * Whether the panel shows a room. T258 / D4: the hint where the join box was
-   * is shown while there is no room to show, and the entry field while there is.
+   * is shown in both states - T268: while joined it is the line that says where
+   * Leave is - and the entry field is the joined state's alone.
    */
   setJoined(joined: boolean): void {
     this.joined = joined
-    this.hint.hidden = joined
-    this.form.hidden = !joined
+    paintJoined({ hint: this.hint, form: this.form }, joined)
     this.members.textContent = joined ? this.memberText(this.memberCount) : ''
   }
 
@@ -2379,6 +2402,42 @@ export async function beginFrame(
   return true
 }
 
+/** What a repair needs from the document it runs in; stand-ins in a unit case. */
+export interface RepairSite {
+  /** Draw the one panel this repair stands in for. */
+  draw: () => Panel
+  /** Where the document keeps its panel - and where Leave puts it back to none. */
+  keep: (panel: Panel | null) => void
+  /** Open the rebuilt panel's own port (`connectRoom` in a page). */
+  connect: (host: RoomBridgeHost) => void
+  /** The document `leaveDocument` takes the marks from. */
+  root: Document
+}
+
+/**
+ * T264 / T268: the "live mark, no panel" repair's whole half.
+ *
+ * A page took the live boot's panel away, so one is drawn again, painted over
+ * its own port. It adds nothing else: the live boot still owns the poll, the
+ * listeners, the election and the fullscreen claim, and a second of each would
+ * be the very doubling T264 removes. The rebuilt panel ends exactly as a booted
+ * one does (T268) - Leave's `onEnded` takes it and every mark the page half wrote
+ * with it, instead of leaving an orphan on the page.
+ */
+export function repairPanel(site: RepairSite): void {
+  const panel = site.draw()
+  site.keep(panel)
+  site.connect({
+    panel: () => panel,
+    sender: null,
+    obey: null,
+    onEnded: (): void => {
+      leaveDocument(panel, site.root)
+      site.keep(null)
+    },
+  })
+}
+
 function start(step: BootStep = 'fresh'): void {
   if (step === 'rejoin') return
   boot()
@@ -2389,11 +2448,17 @@ function start(step: BootStep = 'fresh'): void {
     // else: the live boot still owns the poll, the listeners, the election and
     // the fullscreen claim, so a second of each would be the very doubling this
     // ticket removes.
-    currentPanel = new Panel()
-    // T211b: the guard this boot installed (a repair is not a `rejoin`, so `run`
-    // put one on the window) answers for this panel from now on.
-    guardPanel = currentPanel
-    connectRoom({ panel: () => currentPanel, sender: null, obey: null })
+    repairPanel({
+      draw: () => new Panel(),
+      // T211b: the guard this boot installed (a repair is not a `rejoin`, so
+      // `run` put one on the window) answers for this panel from now on.
+      keep: (panel) => {
+        currentPanel = panel
+        guardPanel = panel
+      },
+      connect: connectRoom,
+      root: document,
+    })
     return
   }
   const reporter = top ? new FilmReporter() : null
