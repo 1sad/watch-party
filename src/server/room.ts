@@ -95,7 +95,11 @@ export interface RoomState {
   /** The window's own member; `null` until it joins. A guest can never be it. */
   owner: string | null
   authority: { memberId: string; epoch: number }
-  /** Always `[owner]` in M1 (phase slice §5); grants are T33. */
+  /**
+   * ADR-030, ADR-033: who may move the room, in the order they were granted it.
+   * `setControllers()` is the only writer (T245), and whoever changes it says so
+   * in a `members`/`roomState` frame, so no window keeps the answer it joined with.
+   */
   controllers: string[]
   page: string | null
   /** ADR-032's staged page: in the room, invisible to every client, until it commits. */
@@ -218,10 +222,39 @@ function seatIsProved(room: RoomState, id: string, presented: string): boolean {
 }
 
 /**
+ * T245 / ADR-030, ADR-033: the room's one write of `controllers`, and the one
+ * answer to "did who-holds-control move?".
+ *
+ * Every path that changes the holders calls this and sends the roster to
+ * everyone when it returns `true` - a `members` frame carries each row's own
+ * `controllers` and the snapshot carries this list - so a promotion, a claim, a
+ * transfer with the host role and the grant a reconnect restores all reach every
+ * window, and a repeat that changes nothing sends nothing. Before T245 the value
+ * rode only on `welcome`, so a window that had not just joined kept acting on
+ * the control it was seated with (T240's stale belief, R33).
+ *
+ * A grant is a set: an id already held is not a change. The room keeps the order
+ * the holders were granted in, which is the order the roster names them in.
+ * `revision` belongs to the caller: both callers here (a join, the room ending)
+ * are already one write of the room, and §4.3 invariant 2 counts the change, not
+ * the field. A later grant path must bump it with its own write.
+ */
+export function setControllers(room: RoomState, ids: readonly string[]): boolean {
+  const next = [...new Set(ids)]
+  const same =
+    next.length === room.controllers.length &&
+    next.every((id, index) => room.controllers[index] === id)
+  if (same) return false
+  room.controllers = next
+  return true
+}
+
+/**
  * Adds the member, and settles the owner seat the first time the window's own
- * page arrives. A connection from a guest can never take it: control is the
- * owner's alone in M1 (ADR-030, phase slice §5), so `controllers` is only ever
- * `[owner]`.
+ * page arrives. A connection from a guest can never take it: the owner is granted
+ * control by the room itself (ADR-030), and that grant is the first one
+ * `setControllers()` records - every other way of getting control is a later
+ * grant, a claim or the host role moving (ADR-033).
  *
  * T148 / ADR-033 rule 1: a member's id is its seat. A join that names an id the
  * room already holds **reuses that row** - the join time, the name and any
@@ -278,7 +311,7 @@ export function joinRoom(
   if (room.owner === null && options.isLocal) {
     room.owner = member.id
     room.authority = { memberId: member.id, epoch: room.authority.epoch }
-    room.controllers = [member.id]
+    setControllers(room, [member.id])
   }
   room.revision += 1
   return { ok: true, member, proof, seatClaimRefused }
@@ -610,7 +643,7 @@ export function discardRoom(room: RoomState, now: () => number = Date.now): void
   room.closed = true
   room.owner = null
   room.authority = { memberId: '', epoch: room.authority.epoch }
-  room.controllers = []
+  setControllers(room, [])
   room.page = null
   room.pendingPage = null
   room.media = null
@@ -869,13 +902,24 @@ function wireMedia(media: RoomMedia): Media {
   }
 }
 
-/** Members in join order, each with the label the roster shows (§4.1, names.ts). */
+/**
+ * Members in join order, each with the label the roster shows (§4.1, names.ts)
+ * and, since T245, whether that seat holds the room's control. The roster is
+ * ADR-033's own "the roster shows who has it", so the row carries the answer: a
+ * `members` frame is the one every window already listens to, and a grant, a
+ * claim or a transfer therefore moves every window's belief without a reload -
+ * rather than only the belief of whoever joined last.
+ */
 export function wireMembers(room: RoomState): WireMember[] {
   const members = [...room.members.values()].sort(
     (left, right) => left.joinedAt - right.joinedAt || (left.id < right.id ? -1 : 1),
   )
   const labels = displayNames(members)
-  return members.map((member) => ({ ...member, displayName: labels.get(member.id) ?? '' }))
+  return members.map((member) => ({
+    ...member,
+    displayName: labels.get(member.id) ?? '',
+    controllers: room.controllers.includes(member.id),
+  }))
 }
 
 /** The label this member's row shows, for a system sentence (§4.6, names.ts). */

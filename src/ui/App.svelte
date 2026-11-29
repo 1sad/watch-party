@@ -1381,6 +1381,11 @@
       differentCopies = frame.membersWithDifferentSource
     } else if (frame.type === 'members') {
       members = frame.members
+      // T245 / R33: ADR-033's "the roster shows who has it", so the frame that
+      // moves the roster is the frame that moves control too. A grant, a claim or
+      // someone leaving the room reaches this window's belief here - the reason
+      // this page can no longer act on the control it was seated with.
+      controllers = frame.members.filter((member) => member.controllers).map((member) => member.id)
     } else if (frame.type === 'chat') {
       // T22: one line per frame, the sender and the length - never the text,
       // and ASCII whatever was typed (`AGENTS.md` rule 10). Dev-only like the
@@ -1417,6 +1422,11 @@
       authorityMemberId = frame.room.authority.memberId
       epoch = frame.epoch
       roomNodes = frame.nodes ?? []
+      // T245 / R33 / ADR-033 rule 2: control moves with the host role, and the
+      // frame that says the room has a new host is the room's own snapshot - so
+      // the windows that did not take it learn the new holder here, without a
+      // reload and without waiting for a roster change that may never come.
+      controllers = frame.room.controllers
     } else if (frame.type === 'authorityChanged') {
       // T03 / `spec.md` §4.4 rule 2, ADR-033: the room has a new host. One line,
       // and nothing else moves - the player is not reloaded or remounted, and
@@ -1904,9 +1914,13 @@
    */
   let replacedPending = false
   /**
-   * §4.1's controllers, as the last `welcome` stated them. ADR-030's one writer
-   * decides, but this window also has to: a guest's click on the site's own
-   * player is corrected back rather than sent to a room that would refuse it.
+   * §4.1's controllers, as the room last stated them - the `welcome` snapshot,
+   * every `members` frame after it, and the `roomState` a transfer sends. ADR-030's
+   * one writer decides, but this window also has to: a guest's click on the site's
+   * own player is corrected back rather than sent to a room that would refuse it.
+   * T245: it is no longer the snapshot this window joined with - a window that
+   * kept that belief sent commands the room refused and treated a control it did
+   * not have as its own (R33, T240's `Friction:`).
    */
   let controllers: string[] = []
   /** The reason of the last `state`, so a correction re-applies the room under the same name. */

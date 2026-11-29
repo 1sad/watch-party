@@ -40,6 +40,16 @@ export interface Member {
  */
 export interface WireMember extends Member {
   displayName: string
+  /**
+   * T245 / ADR-030, ADR-033: whether this seat holds the room's control, as the
+   * room decided it. The row carries it because ADR-033 says the roster shows who
+   * has it and because `members` is the frame every window already listens to - a
+   * grant, a claim or a transfer therefore moves every window's belief without a
+   * reload, instead of only the belief of the window that just joined (R33: a
+   * grant survives a reconnect, control moves with the host role, anyone can
+   * claim it when nobody has it).
+   */
+  controllers: boolean
 }
 
 export interface Playback {
