@@ -402,6 +402,7 @@ Appended rather than inserted, so ticket numbers stay continuous (T1…T30).
 | The room dies with the owner in file mode and someone expected otherwise | low | say it before the film starts; that is the only honest answer |
 | The add-on's own corrector fights the sidecar's, or a site's fullscreen hides the panel | medium | the add-on obeys and never initiates (D1a), and ADR-059 draws the one panel in the fullscreen element's own document; measured: 64 s of playing with 0 seeks and 0 rate changes on either side (221b), and the panel in the real site's fullscreen picture (221, read 3) |
 | Scope creep (library, transcoding, queue, phone app) | high | ADR-027 and §0; anything not in `spec.md §2` needs a new ADR |
+| An integration case that fails under load and passes alone | medium | `tests/integration/harness.test.ts` T167 reads `rostersBefore` at ~1131 while the sweep's own `members` frame may not have landed inside the suite's 1500 ms budget. Failed in two full runs during M4 (tickets 04 and 08 of `.scratch/m4-peer-mesh/`), passed every time in isolation. Not fixed: a red run of that case alone is not a regression - re-run before believing it, or give the case a longer budget |
 
 ### Measured 2026-11-23 - what a caller who knows only the address can reach
 

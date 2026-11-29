@@ -2002,6 +2002,9 @@ changed. ADR-046 stands: a file room still ends with its owner.
 
 **Cost.** This is the largest topology change in the project: every window's room connection is one local hop longer,
 each app now holds the room's chat tail (plain text, the same trust the room's HTTP already assumes - ADR-023), and a
-mesh of N apps is N(N-1)/2 links. E7's cross-network half (three machines, three networks) is the owner's check; one
+mesh of N apps is N(N-1)/2 links. As built, `roomState` is broadcast to every socket rather than only to node links, so
+a browser guest or the add-on receives every seat's `proofHash` too - harmless (a hash, and a page ignores a frame it
+does not know), but it is a node's frame travelling on a page's socket, and narrowing the fan-out belongs with the
+node links themselves. E7's cross-network half (three machines, three networks) is the owner's check; one
 machine can rehearse the kill.
 
