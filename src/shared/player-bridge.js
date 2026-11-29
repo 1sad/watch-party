@@ -27,7 +27,10 @@
  * window either. Since T104 it
  * posts a fourth, `pageAddress`, from the top document only (ADR-048): the only
  * document whose address is the room's page, and the host relays it from there
- * alone. Since T157 the same script carries a **second site driver**: a document
+ * alone. Since T236b a fifth, `input`: a pointer movement or a keypress in this
+ * document, throttled, so the app view's floating chat panel knows a person is
+ * there (R28) - the host relays it as `siteInput` and it is no site event, so the
+ * kinds a page can report are still the ones above. Since T157 the same script carries a **second site driver**: a document
  * that owns `window.__wpYouTube` (the app's own YouTube embed, ADR-051) reports
  * the IFrame player's numbers and takes the room's commands through the API's
  * methods, because that player is an iframe this document cannot see past. It is plain
@@ -58,6 +61,16 @@
   // T104, ADR-048: the top document's own address, relayed by the host when the
   // sender is the top document. A frame's address is its own, never the room's.
   var PAGE_ADDRESS = 'pageAddress'
+  // T236b, R28: a person is in this document's picture. In cinema the chat panel
+  // floats over the site view, so the pointer and the keys are in *this* document
+  // and nowhere else; the host relays this one as `siteInput` (T236) and the app
+  // view's fade reads it. It is not a site event and no report is read from it.
+  var INPUT = 'input'
+  // A pointer crossing the picture fires events far faster than R28's three-second
+  // fade needs to hear about them: five a second is prompt and a room can afford
+  // it. `Date.now()` because this file may not assume `performance` is intact.
+  var INPUT_GAP_MS = 200
+  var lastInputAt = 0
 
   // A report never repeats faster than this while the candidate set is the
   // same; a changed set may go sooner, but not more than four times a second.
@@ -910,6 +923,22 @@
   }
 
   /**
+   * T236b / R28: a pointer moving over the picture, or a key pressed in it, is
+   * posted as `input` - one message per `INPUT_GAP_MS` at most, whatever the
+   * pointer does. Only which kind of thing happened is said: the app view owns
+   * what a wake means (`ui/cinema.ts`) and the host owns nothing (ADR-034). A
+   * `pointerdown` is deliberately not a wake of its own here: a press that moves
+   * the pointer is heard as the movement, and the gesture route above already
+   * hears the press itself.
+   */
+  function onInput(event) {
+    var at = Date.now()
+    if (at - lastInputAt < INPUT_GAP_MS) return
+    lastInputAt = at
+    post({ kind: INPUT, input: event && event.type === 'keydown' ? 'key' : 'pointer' })
+  }
+
+  /**
    * T145 item 2: the picture area's one line and its Play button. This is the
    * first half of M3's T19. The press that starts the picture has to be made in
    * this document: the app view's chat column is a different one, and a press
@@ -1276,6 +1305,11 @@
       if (typeof document.addEventListener === 'function') {
         document.addEventListener('pointerdown', onGesture, true)
         document.addEventListener('keydown', onGesture, true)
+        // T236b / R28: the same document, the same capture phase. A keydown has two
+        // listeners here - the retry's and this one - and both hear it: the retry
+        // needs the gesture, the fade needs the fact that a person is there.
+        document.addEventListener('pointermove', onInput, true)
+        document.addEventListener('keydown', onInput, true)
       }
     } catch (error) {
       // A page that broke its own events keeps the beat and loses the gesture.

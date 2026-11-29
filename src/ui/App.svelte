@@ -1736,6 +1736,16 @@
       return
     }
 
+    // T236b / R28: the bridge in the site view heard a pointer movement or a
+    // keypress there. In cinema the host floats this page over that view, so the
+    // picture is the other document and its pointer never reaches the window's
+    // own two handlers - this is that wake. Nothing is focused and nothing is
+    // scrolled: the person is watching the picture, and only the panel returns.
+    if (kind === 'siteInput') {
+      wakePanel()
+      return
+    }
+
     if (kind === 'picked') {
       const path = (message as { path?: unknown }).path
       if (typeof path !== 'string') {
