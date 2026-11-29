@@ -153,8 +153,8 @@ unaffected (ADR-024, §4.4).
 | R57 | The plain address is a way in for the app too: an app window accepts a pasted `http://<address>:<port>/join?c=<code>` address exactly as it accepts its own join link, joining the same room, so one link can be sent to everyone | pasting the plain address into the app's field joins the room the hosting app is in, on the same seat and the same code, and a malformed or foreign address is refused in words (ADR-054) |
 | R58 | A room can be watched in a browser whatever it is on: a browser guest watches a room whose page is an ordinary streaming website, not only a file or a YouTube video, installing nothing; where a site's own player cannot be driven from another page, the picture reaches the guest by one of the two routes already planned - the extension a guest installs (M5, R18/R19) or the host's relay (M6, R25) - and the first site tested is one the owner names (animex.one, 2026-11-26); the route is an add-on for **Chrome and Firefox**, installed from this project's GitHub releases, and the host's relay in a later phase (ADR-057) | a browser guest in the owner's named site room sees the picture, and one play, one pause and one seek from the host reach it and stay inside the deadband; that room's route is named (extension or relay); a browser without the extension still reads the sentence R54 requires (ADR-006 as amended; E2 and E6 still unmeasured) |
 | R59 | The relay is the host's choice and it is on screen: a **visible toggle**, placed in the window's own chrome where it already has room (the room strip or the chat column's head - never a hidden settings screen), turns the room's relay on or off and shows its state without hovering; what the toggle means is **reusing the site's own stream**, the route preferred over any capture, and **capturing the host's picture and sound is not in scope** - if it is ever added it gets its own separate toggle, is never switched on as a fallback, and cannot be turned on by default (ADR-058) | the toggle's two states are shown and photographed in the app's window, and turning it off stops the relay; a room with relay on serves guests a plain video inside the deadband; nothing in the page or the app can switch capture on, and no other setting toggles it (the default state is the owner's to say when M6 is planned) |
-| R60 | The add-on asks first: nothing is loaded, injected or read on any page until a person presses **Join** in the toolbar card - no host permission and no content script at install, one origin granted from that press, per site | a fresh install leaves `document.documentElement.dataset.wpAddon` `undefined` and no panel on any page, and the manifest the browser loaded declares no site access (ADR-065) |
-| R61 | One site at a time, and it is named: joining grants the room's own origin, and a site the room later follows to is granted by a press in the card that names it - never "all sites", never silently at a navigation | the card's prompt for a room on `192.168.1.5:8123` names that one origin; a room following to another site offers "Watch on &lt;site&gt;" and reads nothing there until it is pressed (ADR-065) |
+| R60 | The add-on asks first: nothing is loaded, injected or read on any page until a person presses **Join** in the toolbar card - no host permission and no content script at install, one press granting the origins that join needs and never all sites | a fresh install leaves `document.documentElement.dataset.wpAddon` `undefined` and no panel on any page, and the manifest the browser loaded declares no site access (ADR-065) |
+| R61 | One site at a time, and it is named: joining grants, in one prompt, the room's own origin and the origin of the page the room is watching, and a site the room later follows to is granted by a press in the card that names it - never "all sites", never silently at a navigation | the card's prompt for a room on `192.168.1.5:8123` watching a video on another site names both origins; a room following to a third site offers "Watch on &lt;site&gt;" and reads nothing there until it is pressed (ADR-065) |
 | R62 | A joined room lives in one tab: another tab of the same site has no panel, no chat and sends no film report, and **Leave** ends the room, the panel and that site's grant in the joined tab | in a second tab of the joined site the attribute and the panel are both absent, one message from the joined tab appears once in the app's chat, and Leave leaves the tab a plain page (ADR-065; `phase-9-addon-gate` D3) |
 
 Rows tagged *v2* are requirements that survive the reordering (ADR-027) but are not built in v1. Nothing was
@@ -688,16 +688,16 @@ player, carry chat. No local files, no relaying, no media library. ADR-022 expla
 cannot do that the app can.
 
 ```
-manifest.json   MV3; no host_permissions and no content_scripts; optional_host_permissions ["<all_urls>"], and one origin
-                is granted by a press in the toolbar card, never at install (ADR-065)
+manifest.json   MV3; no host_permissions and no content_scripts; optional_host_permissions ["<all_urls>"], and a join
+                grants its two origins in one press in the toolbar card, never at install (ADR-065)
 content.js      loaded only on a granted origin and only while a tab is joined; find the playing <video> (incl. shadow
                 DOM and a cross-origin player frame, §10.1), in every frame report play/pause/seeked/ratechange +
                 currentTime; apply commands; suppress echoes
 background.js   owns the room's one WebSocket, so the page holds only the panel; keeps the seat and the joined tab's id
                 in extension storage
-popup           the toolbar card is the door: the invitation goes in there, Join grants that room's origin and takes the
-                tab to the page the room is watching; Leave ends it. The panel on the page is the room's chat once joined
-                (§10.6), not a second way in
+popup           the toolbar card is the door: the invitation goes in there, Join grants the room's origin and the film's
+                in one prompt and takes the tab to the page the room is watching; Leave ends it. The panel on the page is
+                the room's chat once joined (§10.6), not a second way in
 ```
 
 ### 10.1 Frame election
@@ -773,7 +773,7 @@ Both are Manifest V3, but the background differs and one manifest cannot be ship
 `npm run addon` writes what ships, `extension/dist/chrome/` and `extension/dist/firefox/`, each with `content.js`,
 `background.js`, `popup.html`, `popup.js` and `manifest.json`. **No host permission and no content script is declared**
 (ADR-065): permissions are `storage` and `scripting`, the site access is the optional grant a press in the card asks for,
-and the content script is registered for that one origin while a tab is joined (§10.2). The version comes from
+and the content script is registered for the granted origins while a tab is joined (§10.2). The version comes from
 `package.json` and is stamped into both manifests and both bundles, so the page's marker and the installed add-on cannot
 drift (installed and measured as 0.5.0). Firefox is checked by unit tests only so far; nothing has been run in a real
 Firefox.

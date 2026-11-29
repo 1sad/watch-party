@@ -2089,30 +2089,36 @@ that wants the real reason must carry it. Recorded, not fixed.
 
 ---
 
-## ADR-065 - The add-on asks first: nothing at install, one origin per press, the room in one tab
+## ADR-065 - The add-on asks first: nothing at install, one press per join, the room in one tab
 
 **Decision.** The add-on's manifests declare **no** `host_permissions` and **no** declarative `content_scripts`. They
 declare `permissions: ["storage", "scripting"]`, an `action` whose `default_popup` is the toolbar card, and the site
 access in the optional grant key (`optional_host_permissions: ["<all_urls>"]`; the Firefox 121 shape is named in that
 manifest). Nothing on any page is loaded, injected or read until a person presses **Join** in the card and the browser
-asks, for the room's own origin only; `chrome.permissions.request` is called from the popup, the only place that may ask.
+asks, once, for the two origins that join needs: the invitation's own and the origin of the page the room is watching
+(amended 2026-11-29 - the owner's answer, below); `chrome.permissions.request` is called from the popup, the only place
+that may ask.
 The panel's own join box goes, because a content script cannot ask. The background keeps the joined tab's id and the
 room's address in extension storage, every verb carries a tab id, and a frame that is not the joined tab does nothing at
-all - no panel, no attribute, no port. `leave` removes the room, the registration and the site's grant. The phase that
+all - no panel, no attribute, no port. `leave` removes the room, the registration and every grant the join's press took. The phase that
 builds this is `.scratch/phase-9-addon-gate/`; its gate file is the proof.
 
 **Consequence, recorded before the build.** Chrome closes the card the moment its permission prompt is answered, so the
 pending join (invitation and intended tab id) is written to storage *before* the request and the background finishes the
-join from `chrome.permissions.onAdded` - otherwise the press would grant a site and then forget what it was for. Firefox
-121 has neither `optional_host_permissions` (it arrived in 128) nor ports in match patterns (bug 1362809), so its manifest
-carries `optional_permissions` and its pattern for the same room differs from Chrome's by the port. Both facts are the
-implementation's, not a reader's guess.
+join from `chrome.permissions.onAdded` - otherwise the press would grant a site and then forget what it was for. The page
+a room is watching is the room's own to tell, so the press first reads that room's state (the card's own wait) and then
+asks for its two origins in one call; a room watching nothing, or a read that fails, grants the invitation's origin alone
+and the film site arrives as `Watch on <site>`. Firefox 121 has neither `optional_host_permissions` (it arrived in 128)
+nor ports in match patterns (bug 1362809), so its manifest carries `optional_permissions` and its pattern for the same
+room differs from Chrome's by the port. Both facts are the implementation's, not a reader's guess.
 
 **Why.** The owner, 2026-11-29: the add-on "is always on and has access to all data on all websites, which isn't good",
 it has "no user facing controls on the extension button", and "without joining it shouldn't be loaded". A watch-party
 room is a person's own evening on a site they chose, not a lens over their browsing: an add-on that reads every tab by
 default is a different product with a different risk. The card is also the only place a browser lets an extension ask for
-a site, so asking there is both the smaller permission and the only implementable one.
+a site, so asking there is both the smaller permission and the only implementable one. The same evening he answered the
+follow-up: joining should land him on the film **without a second press** - hence two origins in one prompt, and not a
+third grant. That amends this ADR's first draft, which asked per site.
 
 **Rejected.** (a) Keep `<all_urls>` and gate only the code - the install prompt still says "read and change all your
 data on all websites", which is the owner's complaint, and a bug in the gate is then a lens over everything. (b)
@@ -2123,8 +2129,9 @@ needs no site access for chat, but it throws away ADR-059's panel-inside-fullscr
 of a translucent stepping-back panel. (e) Ask at each navigation from the page - a content script has no
 `permissions.request`, so that request would fail silently.
 
-**Cost.** Two presses where there was one: joining grants the room's origin, and a room that later follows to another
-site needs one more press that names that site (the card shows "Watch on `<site>`"). The boundary is code, not a browser
-primitive - Chrome's permissions are per origin, never per tab - so the second-tab read in `phase-9-addon-gate`'s gate is
-what keeps the claim honest, and a site granted once stays granted for that browser until Leave or the browser's own
-settings. The gated flow is also the first thing a friend meets, which makes the card's sentences part of the product.
+**Cost.** One press grants two origins instead of one, so the friend's prompt names both the room's server and the site
+the film is on - a longer sentence, answered once; a room that later follows to a third site needs one more press that
+names that site (the card shows "Watch on `<site>`"). The boundary is code, not a browser primitive - Chrome's permissions
+are per origin, never per tab - so the second-tab read in `phase-9-addon-gate`'s gate is what keeps the claim honest, and
+a site granted once stays granted for that browser until Leave or the browser's own settings. The gated flow is also the
+first thing a friend meets, which makes the card's sentences part of the product.
