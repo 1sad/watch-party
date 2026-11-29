@@ -728,10 +728,11 @@ and after a `scripts/cdp.mjs worker-stop`, and the failure that remains is one a
 (ticket 216).
 
 **M5b adds one more thing that must live in storage, not in the worker** (ADR-065): the joined tab's id, and the site
-pattern whose grant is in `chrome.permissions`. A worker woken by any verb - a report from the joined tab, a chat line
-from the card, a `leave` - answers from `chrome.storage.session` exactly as it answers about the room, and a verb that
-names another tab gets nothing back. The one thing that is *not* storage is the grant itself: it is the browser's, it
-outlives the worker, and only `leave` or the person's own settings take it away.
+patterns whose grants are in `chrome.permissions` - the invitation's, the film page's and every site a Watch press has
+granted since, in one list, so Leave can name them all. A worker woken by any verb - a report from the joined tab, a
+chat line from the card, a `leave` - answers from `chrome.storage.session` exactly as it answers about the room, and a
+verb that names another tab gets nothing back. The one thing that is *not* storage is the grant itself: it is the
+browser's, it outlives the worker, and only `leave` or the person's own settings take it away.
 
 ### 10.3 Page following
 
@@ -761,8 +762,8 @@ Both are Manifest V3, but the background differs and one manifest cannot be ship
   `browser.*` works in both.
 - Firefox displays requested host permissions in the install prompt from version 127; Chrome shows them too. **M5b
   removes that install-time sentence entirely** (ADR-065): nothing is requested at install, and the one prompt a person
-  meets is the room's own origin, asked for from the toolbar card. The install guide says that instead, and keeps the
-  explanation of why an add-on can touch the film at all (ADR-057).
+  meets is the room's own origin and the film page's, asked for together from the toolbar card. The install guide says
+  that instead, and keeps the explanation of why an add-on can touch the film at all (ADR-057).
 - **Distribution: the release, never a store** (ADR-057; the owner's call of 2026-11-28). **Chrome is installed by
   hand from the release's zip** — unzipped, `chrome://extensions`, Developer mode on, **Load unpacked** — and it does
   not go to the Chrome Web Store; a `.crx` from outside the store is refused by consumer Chrome. **Firefox takes the
@@ -888,7 +889,7 @@ Milestones, not modes: each one is demoable. R-numbers are in §2.
 | **M3 Gate and resilience** | ready gate, buffering UI, reconnects, source-mismatch badges, quit/join polish, **cinema mode (T29)**, **realign triggers (T35)**, **peer-to-peer block (T37)** | R8, R10, R28, R32, R35; a member on a different mirror is visibly flagged and can fix it in one click |
 | **M4 Peer mesh and takeover** | every app connects to every app, room replication, authority transfer with no interruption | R22, R27; the owner closes their app mid-film and nobody's picture stops, chat keeps working, a new host appears within 2 s - **built** (`.scratch/m4-peer-mesh/`, tickets 01-06): three windows on one machine, the authority killed, a new authority in 353 ms and the line on screen in 414 ms, both survivors' positions unbroken, a chat crossed, no external connection (E7's Results); E7's three-network half is the owner's check |
 | **M5 Add-on** | website-mode extension, Chrome + Firefox manifests, chat overlay, **installed from GitHub, no store** (ADR-057) | R18, R19, R58; add-on and app share a room; typing "ar" in chat on a site where "a" seeks does not seek |
-| **M5b The add-on asks first** | nothing at install, the toolbar card as the only door, one site granted per press, the room confined to the joined tab, Leave (ADR-065) | R60-R62; a fresh install reads nothing on any page, joining from the card lands one tab on the room's page with its chat, a second tab of the same site is clean, and Leave takes it all away (`.scratch/phase-9-addon-gate/`) |
+| **M5b The add-on asks first** | nothing at install, the toolbar card as the only door, one press granting the room's site and the film's, the room confined to the joined tab, Leave (ADR-065) | R60-R62; a fresh install reads nothing on any page, joining from the card lands one tab on the room's page with its chat, a second tab of the same site is clean, and Leave takes it all away (`.scratch/phase-9-addon-gate/`) |
 | **M6 Rescue and Linux** | rescue relay, Linux build | R25, R58, R59; one stranded member is relayed while everyone else stays on the site; the relay has a visible on/off toggle in the window's chrome and never captures the host's picture (ADR-058) |
 | **M7 Portable build** | one self-contained executable, and a second with the browser engine bundled; no installer, no rework of the room logic | R38; copied into a fresh folder on a clean machine it starts a room and passes the two-window gate |
 | **v2 and later** | single-file library, subtitles for files, HLS relay, transcode, audio languages, Android | as written in §8, §9, §11 and research §23 |
