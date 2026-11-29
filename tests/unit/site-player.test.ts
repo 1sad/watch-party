@@ -290,14 +290,41 @@ test('the bridge\'s report fields map onto В§5\'s report shape, by name', () =
 
 test('the drift numbers are the room\'s expectation, the element\'s truth and their millis', () => {
   const reading: PlayerReading = { t: 83.61, paused: false, readyState: 4, buffered: 1400, rate: 1 }
-  const drift = driftFromPlayer(reading, playing(83.5), 100_000)
+  const sameEdit = { timelineOffset: 0 }
+  const drift = driftFromPlayer(reading, playing(83.5), 100_000, sameEdit)
   assert.equal(drift.expected, 83.5)
   assert.equal(drift.actual, 83.61)
   assert.equal(drift.deltaMs, 110)
 
   // Behind the room is a negative delta, which is the sign 09 has to read right.
-  const behind = driftFromPlayer({ ...reading, t: 83.4 }, playing(83.5), 100_000)
+  const behind = driftFromPlayer({ ...reading, t: 83.4 }, playing(83.5), 100_000, sameEdit)
   assert.equal(behind.deltaMs, -100)
+})
+
+test('T234: the drift line measures the member\'s own offset-aware target', () => {
+  const reading: PlayerReading = { t: 88.5, paused: false, readyState: 4, buffered: 1400, rate: 1 }
+  const room = playing(83.5)
+  // A member holding +5 s stands five seconds further into the film: that is its
+  // target, not drift, so the evidence line agrees with the offset it reports.
+  const ahead = { timelineOffset: 5 }
+  const onTarget = driftFromPlayer(reading, room, 100_000, ahead)
+  assert.equal(onTarget.expected, 88.5, 'the target is the room\'s position plus this member\'s offset (§4.5, §6.7)')
+  assert.equal(onTarget.deltaMs, 0)
+
+  // The same reading against the room's bare position is the +5000 the phase
+  // review saw: the offset is carried by the target, never subtracted here.
+  assert.equal(driftFromPlayer(reading, room, 100_000, { timelineOffset: 0 }).deltaMs, 5000)
+
+  // A member that has really drifted still reports the real gap, from that target.
+  const drifted = driftFromPlayer({ ...reading, t: 89.1 }, room, 100_000, ahead)
+  assert.equal(drifted.deltaMs, 600)
+
+  // The known duration bounds the target exactly as the ladder's does.
+  assert.equal(
+    driftFromPlayer({ ...reading, t: 60 }, playing(59.9), 100_000, ahead, 60).expected,
+    60,
+    'the media\'s own end is the target past it',
+  )
 })
 
 test('a drift line is written at most once a second', () => {

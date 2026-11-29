@@ -14,12 +14,13 @@
  * `node --test` drives all of it.
  */
 
-import type { CommandFrame, Playback, PlaybackReason, ReportFrame } from './protocol.ts'
+import type { CommandFrame, Member, Playback, PlaybackReason, ReportFrame } from './protocol.ts'
 import type { PlayerCandidate, PlayerReason } from './player.ts'
 import {
   SEEK_AHEAD_SECONDS,
   SEEK_SKIP_SECONDS,
   clampToStart,
+  driftTarget,
   expected,
   nudgeRateAt,
   nudgeSettled,
@@ -742,7 +743,7 @@ export const PLAYER_DRIFT_LOG_INTERVAL_MS = 1000
 
 /** One report's three numbers, for the line 09 quotes the worst of. */
 export interface DriftReading {
-  /** `expected(playback, now)`, media seconds. */
+  /** This member's own target (`driftTarget`), media seconds. */
   expected: number
   /** The element's own `currentTime`, media seconds. */
   actual: number
@@ -750,8 +751,25 @@ export interface DriftReading {
   deltaMs: number
 }
 
-export function driftFromPlayer(reading: PlayerReading, playback: Playback, nowMs: number): DriftReading {
-  const target = expected(playback, nowMs)
+/**
+ * T234: the pair is the one the room's ladder compares — the offset-aware
+ * target (§4.5, §6.7) bounded by the media's end when `duration` is known —
+ * not the bare room position. A member holding +5000 ms stands five seconds
+ * further into the film, so measuring it against `expected(playback, now)` read
+ * `deltaMs` ~ +5000 for ever and the evidence line contradicted the offset it
+ * reported. ADR-060: the arithmetic is `driftTarget`'s, here as in
+ * `socket.ts`; nothing is subtracted at the call site, and no duration (or one
+ * that is not a number) leaves the target unbounded exactly as the ladder's
+ * no-duration branch does.
+ */
+export function driftFromPlayer(
+  reading: PlayerReading,
+  playback: Playback,
+  nowMs: number,
+  member: Pick<Member, 'timelineOffset'>,
+  duration: number = Number.NaN,
+): DriftReading {
+  const target = driftTarget(playback, member, nowMs, duration)
   return { expected: target, actual: reading.t, deltaMs: Math.round((reading.t - target) * 1000) }
 }
 

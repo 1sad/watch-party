@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import {
   CORRECTION_DEADBAND_SECONDS,
   CORRECTION_SPACING_MS,
+  GATE_READY_STATE,
   MIN_SCHEDULED_START_MS,
   NUDGE_SETTLE_SECONDS,
   SEEK_AHEAD_SECONDS,
@@ -180,6 +181,26 @@ test('guard 3: never nudge while readyState < 3, and a paused snap waits for its
     decideCorrection(input({ drift: 999.5, playing: false, driftStrikes: 2 })).action,
     'snap',
   )
+})
+
+test('T234: the buffering guard is GATE_READY_STATE, so the two cannot disagree', () => {
+  // Every readyState the ladder can be handed, on both sides of the boundary:
+  // the guard's answer is the constant's comparison and nothing else. A second
+  // spelled `3` in `decideCorrection` would show up the moment this constant
+  // moved, which is what the docstring promises cannot happen.
+  for (const readyState of [0, 1, 2, 3, 4]) {
+    const expected = readyState < GATE_READY_STATE ? 'none' : 'nudge'
+    const decision = decideCorrection(input({ drift: 2.0, readyState }))
+    assert.equal(
+      decision.action,
+      expected,
+      `readyState ${readyState} against GATE_READY_STATE ${GATE_READY_STATE}`,
+    )
+  }
+
+  // And the boundary is a comparison, not a coincidence: below it is buffering.
+  assert.equal(decideCorrection(input({ drift: 2.0, readyState: GATE_READY_STATE - 1 })).action, 'none')
+  assert.equal(decideCorrection(input({ drift: 2.0, readyState: GATE_READY_STATE })).action, 'nudge')
 })
 
 test('a nudge says where it ends and by when, and a good report restores rate 1', () => {

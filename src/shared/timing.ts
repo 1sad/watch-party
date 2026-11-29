@@ -383,7 +383,7 @@ export interface CorrectionInput {
   drift: number
   /** §6.3's paused row: a paused room snaps rather than nudges. */
   playing: boolean
-  /** §6.7: `< 3` is buffering, and a rate change makes a starved client worse. */
+  /** §6.7: below `GATE_READY_STATE` is buffering, and a rate change makes a starved client worse. */
   readyState: number
   /** Consecutive bad reports **including** the one being decided. */
   driftStrikes: number
@@ -416,7 +416,7 @@ export interface Correction {
  *
  * 1. two consecutive bad reports before correcting;
  * 2. at most one correction per client per 5 s;
- * 3. never nudge a client whose `readyState < 3` (§6.7).
+ * 3. never nudge a client whose `readyState < GATE_READY_STATE` (§6.7).
  *
  * A paused member snaps only after those same guards: an unguarded snap on a
  * single stale report would let a report the room is about to overwrite move
@@ -455,7 +455,7 @@ export function decideCorrection(input: CorrectionInput): Correction {
   }
 
   if (!input.playing) return { action: 'snap', rate: 1, target: input.target }
-  if (input.readyState < 3) return { action: 'none', rate: 1 }
+  if (input.readyState < GATE_READY_STATE) return { action: 'none', rate: 1 }
 
   const behind = drift < 0
   const beyondNudge =

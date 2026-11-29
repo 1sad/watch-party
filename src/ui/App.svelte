@@ -2191,8 +2191,10 @@
       buffered: candidate.buffered ?? 0,
       rate: candidate.rate ?? 1,
     }
+    const duration =
+      Number.isFinite(candidate.duration) && candidate.duration > 0 ? candidate.duration : undefined
     sendCommand(reportFromPlayer(reading, {
-      duration: Number.isFinite(candidate.duration) && candidate.duration > 0 ? candidate.duration : undefined,
+      duration,
       origin: location.origin,
       rtt: estimate.rtt,
     }))
@@ -2213,7 +2215,13 @@
     const now = performance.now()
     if (!driftLogDue(driftLineAt, now)) return
     driftLineAt = now
-    const drift = driftFromPlayer(reading, playback, authorityClock())
+    const drift = driftFromPlayer(
+      reading,
+      playback,
+      authorityClock(),
+      { timelineOffset: myOffset },
+      duration,
+    )
     postToHost({
       kind: 'playerDrift',
       expected: drift.expected,
