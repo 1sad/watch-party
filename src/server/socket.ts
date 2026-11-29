@@ -377,6 +377,13 @@ export function attachRoomSocket(
   let servesRoom = false
   let roomTarget: RelayTarget | null = null
   let transfer: { epoch: number; memberId: string; reason: AuthorityChangeReason } | null = null
+  /**
+   * T247b: this app has stood down from a room the silence moved. Its own seats
+   * are still in the roster (a closed socket leaves its row), so `servesOwnRoom()`
+   * stays true - this is the flag that says it is a relay now and not a second
+   * writer of the same room.
+   */
+  let steppedDown = false
   /** Sockets this file has ended for guessing; their late frames are ignored. */
   const closing = new Set<PeerSocket>()
   /**
@@ -494,6 +501,13 @@ export function attachRoomSocket(
     for (const socket of sockets.keys()) socket.send(text)
     broadcastRoomState()
     broadcastPeers()
+    // T247b / §14 row 3, ADR-016: the app this room left behind cannot be listed
+    // in the room's peers any more (the invitation and the successor's dial both
+    // name only apps that answer), so the one link it will hear the new epoch on
+    // is a mesh link kept for exactly that. A frozen app never closes its
+    // sockets, so it has not dialled in: this node dials it, and keeps dialling
+    // until it answers.
+    if (deadAddress !== null) mesh.tell(deadAddress)
     // T05 / §14, ADR-024: a restored room keeps the file's **path** nowhere
     // (`restoreRoomInto()` drops `media`: the bytes live only in the owner's
     // process), so a room that had a file says so once, plainly, rather than
@@ -553,7 +567,7 @@ export function attachRoomSocket(
    * `stale_host` by the room that has the room now.
    */
   function stepDown(change: AuthorityChangedFrame): void {
-    if (!servesOwnRoom() || !superseded(room.authority.epoch, change)) return
+    if (steppedDown || !servesOwnRoom() || !superseded(room.authority.epoch, change)) return
     const target = parseDialAddress(room.nodes.get(change.memberId) ?? '')
     if (target === null) {
       // Without the new host's address there is nowhere to hand the window to,
@@ -561,6 +575,7 @@ export function attachRoomSocket(
       log(`[node] stepped-down pending seat=${change.memberId} (no address)`)
       return
     }
+    steppedDown = true
     servesRoom = false
     roomTarget = target
     transfer = null
@@ -1006,13 +1021,36 @@ export function attachRoomSocket(
       send(socket, authorityChangedFrame(transfer))
       log(`[mesh] stale addr=${address} epoch=${room.authority.epoch}`)
     }
+    // T247b / §14 row 3, ADR-016: the same handshake read the other way. A node
+    // whose room stands at a higher epoch is the app this room was left behind
+    // by - the successor, dialling back on the link `mesh.tell()` keeps
+    // (`promote()`). This room is the fork, so it stands down and hands its
+    // windows to that node, and it cannot reclaim (§4.4 rule 3): its own stale
+    // hello is refused there. The seat comes off this room's stale roster, which
+    // is what names the holder in the window's one line; with no seat there is
+    // no address to hand a window to, and the line says so instead.
+    const ahead = frame.lastEpoch
+    if (
+      !steppedDown &&
+      servesOwnRoom() &&
+      typeof ahead === 'number' &&
+      superseded(room.authority.epoch, { epoch: ahead, memberId: '' })
+    ) {
+      const seat = [...room.nodes].find(([, known]) => known === address)?.[0] ?? ''
+      if (seat === '') {
+        log(`[mesh] ahead addr=${address} epoch=${ahead} (no seat)`)
+      } else {
+        log(`[mesh] ahead addr=${address} epoch=${ahead} seat=${seat}`)
+        stepDown(authorityChangedFrame({ epoch: ahead, memberId: seat, reason: 'link_closed' }))
+      }
+    }
     // The room's list, straight away: the dialling side may have learned it only
     // from this app's own `roomState`, and a node dials every node it is told of.
     // Only a node that serves a room has a list to send: a relaying node's
     // `room.nodes` is the empty room it happens to hold, and sending that would
     // tell the peer the room has no nodes - which is how a returned host lost
     // the link back to the room it has to step down to (T247).
-    if (servesOwnRoom()) send(socket, peersFrame(room.nodes))
+    if (servesOwnRoom() && !steppedDown) send(socket, peersFrame(room.nodes))
     log(`[mesh] accepted addr=${address}`)
   }
 

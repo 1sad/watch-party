@@ -301,3 +301,76 @@ test('T04: a peer that stops answering is down, and the node that dials it dials
   assert.ok(opened.length > 1, 'a peer the room still lists is dialled again')
   mesh.close()
 })
+
+test('T247b: the app the room superseded is dialled by this side, and again until it answers', async () => {
+  const opened: FakeSocket[] = []
+  const mesh = createMesh({
+    code: () => 'ROOM01',
+    address: () => '127.0.0.1:6002',
+    open: (url) => {
+      const socket = new FakeSocket(url)
+      opened.push(socket)
+      return socket
+    },
+    pingMs: 40,
+    silenceMs: 60,
+    log: () => {},
+  })
+  // This node's address sorts higher, so the pair's own rule says the *peer*
+  // dials: a returned host that stayed frozen would never be reached that way.
+  assert.equal(dialsFrom('127.0.0.1:6002', '127.0.0.1:6001'), false)
+  assert.equal(opened.length, 0)
+
+  // §14 row 3 / ADR-016: the address the room left behind is dialled anyway,
+  // and the hello on it names the epoch the peer has to hear.
+  mesh.tell('127.0.0.1:6001')
+  assert.deepEqual(
+    opened.map((socket) => socket.url),
+    ['ws://127.0.0.1:6001/'],
+  )
+  opened[0]?.emit('open')
+  assert.equal(opened[0]?.frames()[0]?.type, 'hello')
+  assert.equal(opened[0]?.frames()[0]?.lastEpoch, 0)
+
+  // It has not answered (a frozen app accepts the connection and says nothing):
+  // the link goes at the silence rung and the same address is dialled again,
+  // because the epoch is the whole of what this link is for.
+  await sleep(120)
+  assert.equal(opened[0]?.closed, true)
+  assert.ok(opened.length > 1, 'the app that has not answered is told again')
+
+  // It answers: the telling is done, and the address is no longer dialled.
+  const answered = opened[opened.length - 1]
+  answered?.emit('open')
+  answered?.emit('message', JSON.stringify({ type: 'ping', t0: 1 }))
+  const after = opened.length
+  await sleep(160)
+  assert.equal(opened.length, after, 'an app that answered is not told again')
+  mesh.close()
+})
+
+test('T247b: a refused dial is no answer, and the room\'s own list takes the address back', async () => {
+  const opened: FakeSocket[] = []
+  const mesh = createMesh({
+    code: () => 'ROOM01',
+    address: () => '127.0.0.1:6002',
+    open: (url) => {
+      const socket = new FakeSocket(url)
+      opened.push(socket)
+      return socket
+    },
+    pingMs: 40,
+    silenceMs: 60,
+    log: () => {},
+  })
+  // A suspended app can refuse the connection while it is away - its own accept
+  // queue is where a frozen handshake sits - so a refusal is not an answer and
+  // the same address is dialled again, at the room's 10 s (60 ms) pace and not
+  // on every sweep tick (20 ms here).
+  mesh.tell('127.0.0.1:6004')
+  opened[0]?.emit('close')
+  await sleep(120)
+  assert.ok(opened.length > 1, 'a refused telling is tried again')
+  assert.ok(opened.length <= 3, 'and tried at the room\'s pace, not on every sweep tick')
+  mesh.close()
+})

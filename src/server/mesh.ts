@@ -13,6 +13,11 @@
  * node that dialled it is told so - a frozen app never closes its socket, so
  * this is the only place the room can learn it has been left behind.
  *
+ * The other half of that rung is `tell()` (T247b): the app the room superseded is
+ * no longer in the room's list, so it can only be told on a link the mesh keeps
+ * for that one purpose - dialled by whichever side it must be, and dialled again
+ * until it answers.
+ *
  * The authority names the room's nodes in one `peers` frame (T04, `socket.ts`);
  * every node adopts that list: it dials the nodes it has no link to and drops
  * the links to the ones that left. Who dials whom is decided **once per pair**
@@ -94,6 +99,15 @@ export interface InboundLink {
 export interface Mesh {
   /** The room's node list, as the authority last sent it: dial what is new, drop what left. */
   adopt(peers: readonly PeerNode[]): void
+  /**
+   * T247b / §14 row 3, ADR-016: an address the room no longer lists but must
+   * still reach - the app this node superseded. The pair's dialling rule does
+   * not apply to it (the pair may not hold a link at all any more), and the
+   * address is dialled again until that app speaks, because the one thing it
+   * needs to hear is this room's epoch. A refused dial says there is no app
+   * there to tell, and the address is forgotten.
+   */
+  tell(address: string): void
   /** A peer dialled this node (`hello.node`): count it and speak to it here. */
   accept(address: string, reply: (frame: ServerFrame) => void): InboundLink
   /** How many peer links this node holds: one end of each of the room's links. */
@@ -181,6 +195,21 @@ export function createMesh(options: MeshOptions): Mesh {
   const reported = new Set<string>()
   /** The room's node list as the authority last sent it. */
   let wanted: PeerNode[] = []
+  /**
+   * T247b: the apps this node superseded and must still reach, by address. They
+   * are not in the room's list any more (the room cannot dial them), so they are
+   * kept here until they answer - the returned host learns the new epoch from
+   * the hello on this link, or from the `authorityChanged` its own stale hello
+   * earns.
+   */
+  const tells = new Set<string>()
+  /**
+   * T247b: when each telling was last tried. A suspended app can have the
+   * connection refused while it is away (its own accept queue is where the
+   * queued handshakes sit), so a refusal is not an answer - the address is tried
+   * again, at the room's own **10 s** pace rather than on every sweep tick.
+   */
+  const toldAt = new Map<string, number>()
   let foreignFrames = 0
   let closed = false
 
@@ -208,6 +237,10 @@ export function createMesh(options: MeshOptions): Mesh {
     // a silence already reported is over.
     lastHeard.set(link.address, link.lastSeen)
     reported.delete(link.address)
+    // T247b: the app this node was reaching has answered, so it has been told
+    // (or has just told us, and gets the answer on this link).
+    tells.delete(link.address)
+    toldAt.delete(link.address)
     const frame = readFrame(data)
     if (frame === null) return
     if (frame.type === 'ping') {
@@ -269,11 +302,14 @@ export function createMesh(options: MeshOptions): Mesh {
   }
 
   /** Dial this peer if the pair's rule makes this node the dialling side. */
-  const ensure = (address: string): void => {
+  const ensure = (address: string, told = false): void => {
     const own = ownAddress()
     if (own === null || address === own) return
     if (links.has(address)) return
-    if (!dialsFrom(own, address)) return
+    // T247b: an address this node must reach is dialled whichever side the pair's
+    // rule names - the app the room left behind may hold the newer room, and if
+    // the rule would have it dial us, it is frozen and cannot.
+    if (!told && !dialsFrom(own, address)) return
     dial(address)
   }
 
@@ -296,6 +332,12 @@ export function createMesh(options: MeshOptions): Mesh {
       if (keep.has(address)) continue
       lastHeard.delete(address)
       reported.delete(address)
+    }
+    // T247b: the room lists the app again, so it is a member with a link like
+    // any other and the pair's own rule decides who dials.
+    for (const address of [...tells]) {
+      if (keep.has(address)) tells.delete(address)
+      if (!tells.has(address)) toldAt.delete(address)
     }
     for (const peer of wanted) ensure(peer.address)
   }
@@ -332,6 +374,16 @@ export function createMesh(options: MeshOptions): Mesh {
       dead?.(address)
     }
     for (const peer of wanted) ensure(peer.address)
+    // T247b: and the apps this node superseded - whichever side the pair's rule
+    // names, because the one that must hear the epoch may be the frozen one. A
+    // dial that was refused is tried again (a suspended app can refuse while it
+    // is away), at the room's 10 s pace so a port with nothing behind it is not
+    // hammered.
+    for (const address of [...tells]) {
+      if (at - (toldAt.get(address) ?? 0) < silenceMs) continue
+      toldAt.set(address, at)
+      ensure(address, true)
+    }
   }
 
   const tickMs = Math.max(20, Math.min(1_000, Math.floor(pingMs / 5)))
@@ -340,6 +392,13 @@ export function createMesh(options: MeshOptions): Mesh {
 
   return {
     adopt,
+
+    tell(address) {
+      if (parseDialAddress(address) === null) return
+      tells.add(address)
+      toldAt.set(address, now())
+      ensure(address, true)
+    },
 
     accept(address, reply) {
       const previous = links.get(address)
@@ -378,6 +437,8 @@ export function createMesh(options: MeshOptions): Mesh {
       links.clear()
       lastHeard.clear()
       reported.clear()
+      tells.clear()
+      toldAt.clear()
     },
   }
 }
