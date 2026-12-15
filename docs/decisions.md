@@ -2112,6 +2112,12 @@ and the film site arrives as `Watch on <site>`. Firefox 121 has neither `optiona
 nor ports in match patterns (bug 1362809), so its manifest carries `optional_permissions` and its pattern for the same
 room differs from Chrome's by the port. Both facts are the implementation's, not a reader's guess.
 
+**Observed at T271 (2026-12-16).** In Chrome, Leave's `chrome.permissions.remove` clears the add-on's **active** access
+to both origins - its `permissions.getAll()` then reads none, no script is registered and the tab is plain - but the
+browser keeps the person's Allow. Pressing Join again for the same two origins re-activates them with no second prompt.
+One prompt is the first time a given site is granted; a site the browser has never seen still asks, and clearing the
+saved Allow is the person's own move in the browser's extension settings.
+
 **Why.** The owner, 2026-11-29: the add-on "is always on and has access to all data on all websites, which isn't good",
 it has "no user facing controls on the extension button", and "without joining it shouldn't be loaded". A watch-party
 room is a person's own evening on a site they chose, not a lens over their browsing: an add-on that reads every tab by
