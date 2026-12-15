@@ -1611,9 +1611,10 @@ test('a join with a film page registers both matches, and Leave releases both (T
 })
 
 /* -------------------------------------------------------------------------- *
- * T274 / D2: the one press's two origins may arrive as two `permissions.onAdded`
- * events, and a join may finish while its tab is still navigating. Neither means
- * the panel is gone, so neither may leave the card saying it is.
+ * T274 / T275 / D2: the one press's two origins may arrive in more than one
+ * `permissions.onAdded` event, an origin already held sends no event at all, and
+ * a join may finish while its tab is still navigating. None of them means the
+ * panel is gone, and the join stands on the invitation's origin (T275).
  * -------------------------------------------------------------------------- */
 
 /** The card, as the joined tab's card is: the room is the tab's, and the panel is the question. */
@@ -1621,7 +1622,7 @@ function joinedCardState(): ReturnType<typeof initialCard> {
   return { ...initialCard(), face: 'joined', code: CODE, joinedTab: true, tabId: 7 }
 }
 
-test('the prompt\'s two origins arriving as two onAdded events still join once, in either order (T274)', async () => {
+test('the prompt\'s two origins may land in either order, and the invitation\'s origin joins at once (T275)', async () => {
   for (const order of [
     [SITE, WATCHED_SITE],
     [WATCHED_SITE, SITE],
@@ -1635,25 +1636,47 @@ test('the prompt\'s two origins arriving as two onAdded events still join once, 
     applyRoomEvent({ type: 'page', page: WATCHED_PAGE, from: 'welcome' })
     await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room)
     applyRoomEvent({ type: 'seated', selfId: 'm1', code: CODE, members: [], chat: [], playback: null })
-    rig.sites.request({ origins: [SITE, WATCHED_SITE] })
-
-    // Half the press: the join is not finished, and nothing is switched on yet.
+    // The browser grants exactly the origin its event reports - a placeholder for
+    // whichever of the two arrives first.
+    rig.sites.granted.add(order[0])
     const first = await grantArrived(rig.deps, [order[0]])
-    assert.equal(first.ok, false, 'one of the two origins is not the whole press')
-    assert.equal(rig.session.data.has(JOINED_TAB_KEY), false, 'no joined tab on half the prompt')
-    assert.equal(rig.scripting.registered.length, 0, 'and no site is switched on for half of it')
-    assert.equal(rig.scripting.injected.length, 0)
-    assert.equal(roomView().sentence, null, 'and the card is told nothing it cannot back')
+    if (order[0] === SITE) {
+      // The invitation's origin is the join's own site: it stands at once, with
+      // both patterns registered and one injection into the document already there.
+      assert.equal(first.ok, true, 'the invitation\'s origin is the join')
+      assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
+      assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]])
+      assert.deepEqual(rig.scripting.injected, [
+        { target: { tabId: 7, allFrames: true }, files: ['content.js'] },
+      ])
+      assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [SITE], 'only what has arrived is remembered yet')
 
-    // The other half lands: one join, one registration, one injection, both matches.
-    const second = await grantArrived(rig.deps, [order[1]])
-    assert.equal(second.ok, true)
-    assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
-    assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]])
-    assert.deepEqual(rig.scripting.injected, [
-      { target: { tabId: 7, allFrames: true }, files: ['content.js'] },
-    ])
-    assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [SITE, WATCHED_SITE], 'both are released by Leave')
+      // The film site's event may land after the join is done: the site is
+      // remembered for Leave then, and the join is not finished a second time.
+      rig.sites.granted.add(WATCHED_SITE)
+      const late = await grantArrived(rig.deps, [WATCHED_SITE])
+      assert.equal(late.ok, false, 'the join is already complete')
+      assert.deepEqual([...grantedOf(rig.session.data.get(GRANTS_KEY))].sort(), [SITE, WATCHED_SITE].sort())
+    } else {
+      // The film site's grant is not the join's own: the join waits for the
+      // invitation's origin, and what arrived is remembered so a Leave can release it.
+      assert.equal(first.ok, false)
+      assert.equal(rig.session.data.has(JOINED_TAB_KEY), false, 'no joined tab before the invitation\'s origin')
+      assert.equal(rig.scripting.registered.length, 0, 'and no site is switched on yet')
+      assert.equal(rig.scripting.injected.length, 0)
+      assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [WATCHED_SITE], 'the arrived origin is remembered')
+
+      // The invitation's origin lands: one join, one registration, one injection.
+      rig.sites.granted.add(SITE)
+      const second = await grantArrived(rig.deps, [SITE])
+      assert.equal(second.ok, true)
+      assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
+      assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]])
+      assert.deepEqual(rig.scripting.injected, [
+        { target: { tabId: 7, allFrames: true }, files: ['content.js'] },
+      ])
+      assert.deepEqual([...grantedOf(rig.session.data.get(GRANTS_KEY))].sort(), [SITE, WATCHED_SITE].sort())
+    }
     assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
     assert.equal(rig.session.data.has(PENDING_GRANTS_KEY), false, 'the half-arrived grants are spent')
     assert.equal(roomView().sentence, null, 'no "would not take the panel": the panel was injected')
@@ -1664,7 +1687,82 @@ test('the prompt\'s two origins arriving as two onAdded events still join once, 
     assert.equal(card.face, 'joined')
     assert.equal(card.joinedTab, true)
     assert.equal(card.sentence, null)
+
+    // Leave gives back every origin the press took, whichever event brought it.
+    assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+      ok: true,
+      joined: false,
+    })
+    assert.deepEqual([...rig.sites.removed].sort(), [SITE, WATCHED_SITE].sort(), 'both origins are dropped')
+    assert.equal(rig.sites.granted.size, 0)
+    assert.equal(rig.session.data.has(GRANTS_KEY), false)
   }
+})
+
+test('a press reporting one origin of two, the other already held, joins and Leave releases both (T275)', async () => {
+  const rig = tabRig()
+  endRoom(rig.local.store)
+  // The browser holds the film site before the press: it reports no event for
+  // that origin, and the one prompt reports the invitation's origin alone.
+  rig.sites.granted.add(WATCHED_SITE)
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  applyRoomEvent({ type: 'page', page: WATCHED_PAGE, from: 'welcome' })
+  await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room)
+  applyRoomEvent({ type: 'seated', selfId: 'm1', code: CODE, members: [], chat: [], playback: null })
+  rig.sites.granted.add(SITE)
+
+  const done = await grantArrived(rig.deps, [SITE])
+  assert.equal(done.ok, true, 'the invitation\'s origin is the join')
+  assert.equal(done.sentence, undefined, 'and the panel path is intact')
+  assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]], 'both patterns are registered')
+  assert.deepEqual(rig.scripting.injected, [
+    { target: { tabId: 7, allFrames: true }, files: ['content.js'] },
+  ])
+  assert.deepEqual([...grantedOf(rig.session.data.get(GRANTS_KEY))].sort(), [SITE, WATCHED_SITE].sort(), 'the held origin is remembered too')
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+  assert.equal(rig.session.data.has(PENDING_GRANTS_KEY), false, 'no half-arrived origin is left behind')
+
+  // The card's own final state: joined, this tab holds the room, no sentence
+  // saying the tab would not take the panel.
+  const card = cardFromView(joinedCardState(), roomView())
+  assert.equal(card.face, 'joined')
+  assert.equal(card.joinedTab, true)
+  assert.equal(card.sentence, null)
+
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+  assert.deepEqual([...rig.sites.removed].sort(), [SITE, WATCHED_SITE].sort(), 'Leave releases both origins')
+  assert.equal(rig.sites.granted.size, 0)
+  assert.equal(rig.session.data.has(GRANTS_KEY), false)
+})
+
+test('a Leave before the join completes releases the origin that has already arrived (T275)', async () => {
+  const rig = tabRig()
+  endRoom(rig.local.store)
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  applyRoomEvent({ type: 'page', page: WATCHED_PAGE, from: 'welcome' })
+  await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room)
+
+  // The film site's origin is the only one the browser has given so far, so the
+  // join is still waiting for the invitation's origin.
+  rig.sites.granted.add(WATCHED_SITE)
+  const half = await grantArrived(rig.deps, [WATCHED_SITE])
+  assert.equal(half.ok, false)
+  assert.equal(rig.session.data.has(JOINED_TAB_KEY), false)
+  assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [WATCHED_SITE], 'the arrived origin is remembered')
+
+  assert.deepEqual(await handleTabRequest({ type: 'leave', tabId: 7 }, rig.deps, rig.room), {
+    ok: true,
+    joined: false,
+  })
+  assert.deepEqual(rig.sites.removed, [WATCHED_SITE], 'the half-arrived origin is released')
+  assert.equal(rig.sites.granted.size, 0)
+  assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+  assert.equal(rig.session.data.has(PENDING_GRANTS_KEY), false)
+  assert.equal(rig.session.data.has(GRANTS_KEY), false)
 })
 
 test('a join whose tab is still navigating says nothing, and the panel arrives with the page (T274)', async () => {

@@ -203,14 +203,16 @@ export function pendingFilmOf(stored: unknown): { tabId: number; url: string } |
 }
 
 /**
- * T274: the origins a pending join has already been granted, in the order
- * `permissions.onAdded` delivered them.
+ * T274 / T275: the origins a pending join has been granted and that have not yet
+ * been spent by the join, in the order they arrived.
  *
- * A browser may deliver the one prompt's origins as two events - the
- * invitation's origin and the film site's, one per origin. A join that finished
- * on the first event would switch itself on for half the press, so the origins
- * that have arrived are kept beside the pending join until every site the join
- * asked for is the browser's (completeJoin). It lives in session storage for
+ * A browser may report the one prompt's origins in more than one event - the
+ * invitation's origin and the film site's, one per origin - and an origin the
+ * browser already held may be reported by no event at all. The join itself stands as
+ * soon as the invitation's origin is granted (completeJoin, T275); the origins
+ * that have arrived are kept here so a later event can be matched to the site the
+ * press asked for and remembered for Leave, and so a Leave before the join
+ * completes can release what the browser gave. It lives in session storage for
  * the pending join's own reason: the worker may have slept between the events,
  * and the record has to outlive it.
  */
@@ -1231,12 +1233,12 @@ export async function completeJoin(
   // browser cannot enter is simply not there, and the join stays D2's one origin.
   const film = pendingFilmOf(await deps.session.get(PENDING_FILM_KEY))
   const filmSite = film === null || film.tabId !== pending.tabId ? null : pageSite(film.url, deps.family)
-  // T274: the browser may deliver the one prompt's origins as two `onAdded`
-  // events (the invitation's origin first, the film's second, or the other way
-  // round). Every origin that has arrived is kept, and the join completes only
-  // when every site the press asked for is the browser's - otherwise the first
-  // event would switch the add-on on for half the press, and the second would
-  // find no join left to finish.
+  // T275: the browser may report the one prompt's origins in more than one
+  // `onAdded`, and an origin it already held before the press may be reported by
+  // no event at all. Which of the press's sites the browser has given the add-on is
+  // therefore read from both: the origins that arrived, and the ones it already
+  // holds. Only those are remembered for Leave here; an origin that arrives after
+  // the join is remembered by its own event (`grantArrived`).
   const arrived = grantedOriginsOf(await deps.session.get(PENDING_GRANTS_KEY))
   for (const origin of granted) {
     if (typeof origin !== 'string') continue
@@ -1250,8 +1252,20 @@ export async function completeJoin(
   if (filmSite !== null && filmSite.pattern !== reading.pattern) {
     wanted.push({ pattern: filmSite.pattern, origin: filmSite.origin })
   }
-  if (wanted.some((site) => !arrived.some((origin) => sameSite(origin, site.pattern, site.origin)))) {
-    // Another site's grant arrived, or half of this one's prompt: this join is
+  const given = new Set<string>()
+  for (const site of wanted) {
+    if (arrived.some((origin) => sameSite(origin, site.pattern, site.origin))) given.add(site.pattern)
+    else if ((await hasSite(deps.permissions, site.pattern)).kind === 'held') given.add(site.pattern)
+    if (given.has(site.pattern)) await rememberGrant(deps.session, site.pattern)
+  }
+  // T275: the invitation's origin is the join's own site, so the join stands as
+  // soon as the browser has given it - by an event now, or by holding it before
+  // the press. The rest of the press (the film site) never holds the join back:
+  // an origin already held sends no event, and one that arrives later is
+  // remembered then. Both patterns are still registered below, and every origin
+  // this press is known to hold is recorded for Leave above.
+  if (!given.has(reading.pattern)) {
+    // Another site's grant arrived, or the invitation's own has not: this join is
     // still waiting for its own.
     await deps.session.set(PENDING_GRANTS_KEY, arrived)
     return { ok: false, joined: null }
@@ -1263,12 +1277,9 @@ export async function completeJoin(
     filmSite === null || filmSite.pattern === reading.pattern
       ? [reading.pattern]
       : [reading.pattern, filmSite.pattern]
-  // T266: this grant is the room's own origin, so the add-on has taken it - and
-  // it is remembered before the registration, because the browser keeps a grant
-  // whose registration failed, and Leave has to be able to give it back. T270: both
-  // origins of the press are remembered, so Leave releases both.
-  await rememberGrant(deps.session, reading.pattern)
-  if (filmSite !== null) await rememberGrant(deps.session, filmSite.pattern)
+  // T266: every site this press is known to hold was remembered above, before
+  // the registration, because the browser keeps a grant whose registration
+  // failed, and Leave has to be able to give it back.
   const failure = await switchSiteOn(deps.scripting, patterns)
   await deps.session.remove(PENDING_JOIN_KEY)
   await deps.session.remove(PENDING_FILM_KEY)
@@ -1434,9 +1445,9 @@ function clearPanelSentence(): void {
  *
  * Two shapes of the same moment: a join that finishes while its tab is still
  * navigating (the one injection has no document to land in; the document that
- * arrives next is the registration's), and a browser that delivers the one
- * prompt's origins as two `onAdded` events (the first grant lands while the join
- * is still waiting for the other). Neither means the panel is gone.
+ * arrives next is the registration's), and a grant that may land after the join
+ * completed or while it still waits for its invitation's origin. Neither means
+ * the panel is gone.
  *
  * It is called when the browser says the joined tab finished loading, when
  * another grant lands, and when a content script connects. It does nothing while
@@ -1482,13 +1493,13 @@ export async function repairPanel(
 /**
  * T274: one `permissions.onAdded` answer, as the worker's listener takes it.
  *
- * The join completes through `completeJoin`, which waits for every site the one
- * press asked for. A grant can also land beside a join that already completed:
- * the browser held the invitation's origin, so the verb finished at once, and
- * the one prompt's film origin arrives afterwards. That origin is still the
- * join's to switch on and remember for Leave - only when it is the room's own
- * site or the site of the page the room is watching, never a site the person
- * granted by hand.
+ * The join completes through `completeJoin`, which needs only the invitation's
+ * origin (T275). A grant can also land beside a join that already completed: the
+ * invitation's origin was granted first, so the verb finished at once, and the
+ * site of the page the room is watching may arrive afterwards. That origin is
+ * still the join's to remember for Leave and to check the panel for - only when
+ * it is the room's own site or the site of the page the room is watching, never a
+ * site the person granted by hand.
  */
 export async function grantArrived(
   deps: TabDeps,
