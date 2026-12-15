@@ -108,7 +108,7 @@ interface PortLike {
 
 /** The bits of `chrome.tabs` this file uses (T218, T265). */
 export interface TabsLike {
-  get(tabId: number): Promise<{ url?: string; title?: string } | undefined>
+  get(tabId: number): Promise<{ url?: string; title?: string; status?: string } | undefined>
   update(tabId: number, properties: { url: string }): Promise<unknown>
 }
 
@@ -200,6 +200,33 @@ export function pendingFilmOf(stored: unknown): { tabId: number; url: string } |
   if (typeof record.tabId !== 'number' || !Number.isInteger(record.tabId) || record.tabId < 0) return null
   if (typeof record.url !== 'string' || record.url.trim() === '') return null
   return { tabId: record.tabId, url: record.url }
+}
+
+/**
+ * T274: the origins a pending join has already been granted, in the order
+ * `permissions.onAdded` delivered them.
+ *
+ * A browser may deliver the one prompt's origins as two events - the
+ * invitation's origin and the film site's, one per origin. A join that finished
+ * on the first event would switch itself on for half the press, so the origins
+ * that have arrived are kept beside the pending join until every site the join
+ * asked for is the browser's (completeJoin). It lives in session storage for
+ * the pending join's own reason: the worker may have slept between the events,
+ * and the record has to outlive it.
+ */
+export const PENDING_GRANTS_KEY = 'wpAddonJoinGrants'
+
+/** The origins a pending join has been granted so far. Storage is data: read it as one. */
+function grantedOriginsOf(stored: unknown): string[] {
+  if (!Array.isArray(stored)) return []
+  const origins: string[] = []
+  for (const one of stored) {
+    if (typeof one !== 'string') continue
+    const origin = one.trim()
+    if (origin === '' || origins.includes(origin)) continue
+    origins.push(origin)
+  }
+  return origins
 }
 
 /**
@@ -374,6 +401,17 @@ export function tabsApi(): TabsLike | null {
   if (api === undefined) return null
   if (typeof api.get !== 'function' || typeof api.update !== 'function') return null
   return { get: api.get.bind(api), update: api.update.bind(api) }
+}
+
+/** T274: the one `chrome.tabs` event this file listens to - a tab that finished loading. */
+interface TabsEventsLike {
+  onUpdated?: { addListener(listener: (tabId: number, change: { status?: string }) => void): void }
+}
+
+/** `chrome.tabs.onUpdated`, or null outside an extension. No `tabs` permission is needed for `status`. */
+function tabsEvents(): TabsEventsLike | null {
+  const api = (globalThis as { chrome?: { tabs?: TabsEventsLike } }).chrome?.tabs
+  return api !== undefined && api.onUpdated !== undefined ? api : null
 }
 
 /**
@@ -1135,6 +1173,31 @@ export interface JoinDone {
 }
 
 /**
+ * T274: whether the document on the tab is one a refused injection is really
+ * about. A room watching nothing (`page` null) keeps the tab where it is, so the
+ * one injection is the whole answer there. A room with a page the tab is not on
+ * yet - or a tab the browser says is still loading - is going to receive a new
+ * document, which the registration reaches by itself; the one injection into the
+ * old document failing is not "no panel". With no tabs API to ask (a unit test,
+ * a plain page) the sentence keeps the older, conservative answer.
+ */
+async function stillTheRoomsDocument(page: string | null, tabId: number, api: TabsLike | null): Promise<boolean> {
+  if (page === null || api === null) return true
+  const target = pageTarget(page)
+  if (target === null) return true
+  let tab: { url?: string; title?: string; status?: string } | undefined
+  try {
+    tab = await api.get(tabId)
+  } catch {
+    return false
+  }
+  if (tab === undefined) return false
+  if (tab.status === 'loading') return false
+  const at = typeof tab.url === 'string' ? pageTarget(tab.url) : null
+  return at !== null && at === target
+}
+
+/**
  * T257 / D2: finish the join the card started. One function, one place: the
  * `permissions.onAdded` listener calls it, and so does a `join` whose site is
  * already granted - the card cannot be the one that decides, because Chrome
@@ -1148,18 +1211,19 @@ export interface JoinDone {
  * leaves no joined tab behind - the person presses Join once more, which is a
  * fresh pending record and another try.
  */
-export async function completeJoin(deps: TabDeps, granted: readonly string[]): Promise<JoinDone> {
+export async function completeJoin(
+  deps: TabDeps,
+  granted: readonly string[],
+  api: TabsLike | null = tabsApi(),
+): Promise<JoinDone> {
   const pending = pendingJoinOf(await deps.session.get(PENDING_JOIN_KEY))
   if (pending === null) return { ok: false, joined: null }
   const reading = sitePattern(pending.invitation, deps.family)
   if (reading.kind === 'refused') {
     await deps.session.remove(PENDING_JOIN_KEY)
     await deps.session.remove(PENDING_FILM_KEY)
+    await deps.session.remove(PENDING_GRANTS_KEY)
     return { ok: false, sentence: reading.sentence, joined: null }
-  }
-  if (!granted.some((origin) => sameSite(origin, reading.pattern, reading.origin))) {
-    // Another site's grant arrived: this join is still waiting for its own.
-    return { ok: false, joined: null }
   }
   // T270: the page the Join's short read found, so the one prompt granted that site
   // too. Its pattern is derived here from the page's own address (`pageSite`, the
@@ -1167,6 +1231,31 @@ export async function completeJoin(deps: TabDeps, granted: readonly string[]): P
   // browser cannot enter is simply not there, and the join stays D2's one origin.
   const film = pendingFilmOf(await deps.session.get(PENDING_FILM_KEY))
   const filmSite = film === null || film.tabId !== pending.tabId ? null : pageSite(film.url, deps.family)
+  // T274: the browser may deliver the one prompt's origins as two `onAdded`
+  // events (the invitation's origin first, the film's second, or the other way
+  // round). Every origin that has arrived is kept, and the join completes only
+  // when every site the press asked for is the browser's - otherwise the first
+  // event would switch the add-on on for half the press, and the second would
+  // find no join left to finish.
+  const arrived = grantedOriginsOf(await deps.session.get(PENDING_GRANTS_KEY))
+  for (const origin of granted) {
+    if (typeof origin !== 'string') continue
+    const trimmed = origin.trim()
+    if (trimmed === '' || arrived.includes(trimmed)) continue
+    arrived.push(trimmed)
+  }
+  const wanted: Array<{ pattern: string; origin: string }> = [
+    { pattern: reading.pattern, origin: reading.origin },
+  ]
+  if (filmSite !== null && filmSite.pattern !== reading.pattern) {
+    wanted.push({ pattern: filmSite.pattern, origin: filmSite.origin })
+  }
+  if (wanted.some((site) => !arrived.some((origin) => sameSite(origin, site.pattern, site.origin)))) {
+    // Another site's grant arrived, or half of this one's prompt: this join is
+    // still waiting for its own.
+    await deps.session.set(PENDING_GRANTS_KEY, arrived)
+    return { ok: false, joined: null }
+  }
   // One registration covers both origins of the press (the content script runs in
   // whichever of them the room's tab lands on); a page on the room's own origin is
   // the same pattern twice, and one site is still one site.
@@ -1183,6 +1272,7 @@ export async function completeJoin(deps: TabDeps, granted: readonly string[]): P
   const failure = await switchSiteOn(deps.scripting, patterns)
   await deps.session.remove(PENDING_JOIN_KEY)
   await deps.session.remove(PENDING_FILM_KEY)
+  await deps.session.remove(PENDING_GRANTS_KEY)
   if (failure !== null) {
     view = { ...view, sentence: failure }
     publish()
@@ -1201,11 +1291,18 @@ export async function completeJoin(deps: TabDeps, granted: readonly string[]): P
   // injected here; a document loaded later is the registration's.
   const notInjected =
     previous !== null && previous.tabId === joined.tabId ? null : await injectInto(deps.scripting, joined.tabId)
-  if (notInjected !== null) {
+  // T274: an injection that has nowhere to land is only the truth while the tab
+  // is sitting on the room's page. A tab that is still navigating - or that the
+  // join is about to send to the room's page, below - is handed a new document,
+  // and the registration reaches that one, so this document's refusal is not
+  // "this tab would not take the panel".
+  const sentence =
+    notInjected !== null && (await stillTheRoomsDocument(roomPage, joined.tabId, api)) ? notInjected : null
+  if (sentence !== null) {
     // The join itself stands - the room, the registration and the joined tab are
     // all in place - so this is a sentence beside a room that is joined, not a
     // failed join.
-    view = { ...view, sentence: notInjected }
+    view = { ...view, sentence }
     publish()
   }
   // §10.3 / T218: the room's page may have been announced while this join was
@@ -1217,7 +1314,7 @@ export async function completeJoin(deps: TabDeps, granted: readonly string[]): P
     const page = roomPage
     void followRoomPage(page, deps).then(() => fillPageTitle(page))
   }
-  return notInjected === null ? { ok: true, joined } : { ok: true, joined, sentence: notInjected }
+  return sentence === null ? { ok: true, joined } : { ok: true, joined, sentence }
 }
 
 /**
@@ -1300,6 +1397,117 @@ async function injectInto(scripting: ScriptingLike | null, tabId: number): Promi
     console.warn(`wp-addon: executeScript failed: ${reason}`)
     return SCRIPT_NOT_INJECTED
   }
+}
+
+/** Whether one granted origin is the site a match pattern names (the three forms `sameSite` takes). */
+function grantedCovers(origin: string, pattern: string): boolean {
+  const bare = pattern.endsWith('/*') ? pattern.slice(0, -2) : pattern
+  return sameSite(origin, pattern, bare)
+}
+
+/**
+ * T274: whether a content script from this tab is connected - which is the panel
+ * being on it. A frame opens its port once the tab is confirmed the room's own
+ * (`content.ts`'s `beginFrame`), so a port from the tab is the one fact that says
+ * the panel arrived without asking the page.
+ */
+export function panelIsConnected(tabId: number): boolean {
+  for (const port of ports) {
+    if (tabs.get(port) === tabId) return true
+  }
+  return false
+}
+
+/**
+ * T274: the join's "no panel" sentence goes the moment the panel is really there.
+ * Only that one sentence: every other line in the view is the room's or the
+ * browser's, and this function never wrote it.
+ */
+function clearPanelSentence(): void {
+  if (view.sentence !== SCRIPT_NOT_INJECTED) return
+  view = { ...view, sentence: null }
+  publish()
+}
+
+/**
+ * T274: the panel a join promised, checked again - and repaired.
+ *
+ * Two shapes of the same moment: a join that finishes while its tab is still
+ * navigating (the one injection has no document to land in; the document that
+ * arrives next is the registration's), and a browser that delivers the one
+ * prompt's origins as two `onAdded` events (the first grant lands while the join
+ * is still waiting for the other). Neither means the panel is gone.
+ *
+ * It is called when the browser says the joined tab finished loading, when
+ * another grant lands, and when a content script connects. It does nothing while
+ * a panel from that tab is connected; otherwise it switches every site the join
+ * holds on (the same list Leave reads, T272) and injects into the document on
+ * the tab now. The one sentence it may write is `SCRIPT_NOT_INJECTED`, and it
+ * clears that sentence when the panel arrives. A tab that has gone somewhere the
+ * add-on is not switched on for is not a tab the panel is owed on.
+ */
+export async function repairPanel(
+  deps: TabDeps,
+  tabId?: number,
+  api: TabsLike | null = tabsApi(),
+): Promise<boolean> {
+  const joined = joinedTabOf(await deps.session.get(JOINED_TAB_KEY))
+  if (joined === null) return false
+  if (tabId !== undefined && joined.tabId !== tabId) return false
+  if (panelIsConnected(joined.tabId)) {
+    clearPanelSentence()
+    return true
+  }
+  const patterns = new Set(grantedOf(await deps.session.get(GRANTS_KEY)))
+  patterns.add(joined.sitePattern)
+  if (api !== null) {
+    const address = await tabAddress(api, joined.tabId)
+    const here = address === null ? null : pageSite(address, deps.family)
+    if (here === null || !patterns.has(here.pattern)) return false
+  }
+  const failure = await switchSiteOn(deps.scripting, [...patterns])
+  if (failure !== null) return false
+  const notInjected = await injectInto(deps.scripting, joined.tabId)
+  if (notInjected !== null) {
+    if (view.joined && (view.sentence === null || view.sentence === SCRIPT_NOT_INJECTED)) {
+      view = { ...view, sentence: notInjected }
+      publish()
+    }
+    return false
+  }
+  clearPanelSentence()
+  return true
+}
+
+/**
+ * T274: one `permissions.onAdded` answer, as the worker's listener takes it.
+ *
+ * The join completes through `completeJoin`, which waits for every site the one
+ * press asked for. A grant can also land beside a join that already completed:
+ * the browser held the invitation's origin, so the verb finished at once, and
+ * the one prompt's film origin arrives afterwards. That origin is still the
+ * join's to switch on and remember for Leave - only when it is the room's own
+ * site or the site of the page the room is watching, never a site the person
+ * granted by hand.
+ */
+export async function grantArrived(
+  deps: TabDeps,
+  granted: readonly string[],
+  api: TabsLike | null = tabsApi(),
+): Promise<JoinDone> {
+  const done = await completeJoin(deps, granted, api)
+  const pending = pendingJoinOf(await deps.session.get(PENDING_JOIN_KEY))
+  const joined = joinedTabOf(await deps.session.get(JOINED_TAB_KEY))
+  if (joined === null || pending !== null) return done
+  const page = roomPage === null ? null : pageSite(roomPage, deps.family)
+  for (const origin of granted) {
+    if (typeof origin !== 'string') continue
+    if (grantedCovers(origin, joined.sitePattern)) await rememberGrant(deps.session, joined.sitePattern)
+    if (page !== null && grantedCovers(origin, page.pattern)) await rememberGrant(deps.session, page.pattern)
+  }
+  if (done.ok && done.sentence === undefined) return done
+  await repairPanel(deps, joined.tabId, api)
+  return done
 }
 
 /** Take the site's content script away again (T257's Leave). Nothing to remove is not a failure. */
@@ -1415,11 +1623,15 @@ export async function handleTabRequest(
     // D2: before the card asks, so a card the browser closes at its prompt
     // leaves a join the background can still finish.
     await deps.session.set(PENDING_JOIN_KEY, { invitation, tabId })
+    // T274: a fresh press starts a fresh join: no earlier press's film site or
+    // half-arrived grants are this join's to finish.
+    await deps.session.remove(PENDING_FILM_KEY)
+    await deps.session.remove(PENDING_GRANTS_KEY)
     room.join(message.target, typeof message.name === 'string' ? message.name : '')
     // A site this browser already holds needs no second prompt, and no prompt
     // means no `onAdded`: the join finishes here instead of waiting for it.
     if ((await hasSite(deps.permissions, reading.pattern)).kind === 'held') {
-      const done = await completeJoin(deps, [reading.pattern])
+      const done = await completeJoin(deps, [reading.pattern], api)
       // T261: a join that stands but whose one injection was refused keeps its
       // `ok` and carries the sentence, so the card can show it.
       if (done.ok && done.sentence === undefined) return { ok: true }
@@ -1511,6 +1723,7 @@ export async function handleTabRequest(
     await deps.session.remove(JOINED_TAB_KEY)
     await deps.session.remove(PENDING_JOIN_KEY)
     await deps.session.remove(PENDING_FILM_KEY)
+    await deps.session.remove(PENDING_GRANTS_KEY)
     const known = grantedOf(await deps.session.get(GRANTS_KEY))
     const heldHere = await releaseSites(deps, null)
     room.leave(deps.local)
@@ -1524,6 +1737,7 @@ export async function handleTabRequest(
   await deps.session.remove(JOINED_TAB_KEY)
   await deps.session.remove(PENDING_JOIN_KEY)
   await deps.session.remove(PENDING_FILM_KEY)
+  await deps.session.remove(PENDING_GRANTS_KEY)
   await switchSiteOff(deps.scripting)
   // T266: every grant the join path took, not only the site the record happens to
   // carry - the invitation's own origin and each site a press added (T265). What
@@ -1544,7 +1758,12 @@ runtime?.onConnect.addListener((port: PortLike) => {
   ports.add(port)
   // T218: the tab this page is in, so the room's page has somewhere to go.
   const tabId = port.sender?.tab?.id
-  if (typeof tabId === 'number') tabs.set(port, tabId)
+  if (typeof tabId === 'number') {
+    tabs.set(port, tabId)
+    // T274: a content script that has connected is the panel being on that tab.
+    // A sentence saying the tab would not take it is no longer true.
+    void repairPanel(tabDeps(), tabId)
+  }
   port.onDisconnect.addListener(() => {
     ports.delete(port)
     tabs.delete(port)
@@ -1635,9 +1854,19 @@ runtime?.onMessage.addListener((message: unknown, from: unknown, answer: (reply:
 // from storage, so nothing has to have survived in memory.
 permissionsEvents()?.onAdded?.addListener((granted: GrantedEvent) => {
   const origins = Array.isArray(granted?.origins) ? granted.origins : []
-  void completeJoin(tabDeps(), origins).then((done) => {
+  void grantArrived(tabDeps(), origins).then((done) => {
     // The room is rebuilt from the stored seat: the tab that was granted is the
     // tab the room belongs to, and a page loading there will connect to it.
     if (done.ok) void restoreRoom()
   })
+})
+
+// T274: a join can finish while its tab is still navigating - the one injection
+// then has no document to land in, and the document that arrives next is the
+// registration's. A tab that has just finished loading is the moment to check
+// that the join's panel is really there: a port from the tab says it is, and an
+// injection that still fails has nowhere left to be wrong about.
+tabsEvents()?.onUpdated?.addListener((tabId, change) => {
+  if (change?.status !== 'complete') return
+  void repairPanel(tabDeps(), tabId)
 })

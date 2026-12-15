@@ -844,3 +844,28 @@ test('a card in the room\'s tab with its panel is unchanged (T267)', () => {
   assert.equal(markup.get('error')?.hidden, true)
   assert.equal(markup.get('room-title')?.text, 'Episode 7')
 })
+
+test('the "would not take the panel" sentence goes once the view says the panel is there (T274)', () => {
+  // The join completed while the tab was still navigating: the background's view
+  // carried the sentence, and the card painted it (T261).
+  const refused = cardFromView(
+    joined(),
+    view({ joined: true, code: 'ABCD23', page: { url: PAGE, title: null }, sentence: INJECTION_REFUSED }),
+  )
+  assert.equal(refused.sentence, INJECTION_REFUSED)
+
+  // The panel arrives (the background's re-check/repair saw it, or a content
+  // script connected) and the view no longer carries the sentence. The card
+  // repaints the room without it: the claim was about the panel, and the panel
+  // is there.
+  const present = cardFromView(
+    refused,
+    view({ joined: true, code: 'ABCD23', page: { url: PAGE, title: null } }),
+  )
+  assert.equal(present.face, 'joined')
+  assert.equal(present.joinedTab, true)
+  assert.equal(present.sentence, null)
+  const markup = painted(present)
+  assert.equal(markup.get('error')?.hidden, true, 'the error line is gone')
+  assert.equal(markup.get('room')?.hidden, false, 'and the room is still the card\'s')
+})

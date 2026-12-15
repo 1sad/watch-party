@@ -44,6 +44,7 @@ import {
   endRoom,
   fillPageTitle,
   followRoomPage,
+  grantArrived,
   GRANTS_KEY,
   grantedOf,
   handleTabRequest,
@@ -52,7 +53,9 @@ import {
   NO_TAB_SENTENCE,
   NOT_ROOMS_TAB,
   PENDING_FILM_KEY,
+  PENDING_GRANTS_KEY,
   pendingFilmOf,
+  repairPanel,
   ROOM_PAGE_READ_MS,
   roomView,
   SCRIPT_NOT_INJECTED,
@@ -76,6 +79,7 @@ import {
   pageSite,
   viewMessage,
 } from '../../extension/src/bridge.ts'
+import { cardFromView, initialCard } from '../../extension/src/popup.ts'
 import { ERROR_SENTENCES } from '../../src/shared/protocol.ts'
 import { APP_GONE_SENTENCE, REFUSED_DIAL_MS } from '../../src/ui/reconnect.ts'
 import { readJoinLink, type JoinTarget } from '../../src/ui/join.ts'
@@ -661,17 +665,31 @@ class RecordingTabs implements TabsLike {
   readonly updated: Array<{ tabId: number; url: string }> = []
   /** T265: what this browser will tell the add-on about a tab's title. */
   readonly titles: Record<number, string>
+  /** T274: what the browser says about a tab's load - `'loading'` is one still navigating. */
+  readonly statuses: Record<number, string>
 
-  constructor(here: Record<number, string>, titles: Record<number, string> = {}) {
+  constructor(
+    here: Record<number, string>,
+    titles: Record<number, string> = {},
+    statuses: Record<number, string> = {},
+  ) {
     this.here = here
     this.titles = titles
+    this.statuses = statuses
   }
 
-  async get(tabId: number): Promise<{ url?: string; title?: string } | undefined> {
+  async get(tabId: number): Promise<{ url?: string; title?: string; status?: string } | undefined> {
     const url = this.here[tabId]
     if (url === undefined) return undefined
     const title = this.titles[tabId]
-    return title === undefined ? { url } : { url, title }
+    const status = this.statuses[tabId]
+    return status === undefined
+      ? title === undefined
+        ? { url }
+        : { url, title }
+      : title === undefined
+        ? { url, status }
+        : { url, title, status }
   }
 
   async update(tabId: number, properties: { url: string }): Promise<unknown> {
@@ -1590,4 +1608,101 @@ test('a join with a film page registers both matches, and Leave releases both (T
   assert.equal(rig.sites.granted.size, 0, 'no grant the one prompt took survives')
   assert.equal(rig.session.data.has(GRANTS_KEY), false)
   assert.equal(rig.session.data.has(PENDING_FILM_KEY), false, 'and the film record goes with the room')
+})
+
+/* -------------------------------------------------------------------------- *
+ * T274 / D2: the one press's two origins may arrive as two `permissions.onAdded`
+ * events, and a join may finish while its tab is still navigating. Neither means
+ * the panel is gone, so neither may leave the card saying it is.
+ * -------------------------------------------------------------------------- */
+
+/** The card, as the joined tab's card is: the room is the tab's, and the panel is the question. */
+function joinedCardState(): ReturnType<typeof initialCard> {
+  return { ...initialCard(), face: 'joined', code: CODE, joinedTab: true, tabId: 7 }
+}
+
+test('the prompt\'s two origins arriving as two onAdded events still join once, in either order (T274)', async () => {
+  for (const order of [
+    [SITE, WATCHED_SITE],
+    [WATCHED_SITE, SITE],
+  ] as const) {
+    const rig = tabRig()
+    endRoom(rig.local.store)
+    // The card's Join: the browser holds neither origin, so the join waits for
+    // the browser's one prompt.
+    await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+    // The room's page, written beside the pending join by the card's short read.
+    applyRoomEvent({ type: 'page', page: WATCHED_PAGE, from: 'welcome' })
+    await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room)
+    applyRoomEvent({ type: 'seated', selfId: 'm1', code: CODE, members: [], chat: [], playback: null })
+    rig.sites.request({ origins: [SITE, WATCHED_SITE] })
+
+    // Half the press: the join is not finished, and nothing is switched on yet.
+    const first = await grantArrived(rig.deps, [order[0]])
+    assert.equal(first.ok, false, 'one of the two origins is not the whole press')
+    assert.equal(rig.session.data.has(JOINED_TAB_KEY), false, 'no joined tab on half the prompt')
+    assert.equal(rig.scripting.registered.length, 0, 'and no site is switched on for half of it')
+    assert.equal(rig.scripting.injected.length, 0)
+    assert.equal(roomView().sentence, null, 'and the card is told nothing it cannot back')
+
+    // The other half lands: one join, one registration, one injection, both matches.
+    const second = await grantArrived(rig.deps, [order[1]])
+    assert.equal(second.ok, true)
+    assert.deepEqual(joinedTabOf(rig.session.data.get(JOINED_TAB_KEY)), { tabId: 7, sitePattern: SITE })
+    assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]])
+    assert.deepEqual(rig.scripting.injected, [
+      { target: { tabId: 7, allFrames: true }, files: ['content.js'] },
+    ])
+    assert.deepEqual(grantedOf(rig.session.data.get(GRANTS_KEY)), [SITE, WATCHED_SITE], 'both are released by Leave')
+    assert.equal(rig.session.data.has(PENDING_JOIN_KEY), false)
+    assert.equal(rig.session.data.has(PENDING_GRANTS_KEY), false, 'the half-arrived grants are spent')
+    assert.equal(roomView().sentence, null, 'no "would not take the panel": the panel was injected')
+
+    // The card's own final state, from the view the background published: joined,
+    // this tab is the room's, and no sentence saying otherwise.
+    const card = cardFromView(joinedCardState(), roomView())
+    assert.equal(card.face, 'joined')
+    assert.equal(card.joinedTab, true)
+    assert.equal(card.sentence, null)
+  }
+})
+
+test('a join whose tab is still navigating says nothing, and the panel arrives with the page (T274)', async () => {
+  const rig = tabRig()
+  endRoom(rig.local.store)
+  // The tab is not on the room's page yet: it is loading it (or is about to be
+  // sent there). The one injection has no document of its own to land in.
+  const tabs = new RecordingTabs({ 7: WATCHED_PAGE }, {}, { 7: 'loading' })
+  rig.scripting.refuseInjection = true
+  await handleTabRequest({ type: 'join', target: targetFor(), name: 'Ana', tabId: 7 }, rig.deps, rig.room)
+  applyRoomEvent({ type: 'page', page: WATCHED_PAGE, from: 'welcome' })
+  await handleTabRequest({ type: 'roomPage', tabId: 7 }, rig.deps, rig.room)
+  applyRoomEvent({ type: 'seated', selfId: 'm1', code: CODE, members: [], chat: [], playback: null })
+  rig.sites.request({ origins: [SITE, WATCHED_SITE] })
+
+  // The prompt's two origins land while the tab is still loading the room's page.
+  const done = await grantArrived(rig.deps, [SITE, WATCHED_SITE], tabs)
+  assert.equal(done.ok, true)
+  assert.equal(done.sentence, undefined, 'the join does not claim the panel is missing while the tab loads')
+  assert.equal(rig.scripting.injected.length, 0)
+  assert.equal(roomView().sentence, null, 'and the card is told nothing it cannot back')
+  const said = cardFromView(joinedCardState(), roomView())
+  assert.equal(said.face, 'joined')
+  assert.equal(said.sentence, null)
+  assert.deepEqual(rig.scripting.registered.map((one) => one.matches), [[SITE, WATCHED_SITE]])
+
+  // The navigation lands, and the document takes the panel: the re-check the
+  // tabs.onUpdated `complete` listener makes injects into the document now on
+  // the tab.
+  tabs.statuses[7] = 'complete'
+  rig.scripting.refuseInjection = false
+  assert.equal(await repairPanel(rig.deps, 7, tabs), true)
+  assert.deepEqual(rig.scripting.injected, [
+    { target: { tabId: 7, allFrames: true }, files: ['content.js'] },
+  ])
+  assert.equal(roomView().sentence, null, 'the panel is there, and the card was never told otherwise')
+  const now = cardFromView(said, roomView())
+  assert.equal(now.face, 'joined')
+  assert.equal(now.joinedTab, true)
+  assert.equal(now.sentence, null)
 })
