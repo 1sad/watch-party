@@ -93,7 +93,7 @@ returned at the room's position.
 Host lines, quoted from a real run on 2026-11-21 (`logs/host-20261121-012102-329-23384.log`):
 
 ```
-C:\dev\Code\misc\watch-party\logs\host-20261121-012102-329-23384.log
+<folder>\logs\host-20261121-012102-329-23384.log
 [host 01:21:02.363] dev: remote debugging on 127.0.0.1:9222 (Debug build only)
 [host 01:21:03.148] sidecar: PORT 63144
 [host 01:21:03.152] parsed sidecar PORT 63144; navigating to http://127.0.0.1:63144/
@@ -118,7 +118,7 @@ this phase's runs (tickets 89, 93, 94, 99, 104, 107, 134):
 [host hh:mm:ss.mmm] layout: page mode narrow - site 899x314 css px above a 210 css px app view
 [host hh:mm:ss.mmm] layout: file mode - site view hidden, the 1382 px app view fills the window
 [host 00:28:28.706] relay: pageAddress http://127.0.0.1:8123/probe-2.html
-[host hh:mm:ss.mmm] watchparty:// registered for this user: "C:\dev\Code\misc\watch-party\host\WatchParty.Host\bin\Debug\net10.0-windows\WatchParty.Host.exe" "%1"
+[host hh:mm:ss.mmm] watchparty:// registered for this user: "<repo>\host\WatchParty.Host\bin\Debug\net10.0-windows\WatchParty.Host.exe" "%1"
 ```
 
 `window: first run maximised` replaces `window: restored ...` on a machine's very first launch, and a size the user

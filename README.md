@@ -3,15 +3,16 @@
 Five friends, one film, wherever each of them happens to be. One person starts a small Windows program, shares a
 link, and everyone else is in the same room on the same streaming page, in step, with chat.
 
-Status: **phases 1-7 are closed, and 0.5.0 is released** - one executable per flavour that opens a
-window and runs a room from a folder on a machine with nothing installed, now with two screens (a front door, then
-watching), the picture filling the window with the chat as a narrow column beside it, the address bar with Paste and
-Open a file always at hand, and the room following whoever changes the page. A friend with no app at all can join from a
+Status: **0.8.0 is released** - one Windows program that opens its own window and runs a room from a folder, with two
+screens (a front door, then watching), the picture filling the window with the chat column beside it, the address bar
+and Open a file at hand, and the room following whoever changes the page. A friend with no app at all can join from a
 browser with the same plain link, take a seat of their own, chat, and watch the room's file or YouTube video inside the
-page. What is proved, and what is not, is in the
-phase record the owner keeps on their machine; it is deliberately not part of this repository. The built files are
-attached to [release v0.5.0](https://github.com/1sad/watch-party/releases/tag/v0.5.0). This repository is public: code
-and documents are published, while the working record (specs, tickets, session notes and costs) stays on the owner's
+page. A friend who watches in their own Chrome or Firefox installs a small add-on: it does nothing until they press
+Join on the room's invitation, asks the browser once for that room's site and the film's site, and gives the access
+back on Leave. What is proved, and what is not, is in the phase record the owner keeps on their machine; it is
+deliberately not part of this repository. The built files are attached to
+[release v0.8.0](https://github.com/1sad/watch-party/releases/tag/v0.8.0). This repository is public: code and
+documents are published, while the working record (specs, tickets, session notes and costs) stays on the owner's
 machine.
 
 ## Using it
@@ -76,9 +77,8 @@ Every run writes a log beside the program, in the folder it was started from:
 
 ### What it does not do yet
 
-- No volume slider in file mode; website mode keeps the site's own control. It is planned with the next milestone.
-- Nothing has been tried between two different machines over a real network yet: every run so far was two copies on one
-  machine, on one network.
+- Whether a home connection can accept visitors from outside is answered per member, not in general: the owner's own
+  line cannot host, a friend's normal connection can.
 - No installer and no auto-update. A new build is a new file, and an old folder can simply be deleted.
 
 ## Read in this order
